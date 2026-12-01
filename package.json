@@ -54,14 +54,14 @@
     "bun": ">=1.4.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.8",
-    "@types/bun": "^1.4.4",
+    "@biomejs/biome": "2.6.9",
+    "@types/bun": "^1.4.5",
     "graphql": "^17.1.0",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "dependencies": {
-    "@linear/sdk": "103.0.0",
+    "@linear/sdk": "104.0.0",
     "@modelcontextprotocol/server": "^2.4.0",
     "@toon-format/toon": "^4.4.0",
     "chalk": "^6.0.1",
