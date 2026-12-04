@@ -158,10 +158,18 @@ pub fn main(init: std.process.Init) !void {
         const full_lines = try runMcpSession(gpa, arena, io, base_env, bin_path, "full", &.{
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
-        }, &.{});
-        try expect(full_lines.len == 2, "full MCP expected 2 responses");
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workspaces\",\"arguments\":{}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"cache_gc\",\"arguments\":{\"dry_run\":true}}}",
+            try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"plan_validate\",\"arguments\":{{\"dir\":\"{s}/plan\"}}}}}}", .{tmp_dir}),
+            try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"plan_lint\",\"arguments\":{{\"dir\":\"{s}/plan\",\"fix\":false}}}}}}", .{tmp_dir}),
+        }, &.{.{ .k = "LEBOP_HOME", .v = try std.fmt.allocPrint(arena, "{s}/home", .{tmp_dir}) }});
+        try expect(full_lines.len == 6, "full MCP expected 6 responses");
         const full_list = try parseJson(arena, full_lines[1]);
-        try expect((getNestedArr(full_list, &.{ "result", "tools" }) orelse EMPTY_VALS).len == 39, "full profile must expose exactly 39 tools");
+        try expect((getNestedArr(full_list, &.{ "result", "tools" }) orelse EMPTY_VALS).len == 104, "full profile must expose exactly 104 tools (103 v0.1.1 parity + list_users)");
+        try expect(std.mem.find(u8, full_lines[2], "\"isError\":true") == null, "MCP list_workspaces failed");
+        try expect(std.mem.find(u8, full_lines[3], "\"isError\":true") == null, "MCP cache_gc dry_run failed");
+        try expect(std.mem.find(u8, full_lines[4], "\\\"valid\\\":true") != null, "MCP plan_validate dir failed");
+        try expect(std.mem.find(u8, full_lines[5], "\"isError\":true") == null, "MCP plan_lint dir failed");
     }
 
     // --- 3. Artifact sizes & cold startup latency ---
@@ -312,7 +320,7 @@ pub fn main(init: std.process.Init) !void {
         const app_r = try runCli(gpa, arena, io, base_env, bin_path, &.{ "publish", "apply", "--review-id", rid, "--hash", chash, "--yes", "--format", "json" }, &ws_env);
         try expect(app_r.exit_code == 0 and getInt(try parseJson(arena, app_r.stdout), "applied") == 1, "live publish apply failed");
 
-        // Phase 3 extended read checks + label create/delete + auth login/switch
+        // Full parity read checks + comment update/delete + archive/unarchive + push/cache-gc + zero-deprecation project create/update/soft-delete!
         for ([_][]const []const u8{
             &.{ "team", "view", team, "--format", "json" },
             &.{ "users", "--limit", "5", "--format", "json" },
@@ -321,10 +329,61 @@ pub fn main(init: std.process.Init) !void {
             &.{ "projects", "--team", team, "--limit", "5", "--format", "json" },
             &.{ "docs", "--limit", "5", "--format", "json" },
             &.{ "initiatives", "--limit", "5", "--format", "json" },
+            &.{ "states", "--team", team, "--format", "json" },
+            &.{ "members", team, "--format", "json" },
+            &.{ "view", "list", "--limit", "5", "--format", "json" },
+            &.{ "agent-session", "list", "--limit", "5", "--format", "json" },
+            &.{ "notifications", "--limit", "5", "--format", "json" },
+            &.{ "project-update", "list", "--limit", "5", "--format", "json" },
+            &.{ "initiative-update", "list", "--limit", "5", "--format", "json" },
+            &.{ "relations", sid, "--format", "json" },
+            &.{ "attachment", "list", sid, "--format", "json" },
         }) |ext_cmd| {
             const er = try runCli(gpa, arena, io, base_env, bin_path, ext_cmd, &ws_env);
-            try expect(er.exit_code == 0, "live extended read command failed");
+            try expect(er.exit_code == 0, "live extended/parity read command failed");
         }
+
+        // Verify comment update + delete
+        const c_id = getNestedStr(try parseJson(arena, ca.stdout), &.{ "comment", "id" });
+        if (c_id) |cid| {
+            const cu = try runCli(gpa, arena, io, base_env, bin_path, &.{ "comment", "update", cid, "--body", "Updated Zig E2E comment", "--format", "json" }, &ws_env);
+            try expect(cu.exit_code == 0, "live comment update failed");
+            const cd = try runCli(gpa, arena, io, base_env, bin_path, &.{ "comment", "delete", cid, "--yes", "--format", "json" }, &ws_env);
+            try expect(cd.exit_code == 0, "live comment delete failed");
+        }
+
+        // Verify zero-deprecation project create (--state -> statusId) -> project update (--state -> statusId) -> project soft-delete cleanup!
+        var created_proj_id: ?[]const u8 = null;
+        defer if (created_proj_id) |pid| {
+            _ = runCli(gpa, arena, io, base_env, bin_path, &.{ "project", "soft-delete", pid, "--yes", "--format", "json" }, &ws_env) catch {};
+        };
+        const proj_name = try std.fmt.allocPrint(arena, "zig-e2e-proj-{d}", .{stamp});
+        const pc = try runCli(gpa, arena, io, base_env, bin_path, &.{ "project", "create", proj_name, "--team", team, "--state", "Planned", "--format", "json" }, &ws_env);
+        try expect(pc.exit_code == 0, "live project create with statusId failed");
+        const pid = getNestedStr(try parseJson(arena, pc.stdout), &.{ "project", "id" }) orelse return error.MissingProjectId;
+        created_proj_id = pid;
+        const pu = try runCli(gpa, arena, io, base_env, bin_path, &.{ "project", "update", pid, "--state", "In Progress", "--format", "json" }, &ws_env);
+        try expect(pu.exit_code == 0, "live project update with statusId failed");
+        const pd = try runCli(gpa, arena, io, base_env, bin_path, &.{ "project", "soft-delete", pid, "--yes", "--format", "json" }, &ws_env);
+        try expect(pd.exit_code == 0, "live project soft-delete failed");
+        created_proj_id = null;
+
+        // Verify pull -> edit -> push --dry-run -> push (with --force --yes after earlier publish) -> cache gc
+        const p2 = try runCli(gpa, arena, io, base_env, bin_path, &.{ "pull", sid, "--format", "json" }, &ws_env);
+        try expect(p2.exit_code == 0, "live second pull failed");
+        try writeFile(io, desc_file, "Line 1\nNEW_TOKEN\nPushed via lebop push\n");
+        const push_dry = try runCli(gpa, arena, io, base_env, bin_path, &.{ "push", sid, "--dry-run", "--format", "json" }, &ws_env);
+        try expect(push_dry.exit_code == 0, "live push --dry-run failed");
+        const push_ok = try runCli(gpa, arena, io, base_env, bin_path, &.{ "push", sid, "--format", "json" }, &ws_env);
+        try expect(push_ok.exit_code == 0 and getInt(try parseJson(arena, push_ok.stdout), "pushed") == 1, "live push failed");
+        const gc_r = try runCli(gpa, arena, io, base_env, bin_path, &.{ "cache", "gc", "--dry-run", "--format", "json" }, &ws_env);
+        try expect(gc_r.exit_code == 0, "live cache gc failed");
+
+        // Verify archive -> unarchive round-trip (defer will archive again cleanly)
+        const ar1 = try runCli(gpa, arena, io, base_env, bin_path, &.{ "archive", sid, "--yes", "--format", "json" }, &ws_env);
+        try expect(ar1.exit_code == 0, "live archive before unarchive failed");
+        const unar = try runCli(gpa, arena, io, base_env, bin_path, &.{ "unarchive", sid, "--yes", "--format", "json" }, &ws_env);
+        try expect(unar.exit_code == 0, "live unarchive failed");
 
         const lbl_name = try std.fmt.allocPrint(arena, "zig-e2e-lbl-{d}", .{stamp});
         var created_lbl_id: ?[]const u8 = null;

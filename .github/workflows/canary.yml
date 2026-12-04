@@ -1,0 +1,54 @@
+name: canary
+
+on:
+  schedule:
+    # Weekly Monday 16:00 UTC live Linear API schema & sandbox canary
+    - cron: "0 16 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-live-write
+  cancel-in-progress: false
+
+jobs:
+  linear-canary:
+    name: Linear schema-check (introspection + SDK SDL) & live sandbox E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LEBOP_SANDBOX_TOKEN: ${{ secrets.LEBOP_SANDBOX_TOKEN }}
+      LEBOP_2ND_SANDBOX_TOKEN: ${{ secrets.LEBOP_2ND_SANDBOX_TOKEN }}
+      LEBOP_LIVE_WORKSPACE: lebop-playground
+      LEBOP_LIVE_TEAM: LEB
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: install zig 0.17.1 and binaryen
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz" -o /tmp/zig.tar.xz
+          tar -xf /tmp/zig.tar.xz -C /tmp
+          echo "/tmp/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          sudo apt-get update -qq && sudo apt-get install -y -qq binaryen
+
+      - name: audit against Linear official SDK GraphQL SDL (linear/linear)
+        run: zig build schema-check -- --fetch-sdl
+
+      - name: audit against live Linear production GraphQL introspection
+        run: |
+          set -euo pipefail
+          if [ -z "$LEBOP_SANDBOX_TOKEN" ]; then
+            echo "::error::LEBOP_SANDBOX_TOKEN secret is required for canary live checks."
+            exit 1
+          fi
+          zig build schema-check
+
+      - name: live native CLI + MCP sandbox E2E
+        run: |
+          set -euo pipefail
+          zig build -Doptimize=small
+          zig build wasm-opt
+          zig build e2e -Doptimize=small -- --live

@@ -2,6 +2,8 @@ const std = @import("std");
 const core = @import("lebop_core");
 const native = @import("lebop_native");
 const mcp_stdio = @import("mcp_stdio.zig");
+const local_ops = @import("local_ops.zig");
+const cli_parity = @import("cli_parity.zig");
 
 pub const CliResult = struct {
     exit_code: u8 = 0,
@@ -155,6 +157,22 @@ pub fn run(
             try stdout_w.interface.flush();
             return .{ .exit_code = 0 };
         }
+        if (std.mem.eql(u8, sub_cmd, "whoami")) {
+            const auth = try native.fs.resolveAuth(arena, io, env, workspace);
+            var drv = native.http.NativeDriver.init(gpa, io);
+            defer drv.deinit();
+            const vres = try runLocalOp(gpa, arena, &drv, auth, "auth.refresh_whoami", "{}");
+            defer gpa.free(vres.payload_json);
+            if (vres.is_error) {
+                try emitError(arena, vres.payload_json, effective_format, human, &stdout_w.interface, &stderr_w.interface);
+                try stdout_w.interface.flush();
+                try stderr_w.interface.flush();
+                return .{ .exit_code = 1 };
+            }
+            try emitPayload(arena, vres.payload_json, effective_format, human, &stdout_w.interface);
+            try stdout_w.interface.flush();
+            return .{ .exit_code = 0 };
+        }
         if (std.mem.eql(u8, sub_cmd, "switch") and sub.len >= 2) {
             const path = native.fs.switchAuthDefaultWorkspace(arena, io, env, sub[1]) catch |err| {
                 const ej = try std.fmt.allocPrint(arena, "{{\"schema_version\":2,\"ok\":false,\"error\":{{\"code\":\"not_found\",\"message\":\"cannot switch workspace: {s}\"}}}}", .{@errorName(err)});
@@ -261,204 +279,35 @@ pub fn run(
         return .{ .exit_code = 2 };
     }
 
-    // Orchestrated local command: `lebop plan apply <DIR> --yes` (validates -> creates project & topo-sorted issues -> links -> writes linear_id back to .md)
+    // Orchestrated local command: `lebop plan apply <DIR> [--dry-run] [--yes]`
     if (std.mem.eql(u8, cmd, "plan") and sub.len >= 2 and std.mem.eql(u8, sub[0], "apply")) {
         const plan_dir = sub[1];
         var confirm = false;
+        var dry_run = false;
         for (sub[2..]) |a| {
-            if (std.mem.eql(u8, a, "--yes") or std.mem.eql(u8, a, "--confirm")) confirm = true;
+            if (std.mem.eql(u8, a, "--yes") or std.mem.eql(u8, a, "--confirm")) {
+                confirm = true;
+            } else if (std.mem.eql(u8, a, "--dry-run")) {
+                dry_run = true;
+            }
         }
-        if (!confirm) {
-            try emitError(arena, "{\"schema_version\":2,\"ok\":false,\"error\":{\"code\":\"validation_error\",\"message\":\"plan apply requires --yes\",\"hint\":\"run `lebop plan validate <dir>` first, then `lebop plan apply <dir> --yes`\"}}", effective_format, human, &stdout_w.interface, &stderr_w.interface);
-            try stdout_w.interface.flush();
-            try stderr_w.interface.flush();
-            return .{ .exit_code = 1 };
-        }
-        const vfiles = try native.fs.readPlanDir(arena, io, plan_dir);
-        const validation = try core.plan.validatePlan(arena, vfiles);
-        if (!validation.valid) {
-            const vjson = try core.ops_workspace.formatPlanValidationJson(arena, validation);
-            try emitError(arena, vjson, effective_format, human, &stdout_w.interface, &stderr_w.interface);
-            try stdout_w.interface.flush();
-            try stderr_w.interface.flush();
-            return .{ .exit_code = 1 };
-        }
-
+        var args_map: std.json.ObjectMap = .empty;
+        try args_map.put(arena, "dir", .{ .string = plan_dir });
+        try args_map.put(arena, "dry_run", .{ .bool = dry_run });
+        try args_map.put(arena, "confirm", .{ .bool = confirm });
         const auth = try native.fs.resolveAuth(arena, io, env, workspace);
         var drv = native.http.NativeDriver.init(gpa, io);
         defer drv.deinit();
-
-        const plan_team = validation.team orelse team orelse "LEB";
-        const plan_proj_name = validation.project_name orelse "Plan Project";
-
-        // 1. Create or reuse project
-        var project_id: ?[]const u8 = validation.project_linear_id;
-        if (project_id == null) {
-            var p_args: std.Io.Writer.Allocating = .init(arena);
-            var pw: std.json.Stringify = .{ .writer = &p_args.writer };
-            try pw.beginObject();
-            try pw.objectField("team");
-            try pw.write(plan_team);
-            try pw.objectField("name");
-            try pw.write(plan_proj_name);
-            try pw.endObject();
-            const pres = try runLocalOp(gpa, arena, &drv, auth, "projects.create", p_args.written());
-            defer gpa.free(pres.payload_json);
-            if (pres.is_error) {
-                try emitError(arena, pres.payload_json, effective_format, human, &stdout_w.interface, &stderr_w.interface);
-                try stdout_w.interface.flush();
-                try stderr_w.interface.flush();
-                return .{ .exit_code = 1 };
-            }
-            const pp = try std.json.parseFromSliceLeaky(std.json.Value, arena, pres.payload_json, .{});
-            if (pp == .object) {
-                if (pp.object.get("project")) |po| {
-                    if (po == .object) {
-                        if (po.object.get("id")) |idv| {
-                            if (idv == .string) project_id = try arena.dupe(u8, idv.string);
-                        }
-                    }
-                }
-            }
-            if (project_id) |pid| {
-                const pf_path = try std.fmt.allocPrint(arena, "{s}/_project.md", .{plan_dir});
-                native.fs.upsertFrontmatterLinearId(arena, io, pf_path, pid) catch {};
-            }
+        const spec = core.ops.findByOpOrTool("plan.apply").?;
+        const res = (try local_ops.tryHandleLocalOp(gpa, arena, io, env, &drv, auth, spec, args_map, false, false)).?;
+        defer gpa.free(res.payload_json);
+        if (res.is_error) {
+            try emitError(arena, res.payload_json, effective_format, human, &stdout_w.interface, &stderr_w.interface);
+            try stdout_w.interface.flush();
+            try stderr_w.interface.flush();
+            return .{ .exit_code = 1 };
         }
-
-        // 2. Create issues in Kahn topo order (parents before children)
-        var slug_to_uuid = std.StringHashMapUnmanaged([]const u8){};
-        var slug_to_ident = std.StringHashMapUnmanaged([]const u8){};
-        var created_ids: std.ArrayList([]const u8) = .empty;
-
-        for (validation.topo_order) |slug| {
-            var target_iss: ?core.plan.PlanIssue = null;
-            for (validation.issues) |iss| {
-                if (std.mem.eql(u8, iss.slug, slug)) {
-                    target_iss = iss;
-                    break;
-                }
-            }
-            const iss = target_iss orelse continue;
-            if (iss.linear_id) |lid| {
-                try slug_to_ident.put(arena, iss.slug, lid);
-                continue;
-            }
-            var i_args: std.Io.Writer.Allocating = .init(arena);
-            var iw: std.json.Stringify = .{ .writer = &i_args.writer };
-            try iw.beginObject();
-            try iw.objectField("team");
-            try iw.write(plan_team);
-            try iw.objectField("title");
-            try iw.write(iss.title);
-            if (iss.body.len > 0) {
-                try iw.objectField("description");
-                try iw.write(iss.body);
-            }
-            if (project_id) |pid| {
-                try iw.objectField("project_id");
-                try iw.write(pid);
-            }
-            if (iss.priority) |pr| {
-                try iw.objectField("priority");
-                try iw.write(pr);
-            }
-            if (iss.estimate) |es| {
-                try iw.objectField("estimate");
-                try iw.write(es);
-            }
-            if (iss.state) |st| {
-                try iw.objectField("state");
-                try iw.write(st);
-            }
-            if (iss.parent) |p_slug| {
-                if (slug_to_uuid.get(p_slug)) |puuid| {
-                    try iw.objectField("parent_id");
-                    try iw.write(puuid);
-                }
-            }
-            if (iss.labels.len > 0) {
-                try iw.objectField("labels");
-                try iw.beginArray();
-                for (iss.labels) |lbl| try iw.write(lbl);
-                try iw.endArray();
-            }
-            try iw.objectField("lint_fix");
-            try iw.write(true);
-            try iw.endObject();
-
-            const ires = try runLocalOp(gpa, arena, &drv, auth, "issues.create", i_args.written());
-            defer gpa.free(ires.payload_json);
-            if (ires.is_error) {
-                try emitError(arena, ires.payload_json, effective_format, human, &stdout_w.interface, &stderr_w.interface);
-                try stdout_w.interface.flush();
-                try stderr_w.interface.flush();
-                return .{ .exit_code = 1 };
-            }
-            const ip = try std.json.parseFromSliceLeaky(std.json.Value, arena, ires.payload_json, .{});
-            if (ip == .object) {
-                if (ip.object.get("issue")) |io_v| {
-                    if (io_v == .object) {
-                        const new_uuid = if (io_v.object.get("id")) |v| (if (v == .string) try arena.dupe(u8, v.string) else "") else "";
-                        const new_ident = if (io_v.object.get("identifier")) |v| (if (v == .string) try arena.dupe(u8, v.string) else "") else "";
-                        if (new_uuid.len > 0) try slug_to_uuid.put(arena, iss.slug, new_uuid);
-                        if (new_ident.len > 0) {
-                            try slug_to_ident.put(arena, iss.slug, new_ident);
-                            try created_ids.append(arena, new_ident);
-                            const fpath = try std.fmt.allocPrint(arena, "{s}/{s}", .{ plan_dir, iss.file_name });
-                            native.fs.upsertFrontmatterLinearId(arena, io, fpath, new_ident) catch {};
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Wire blocks / blocked_by / related links
-        var links_created: usize = 0;
-        for (validation.issues) |iss| {
-            const src_id = slug_to_uuid.get(iss.slug) orelse slug_to_ident.get(iss.slug) orelse continue;
-            const groups = [_]struct { kind: []const u8, refs: []const []const u8 }{
-                .{ .kind = "blocks", .refs = iss.blocks },
-                .{ .kind = "blocked_by", .refs = iss.blocked_by },
-                .{ .kind = "related", .refs = iss.related },
-            };
-            for (groups) |g| {
-                for (g.refs) |ref| {
-                    const dst_id = slug_to_uuid.get(ref) orelse slug_to_ident.get(ref) orelse ref;
-                    var r_args: std.Io.Writer.Allocating = .init(arena);
-                    var rw: std.json.Stringify = .{ .writer = &r_args.writer };
-                    try rw.beginObject();
-                    try rw.objectField("identifier");
-                    try rw.write(src_id);
-                    try rw.objectField("target");
-                    try rw.write(dst_id);
-                    try rw.objectField("type");
-                    try rw.write(g.kind);
-                    try rw.endObject();
-                    const rres = try runLocalOp(gpa, arena, &drv, auth, "relations.create", r_args.written());
-                    defer gpa.free(rres.payload_json);
-                    if (!rres.is_error) links_created += 1;
-                }
-            }
-        }
-
-        var out: std.Io.Writer.Allocating = .init(arena);
-        var jw: std.json.Stringify = .{ .writer = &out.writer };
-        try jw.beginObject();
-        try jw.objectField("schema_version");
-        try jw.write(core.version.SCHEMA_VERSION);
-        try jw.objectField("applied");
-        try jw.write(true);
-        try jw.objectField("project_id");
-        if (project_id) |pid| try jw.write(pid) else try jw.write(null);
-        try jw.objectField("created_issues");
-        try jw.beginArray();
-        for (created_ids.items) |cid| try jw.write(cid);
-        try jw.endArray();
-        try jw.objectField("links_created");
-        try jw.write(links_created);
-        try jw.endObject();
-        try emitPayload(arena, out.written(), effective_format, human, &stdout_w.interface);
+        try emitPayload(arena, res.payload_json, effective_format, human, &stdout_w.interface);
         try stdout_w.interface.flush();
         return .{ .exit_code = 0 };
     }
@@ -537,6 +386,16 @@ pub fn run(
             try stderr_w.interface.flush();
             return .{ .exit_code = 1 };
         };
+
+        if (core.ops.findByOpOrTool(parsed_cmd.op_name)) |spec| {
+            if (std.json.parseFromSliceLeaky(std.json.Value, arena, parsed_cmd.args_json, .{})) |av| {
+                if (av == .object) {
+                    if (try local_ops.tryHandleLocalOp(gpa, arena, io, env, &driver, auth, spec, av.object, false, false)) |lres| {
+                        break :blk lres;
+                    }
+                }
+            } else |_| {}
+        }
 
         var req_out: std.Io.Writer.Allocating = .init(arena);
         var rw: std.json.Stringify = .{ .writer = &req_out.writer };
@@ -641,6 +500,10 @@ fn parseCommand(
     sub: []const []const u8,
     global_team: ?[]const u8,
 ) !ParsedCmd {
+    if (try cli_parity.tryParse(arena, io, cmd, sub, global_team)) |pp| {
+        return .{ .op_name = pp.op_name, .args_json = pp.args_json };
+    }
+
     if (std.mem.eql(u8, cmd, "teams")) {
         return .{ .op_name = "teams.list", .args_json = "{}" };
     }
@@ -2287,7 +2150,7 @@ fn buildCommandHelpJson(arena: std.mem.Allocator, topic: []const u8) ![]u8 {
         try jw.beginArray();
         try jw.write("core (17 tools, default)");
         try jw.write("compact (3 meta tools: lebop_catalog, lebop_schema, lebop_call)");
-        try jw.write("full (39 tools)");
+        try jw.write("full (104 tools — 100% v0.1.1 103-tool parity + list_users)");
         try jw.endArray();
         try jw.endObject();
         return out.toOwnedSlice();

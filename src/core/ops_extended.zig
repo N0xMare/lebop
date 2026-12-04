@@ -124,7 +124,7 @@ pub const GET_INITIATIVE_BY_FILTER_QUERY =
     \\    nodes {
     \\      id name description content status color icon url targetDate archivedAt
     \\      owner { id name email }
-    \\      projects(first: 50) { nodes { id name state } }
+    \\      projects(first: 50) { nodes { id name status { id name type } } }
     \\    }
     \\  }
     \\}
@@ -149,7 +149,7 @@ pub const CREATE_PROJECT_MUTATION =
     \\mutation CreateProject($input: ProjectCreateInput!) {
     \\  projectCreate(input: $input) {
     \\    success
-    \\    project { id name description state url startDate targetDate }
+    \\    project { id name description status { id name type } url startDate targetDate }
     \\  }
     \\}
 ;
@@ -158,7 +158,7 @@ pub const UPDATE_PROJECT_MUTATION =
     \\mutation UpdateProject($id: String!, $input: ProjectUpdateInput!) {
     \\  projectUpdate(id: $id, input: $input) {
     \\    success
-    \\    project { id name description state url startDate targetDate updatedAt }
+    \\    project { id name description status { id name type } url startDate targetDate updatedAt }
     \\  }
     \\}
 ;

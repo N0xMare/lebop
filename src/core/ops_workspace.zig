@@ -154,7 +154,7 @@ pub fn buildExploreQuery(
             try vw.endObject();
             try vw.endObject();
             return .{
-                .query = "query ExploreProjects($filter: ProjectFilter, $first: Int!, $after: String) { projects(filter: $filter, first: $first, after: $after) { nodes { id name state url updatedAt } pageInfo { hasNextPage endCursor } } }",
+                .query = "query ExploreProjects($filter: ProjectFilter, $first: Int!, $after: String) { projects(filter: $filter, first: $first, after: $after) { nodes { id name status { id name type } url updatedAt } pageInfo { hasNextPage endCursor } } }",
                 .vars_json = vo.written(),
             };
         },
@@ -280,7 +280,7 @@ pub fn formatExploreResponse(
                 try jw.objectField("name");
                 try jw.write(getStr(o, "name") orelse "");
                 try jw.objectField("state");
-                try jw.write(getStr(o, "state") orelse "");
+                try jw.write(getNestedStr(n, &.{ "status", "name" }) orelse getStr(o, "state") orelse "");
             },
             .initiatives => {
                 const id = getStr(o, "id") orelse "";

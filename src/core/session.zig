@@ -14,6 +14,7 @@ const ops_social = @import("ops_social.zig");
 const ops_projects = @import("ops_projects.zig");
 const ops_workspace = @import("ops_workspace.zig");
 const ops_extended = @import("ops_extended.zig");
+const ops_domain = @import("ops_domain.zig");
 
 /// Per-invocation isolated Session owning its own ArenaAllocator.
 /// Safe under concurrent Durable Object `await` interleaving.
@@ -55,6 +56,7 @@ pub const Session = struct {
     pull_ids: []const []const u8 = &.{},
     publish_idx: usize = 0,
     publish_results: std.ArrayList([]const u8) = .empty,
+    domain_stage: u8 = 0,
 
     pub const Surface = enum { cli, mcp, rpc };
     const FetchKind = enum { issue, project, document };
@@ -81,8 +83,10 @@ pub const Session = struct {
         await_publish_step,
         await_label_team_resolve,
         await_project_team_resolve,
+        await_project_status_resolve,
         await_relation_resolve,
         await_doc_issue_resolve,
+        await_domain_op,
         finished,
     };
 
@@ -226,6 +230,7 @@ pub const Session = struct {
                 .publish_apply => self.startPublishApply(arena, parsed_args.value.object),
                 .raw_graphql => self.startRawGraphql(arena, parsed_args.value.object),
                 .meta_call => unreachable,
+                else => self.startDomainOp(arena, parsed_args.value.object),
             };
         }
 
@@ -284,8 +289,10 @@ pub const Session = struct {
             .await_publish_step => self.finishPublishStep(arena, args_obj, resp.body),
             .await_label_team_resolve => self.finishLabelTeamResolve(arena, args_obj, resp.body),
             .await_project_team_resolve => self.finishProjectTeamResolve(arena, args_obj, resp.body),
+            .await_project_status_resolve => self.finishProjectStatusResolve(arena, args_obj, resp.body),
             .await_relation_resolve => self.finishRelationResolve(arena, args_obj, resp.body),
             .await_doc_issue_resolve => self.finishDocIssueResolve(arena, args_obj, resp.body),
+            .await_domain_op => self.finishDomainOp(arena, args_obj, resp.body),
             .await_http => switch (op.id) {
                 .teams_list => self.finishTeamsList(arena, resp.body),
                 .teams_get => self.finishTeamsGet(arena, args_obj, resp.body),
@@ -3084,9 +3091,16 @@ pub const Session = struct {
             try vw.objectField("content");
             try vw.write(v);
         }
-        if (getStr(args, "state")) |v| {
-            try vw.objectField("state");
-            try vw.write(v);
+        if (getStr(args, "status_id")) |sid| {
+            try vw.objectField("statusId");
+            try vw.write(sid);
+        } else if (getStr(args, "state")) |v| {
+            const sid = ops_projects.resolveProjectStatusId(parsed, v) orelse {
+                self.phase = .finished;
+                return self.emitError(arena, errors.make(.validation_error, try std.fmt.allocPrint(arena, "unknown project status: {s}", .{v}), "use one of Backlog, Planned, In Progress, Completed, Canceled or pass status_id"));
+            };
+            try vw.objectField("statusId");
+            try vw.write(sid);
         }
         if (getStr(args, "start_date")) |v| {
             try vw.objectField("startDate");
@@ -3102,6 +3116,23 @@ pub const Session = struct {
     }
 
     fn startProjectsUpdate(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        if (getStr(args, "status_id") == null and getStr(args, "state") != null) {
+            return self.startGraphql(arena, ops_projects.PROJECT_STATUSES_QUERY, null, true, .await_project_status_resolve);
+        }
+        return self.dispatchProjectsUpdate(arena, args, getStr(args, "status_id"));
+    }
+
+    fn finishProjectStatusResolve(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, body: []const u8) ![]const u8 {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+        const wanted = getStr(args, "state") orelse "";
+        const sid = ops_projects.resolveProjectStatusId(parsed, wanted) orelse {
+            self.phase = .finished;
+            return self.emitError(arena, errors.make(.validation_error, try std.fmt.allocPrint(arena, "unknown project status: {s}", .{wanted}), "use one of Backlog, Planned, In Progress, Completed, Canceled or pass status_id"));
+        };
+        return self.dispatchProjectsUpdate(arena, args, sid);
+    }
+
+    fn dispatchProjectsUpdate(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, resolved_status_id: ?[]const u8) ![]const u8 {
         var vo: std.Io.Writer.Allocating = .init(arena);
         var vw: std.json.Stringify = .{ .writer = &vo.writer };
         try vw.beginObject();
@@ -3125,9 +3156,9 @@ pub const Session = struct {
             try vw.write(v);
             n += 1;
         }
-        if (getStr(args, "state")) |v| {
-            try vw.objectField("state");
-            try vw.write(v);
+        if (resolved_status_id) |sid| {
+            try vw.objectField("statusId");
+            try vw.write(sid);
             n += 1;
         }
         if (getStr(args, "start_date")) |v| {
@@ -3147,6 +3178,29 @@ pub const Session = struct {
             return self.emitError(arena, errors.make(.validation_error, "no project update fields provided", null));
         }
         return self.startGraphql(arena, ops_extended.UPDATE_PROJECT_MUTATION, vo.written(), true, .await_http);
+    }
+
+    fn startDomainOp(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        const act = try ops_domain.start(arena, self.op.?.id, args, self.surface == .mcp, self.workspace);
+        return self.applyDomainAction(arena, act);
+    }
+
+    fn finishDomainOp(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, body: []const u8) ![]const u8 {
+        const act = try ops_domain.finish(arena, self.op.?.id, self.domain_stage, args, body, self.surface == .mcp, self.telemetry, self.workspace);
+        return self.applyDomainAction(arena, act);
+    }
+
+    fn applyDomainAction(self: *Session, arena: std.mem.Allocator, act: ops_domain.DomainAction) ![]const u8 {
+        switch (act) {
+            .graphql => |g| {
+                self.domain_stage = g.stage;
+                return self.startGraphql(arena, g.query, g.vars_json, g.retryable, .await_domain_op);
+            },
+            .done => |d| {
+                self.phase = .finished;
+                return ports.writeTerminalEffectJson(arena, d.is_error, d.json);
+            },
+        }
     }
 
     // --- raw.graphql ---

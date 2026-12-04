@@ -1,6 +1,7 @@
 const std = @import("std");
 const core = @import("lebop_core");
 const native = @import("lebop_native");
+const local_ops = @import("local_ops.zig");
 
 pub const RemoteMcpOpts = struct {
     url: []const u8,
@@ -98,7 +99,12 @@ pub fn runStdio(
                 try stdout_w.interface.flush();
             },
             .run_session => |job| {
-                const outcome = try driver.runSession(job.session_req_json);
+                const outcome = blk: {
+                    if (try tryDispatchLocalMcp(gpa, arena, io, env, &driver, auth, job.session_req_json, read_only)) |local_res| {
+                        break :blk local_res;
+                    }
+                    break :blk try driver.runSession(job.session_req_json);
+                };
                 defer gpa.free(outcome.payload_json);
 
                 const rpc_line = try core.mcp_proto.wrapToolResult(
@@ -114,6 +120,37 @@ pub fn runStdio(
         }
         if (reached_eof) break;
     }
+}
+
+fn tryDispatchLocalMcp(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    driver: *native.http.NativeDriver,
+    auth: native.fs.ResolvedAuth,
+    session_req_json: []const u8,
+    read_only: bool,
+) !?native.http.SessionOutcome {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, session_req_json, .{}) catch return null;
+    if (parsed != .object) return null;
+    const raw_op_v = parsed.object.get("op") orelse return null;
+    if (raw_op_v != .string) return null;
+    var op_name = raw_op_v.string;
+    var args_val: std.json.Value = parsed.object.get("arguments") orelse .{ .object = .empty };
+
+    // Unwrap compact `meta.call` / `lebop_call` so local-FS tools also work in `--profile compact`!
+    if (std.mem.eql(u8, op_name, "meta.call") or std.mem.eql(u8, op_name, "lebop_call")) {
+        if (args_val != .object) return null;
+        const inner_op = args_val.object.get("op") orelse return null;
+        if (inner_op != .string) return null;
+        op_name = inner_op.string;
+        args_val = args_val.object.get("arguments") orelse .{ .object = .empty };
+    }
+    if (args_val != .object) return null;
+    const spec = core.ops.findByOpOrTool(op_name) orelse return null;
+    if (try core.ops.validateArgs(arena, spec, args_val)) |_| return null;
+    return local_ops.tryHandleLocalOp(gpa, arena, io, env, driver, auth, spec, args_val.object, true, read_only);
 }
 
 fn extractCallWorkspace(arena: std.mem.Allocator, line: []const u8) ?[]const u8 {

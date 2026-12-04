@@ -1,6 +1,6 @@
 # Agent integrations for lebop
 
-Agent-facing assets for **lebop v0.2.0** (native Zig `std`-only binary, zero Bun/Node runtime dependencies, plus Cloudflare `LebopWorkspaceDO` WASM runtime): **skills** (complete vertical playbooks) and **slash commands** (thin CLI entry points). Plain markdown — portable across agent platforms.
+Agent-facing assets for **lebop v0.2.0** (native Zig `std`-only binary, zero Bun/Node runtime dependencies, plus Cloudflare `LebopWorkspaceDO` WASM runtime) with **100% drop-in `v0.1.1` 103-tool parity** (`compact`: 3, `core`: 17, `full`: 104 MCP tools = all 103 exact `v0.1.1` names + `list_users`, plus CLI-only `notifications`): **skills** (complete vertical playbooks) and **slash commands** (thin CLI entry points). Plain markdown — portable across agent platforms.
 
 ## Layout
 
@@ -27,12 +27,12 @@ agents/
 
 | Install name | Medium | Role |
 |--------------|--------|------|
-| `lebop-cli` | CLI | Monolith control plane |
-| `lebop-cli-program` | CLI | Program: research → scope → plan validate/apply → PM entities |
-| `lebop-cli-execution` | CLI | Day-loop: list/show/set/comment/link/pull/diff/publish/archive |
-| `lebop-mcp` | MCP | Monolith control plane (`compact` / `core` / `full`) |
+| `lebop-cli` | CLI | Monolith control plane (full 105-op CLI parity incl. `notifications`) |
+| `lebop-cli-program` | CLI | Program: research → scope → `plan validate\|lint\|diff\|apply\|pull` → projects, initiatives, updates, docs, milestones, views |
+| `lebop-cli-execution` | CLI | Day-loop: `list`/`show`/`set`/`bulk`/`comment`/`relations`/`attachment`/`pull`/`diff`/`push`/`publish`/`archive`/`unarchive` |
+| `lebop-mcp` | MCP | Monolith control plane (`compact` 3 / `core` 17 / `full` 104) |
 | `lebop-mcp-program` | MCP | Program via tools (`full` or `compact` profile) |
-| `lebop-mcp-execution` | MCP | Day-loop via tools (`core` or `compact` profile) |
+| `lebop-mcp-execution` | MCP | Day-loop via tools (`core`, `full`, or `compact` profile) |
 
 **Rules:**
 
@@ -47,11 +47,11 @@ Frontmatter `name:` matches the install name. Bodies are plain markdown.
 
 | Profile | Tools | Use when |
 |---------|-------|----------|
-| **`compact`** | **3** (`lebop_catalog`, `lebop_schema`, `lebop_call`) | Minimal-context subagents; progressive discovery over all 39 operations |
+| **`compact`** | **3** (`lebop_catalog`, `lebop_schema`, `lebop_call`) | Minimal-context subagents; progressive discovery & typed dispatch over all **104** MCP tools |
 | **`core`** (default) | **17** | Day-to-day research, batched reads, multi-field/patch writes, pull, reviewed publish, `raw_graphql` |
-| **`full`** | **39** | Direct access to teams, users, cycles, labels, milestones, documents, initiatives, relations, projects, plan validation, lint |
+| **`full`** | **104** | 100% drop-in `v0.1.1` 103-tool parity + `list_users`: full CRUD for issues/bulk/unarchive, comments, relations, attachments, projects/initiatives + status updates, docs, milestones, cycles, labels, saved views, agent sessions, custom fields, lookups, plans, cache/push/diff/gc, lint, local auth/config |
 
-The same tools work identically over local stdio (`lebop mcp`) and remote Cloudflare `LebopWorkspaceDO` Streamable HTTP (`https://<worker>/mcp` or `?profile=compact`). Add `--read-only` (stdio) or `X-Lebop-Mode: read_only` (HTTP) for read-only agents.
+Local-FS tools (`plan_validate`/`plan_lint`/`plan_apply`/`plan_diff`/`plan_pull`, `push_changes`, `lint_files`, `cache_gc`, `list_workspaces`, `set_default_workspace`, `set_workspace_default_team`) work natively in both CLI and local stdio MCP (`lebop mcp`). On remote Cloudflare `LebopWorkspaceDO` Streamable HTTP MCP (`https://<worker>/mcp` or `?profile=compact`), prefer stateless tools (`lint_text`, `review_linear_changes`, `publish_linear_changes`, `update_issue` + `description_patch`, `plan_validate`/`plan_lint` with `files`, `diff_issue`/`diff_project` with inline text) over local-disk `dir`/`paths` tools. Add `--read-only` (stdio) or `X-Lebop-Mode: read_only` (HTTP) for read-only agents.
 
 ## Per-agent installation
 
@@ -92,7 +92,7 @@ Register local stdio, remote Cloudflare Streamable HTTP, or both (point your age
 }
 ```
 
-Use `"--profile", "compact"` (or `?profile=compact`) for minimal-context subagents, or `"--profile", "full"` (or `?profile=full`) when program/PM tools should be directly listed.
+Use `"--profile", "compact"` (or `?profile=compact`) for minimal-context subagents, or `"--profile", "full"` (or `?profile=full`) when all 104 tools should be directly listed.
 
 ### Other agents (Claude Desktop, Cursor, custom MCP hosts)
 

@@ -1,6 +1,6 @@
 # `@lebop/cloudflare` — Durable Object Capability Pack for `lebop`
 
-Self-contained Cloudflare Workers & Durable Objects adapter wrapping Zig `lebop.wasm` (`wasm32-freestanding`, ~120 KiB gzip, zero runtime npm dependencies).
+Self-contained Cloudflare Workers & Durable Objects adapter wrapping Zig `lebop.wasm` (`wasm32-freestanding`, ~144 KiB gzip for all 108 ops, zero runtime npm dependencies).
 
 ## Exports
 - **`LebopWorkspaceDO`** — dedicated per-workspace Durable Object (keyed by `workspace_slug`) exposing:

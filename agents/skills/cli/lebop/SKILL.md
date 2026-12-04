@@ -1,11 +1,11 @@
 ---
 name: lebop-cli
-description: "Linear workspace research and writes via lebop v0.2.0 CLI (shell). Explore/fetch, batched show, multi-field/patch set, issues, projects, initiatives, plan validate/apply, pull/diff/publish, raw GraphQL escape hatch, optional remote Cloudflare DO routing. Use when lebop is on PATH. Personal API key only; CLI medium only."
+description: "Linear workspace research and writes via lebop v0.2.0 CLI (shell) with full 105-op parity. Explore/fetch, batched show, multi-field/patch set, bulk, archive/unarchive, comments, relations, attachments, projects/initiatives + status updates, docs/milestones/cycles/labels, saved views, agent sessions, custom fields, notifications, lookups, plan validate/lint/diff/apply/pull, pull/diff/push/cache gc/publish, raw GraphQL escape hatch, optional remote Cloudflare DO routing. Use when lebop is on PATH. Personal API key only; CLI medium only."
 ---
 
 # lebop-cli
 
-Complete guide for **lebop v0.2.0 CLI** (native `std`-only Zig binary, zero Bun/Node runtime dependencies). Machine/TOON output is the agent default.
+Complete guide for **lebop v0.2.0 CLI** (native `std`-only Zig binary, zero Bun/Node runtime dependencies) with full 105-operation first-class parity (including `notifications`). Machine/TOON output is the agent default.
 
 **Identity:** Linear personal API key (`lebop auth login --token-env LINEAR_API_KEY`). Not an app-agent/webhook host.
 
@@ -17,7 +17,7 @@ If `lebop` is missing from PATH, stop and report that. Do not invent alternate p
 |------|---------|
 | Orient / catalog | `lebop` or `lebop help` (local dense TOON catalog, zero network) |
 | One command | `lebop help <cmd>` or `lebop <cmd> --help` |
-| Auth & config | `lebop auth status` / `lebop auth list` / `lebop whoami` |
+| Auth & config | `lebop auth status` / `lebop auth list` / `lebop whoami` / `lebop auth whoami` |
 
 Machine/TOON is the **default** (`schema_version: 2`). Use `--format json` or `LEBOP_MACHINE_FORMAT=json` for compact JSON, `--pretty` / `--human` for pretty JSON, `--omit-nulls` to drop null fields, and `--actionable-next` for actionable-only `next[]`. Follow **`next[]`**, `has_more`, and `next_cursor` where present.
 
@@ -26,18 +26,20 @@ Machine/TOON is the **default** (`schema_version: 2`). Use `--format json` or `L
 ```sh
 lebop auth login --token-env LINEAR_API_KEY      # verifies viewer & saves ~/.lebop/auth.json (0600)
 lebop auth status                                 # inspect active workspace without printing tokens
+lebop auth list                                   # list configured local workspace slugs
+lebop auth whoami                                 # force fresh viewer + org check against Linear
 lebop auth switch <workspace-slug>                # change default workspace in ~/.lebop/auth.json
 lebop config set-team <workspace-slug> <TEAM>     # comment-preserving patch to ~/.lebop/config.yaml
 ```
 
-**Optional Cloudflare DO remote mode:** pass `--remote https://<worker>/rpc` (with `--remote-token <tok>`) or set `LEBOP_REMOTE_URL` / `LEBOP_REMOTE_TOKEN` to route all identical CLI verbs transparently through a Cloudflare `LebopWorkspaceDO`.
+**Optional Cloudflare DO remote mode:** pass `--remote https://<worker>/rpc` (with `--remote-token <tok>`) or set `LEBOP_REMOTE_URL` / `LEBOP_REMOTE_TOKEN` to route CLI verbs transparently through a Cloudflare `LebopWorkspaceDO`. Local-disk commands (`plan validate|lint|diff|apply|pull`, `push`, `cache gc`, `auth`, `config`) operate on the local host filesystem.
 
 ## Kernel (always)
 
 - **Relations on `show`:** included by default; pass `--no-relations` to omit them, `--comments` to include comments.
 - **`--content-file PATH`** writes the full description to the **host filesystem** (not pure read-only). Prefer project dir or `/tmp`; never write through a symlink final path.
-- **Guarded body edits:** prefer surgical `set <ID> --patch-old … --patch-new … --expected-updated-at <ISO> --lint-fix` (1 CAS-guarded mutation) or reviewed batch publish (`publish review` → `publish apply --yes`) over unguarded full `--description` overwrites.
-- **Explicit confirmation:** destructive and batch-apply commands require **`--yes`** (`archive`, `label delete`, `unlink`, `plan apply`, `publish apply`, and `raw --allow-mutation --yes`).
+- **Guarded body edits:** prefer surgical `set <ID> --patch-old … --patch-new … --expected-updated-at <ISO> --lint-fix` (1 CAS-guarded mutation), stale-guarded `push --dry-run` → `push [--lint-fix]` (checks remote `updatedAt` CAS), or reviewed batch publish (`publish review` → `publish apply --yes`) over unguarded full `--description` overwrites.
+- **Explicit confirmation:** destructive, restore, overwrite, and batch-apply commands require **`--yes`** (`archive`, `unarchive`, `comment delete`, `unlink`, `attachment delete`, `project soft-delete`, `project-update soft-delete`, `initiative archive|unarchive|soft-delete|remove-project`, `initiative-update soft-delete`, `doc soft-delete`, `milestone delete`, `cycle archive`, `label delete`, `view delete`, `plan apply` without `--dry-run`, `plan pull`, `publish apply`, `push --force`, and `raw --allow-mutation --yes`).
 - **Multi-workspace:** pin `--workspace <slug>` / `LEBOP_WORKSPACE` / `lebop auth switch <slug>` so API calls and `~/.lebop/cache/<workspace>/` never mix orgs.
 - **Large text:** default **64 KiB** UTF-8 cap on issue/project/document reads. Tune per-call with `--max-bytes <N>`, export with `--content-file PATH`, or pass `--full-content` only when full wire text is required. Never rewrite from a truncated body.
 - **Shared plans:** **one first-applier** until `linear_id` writeback is committed to git — parallel apply without shared ids creates **duplicate Linear issues**.
@@ -47,10 +49,10 @@ lebop config set-team <workspace-slug> <TEAM>     # comment-preserving patch to 
 
 | Level | Use for | Typical verbs |
 |-------|---------|---------------|
-| **L0** | Orient, auth, catalog | `lebop`, `help`, `auth status`, `whoami`, `teams`, `team view` |
-| **L1** | Find + batched read + multi-field write | `list`, `search`, `show`, `set`, `comment`, `new`, `archive`, `link`/`unlink` |
-| **L2** | Research + cache/diff + reviewed publish + plans | `workspace explore`→`fetch`, `pull`, `status`, `diff`, `publish review`→`apply`, `plan validate`→`apply` |
-| **L3** | Extended PM surface + escape hatch | `projects`, `project`, `initiatives`, `initiative`, `docs`, `doc`, `milestones`, `milestone`, `cycles`, `labels`, `label`, `users`, `history`, `lint`, `raw` |
+| **L0** | Orient, auth, lookups | `lebop`, `help`, `auth status\|list\|whoami`, `whoami`, `teams`, `team view`, `states`, `members`, `lookup label\|state\|user` |
+| **L1** | Find + batched read + write | `list`, `search`, `show`, `set`, `bulk`, `comment`, `new`, `archive`/`unarchive`, `relations`/`link`/`unlink`, `attachment` |
+| **L2** | Research + cache/diff/push + reviewed publish + plans | `workspace explore`→`fetch`, `pull` (issues / `--project`), `status`, `diff` (issue / `--project`), `push`, `cache gc`, `publish review`→`apply`, `plan validate\|lint\|diff\|apply\|pull` |
+| **L3** | Full PM surface + observability + escape hatch | `projects`/`project`/`project-update`, `initiatives`/`initiative`/`initiative-update`, `docs`/`doc`, `milestones`/`milestone`, `cycles`/`cycle`, `labels`/`label`, `view`, `agent-session`, `custom-field`, `notifications`, `users`, `history`, `lint`, `raw` |
 
 Do not `pull` for research-only. Do not jump to L3 until L1/L2 cannot answer the goal.
 
@@ -58,22 +60,28 @@ Do not `pull` for research-only. Do not jump to L3 until L1/L2 cannot answer the
 
 | Goal | Verb |
 |------|------|
-| Auth / default team | `auth status\|list\|login\|switch`, `config set-team <ws> <team>`, `whoami` |
+| Auth / workspaces / default team | `auth status\|list\|whoami\|login\|switch`, `config set-team <ws> <team>`, `whoami` |
 | Workspace research | `workspace explore [PATH]` → `workspace fetch <PATH>` |
-| Teams / states / users | `teams`, `team view <KEY>`, `users` |
-| Filter issues | `list` (slim default; `--fields full` or comma list to project) |
-| Free-text search | `search "<query>" [--team K] [--limit N]` |
-| Read one or many issues | `show <ID1> [ID2…] [--fields …] [--max-bytes N] [--comments] [--no-relations]` |
-| Multi-field / patched update | `set <ID> [--title …] [--priority 0..4] [--estimate N] [--state-id UUID] [--due-date YYYY-MM-DD] [--patch-old … --patch-new …] [--expected-updated-at ISO] [--lint-fix]` |
-| Comments | `comment list <ID>`, `comment add <ID> --body "…" [--parent-id UUID] [--lint-fix]` |
-| Issue relations | `link <ID> --blocks\|--blocked-by\|--related\|--duplicate <TARGET>`, `unlink <REL-UUID> --yes` |
-| Create / archive issue | `new --team <KEY> --title "…" […]`, `archive <ID> --yes` |
-| Cache / diff / reviewed batch | `pull <ID…>`, `status`, `diff <ID>`, `publish review`, `publish apply --review-id … --hash … --yes` |
-| Declarative project plan | `plan validate <dir>`, `plan apply <dir> --yes`, `publish review --plan <dir>` |
-| Projects | `projects`, `project view <UUID>`, `project create --team <KEY> --name "…"`, `project update <UUID> …` |
-| Initiatives (read) | `initiatives`, `initiative view <UUID>` |
-| Documents | `docs`, `doc view <UUID>`, `doc create --title "…" [--project-id UUID \| --issue ID] [--lint-fix]` |
-| Milestones / cycles / labels | `milestones`, `milestone create`, `cycles`, `labels`, `label create`, `label delete <UUID> --yes` |
+| Teams / states / members / users | `teams`, `team view <KEY>`, `states [<KEY>]`, `members <KEY>`, `users` |
+| Exact name / email lookups | `lookup label <name> [--team K]`, `lookup state <KEY> <name>`, `lookup user <email>` |
+| Inbox notifications | `notifications [--limit N] [--cursor …]` |
+| Filter & search issues | `list` (slim default; `--fields full` or comma list), `search "<query>" [--team K] [--limit N]` |
+| Read one or many issues | `show <ID1> [ID2…] [--fields …] [--max-bytes N] [--comments] [--no-relations] [--content-file PATH]` |
+| Multi-field / patched / bulk update | `set <ID> [--title …] [--priority 0..4] [--estimate N] [--state-id UUID] [--due-date YYYY-MM-DD] [--patch-old … --patch-new …] [--expected-updated-at ISO] [--lint-fix]`, `bulk <ID1> [ID2…] [--priority …] [--state-id …] [--assignee-id …] [--project-id …] [--cycle-id …]` |
+| Create / archive / unarchive issue | `new --team <KEY> --title "…" […]`, `archive <ID> --yes`, `unarchive <ID> --yes` |
+| Comments | `comment list <ID>`, `comment add <ID> --body "…" [--parent-id UUID] [--lint-fix]`, `comment update <UUID> --body "…" [--lint-fix]`, `comment delete <UUID> --yes` |
+| Issue relations | `relations <ID>`, `relations update <REL-UUID> --type blocks\|related\|duplicate`, `link <ID> --blocks\|--blocked-by\|--related\|--duplicate <TARGET>`, `unlink <REL-UUID> --yes` |
+| Attachments | `attachment list <ID>`, `attachment link <ID> --url <URL> [--title "…"]`, `attachment update <UUID> --title "…" [--subtitle "…"]`, `attachment delete <UUID> --yes` |
+| Cache / diff / push / GC | `pull <ID…>` / `pull --project <UUID>`, `status`, `diff <ID>` / `diff --project <UUID>`, `push [ID…] [--dry-run] [--lint-fix]`, `cache gc [--max-age-days N] [--dry-run]` |
+| Reviewed hash-locked batch | `publish review [--changes-file f.json] [--plan dir]`, `publish apply --review-id … --hash … --yes` |
+| Declarative project plan | `plan validate <dir>`, `plan lint <dir> [--fix]`, `plan diff <dir>`, `plan apply <dir> [--dry-run] [--yes]`, `plan pull <dir> --yes` |
+| Projects & status updates | `projects`, `project view\|create\|update\|soft-delete`, `project-update list\|create\|update\|soft-delete` |
+| Initiatives & status updates | `initiatives`, `initiative view\|create\|update\|archive\|unarchive\|soft-delete\|add-project\|remove-project`, `initiative-update list\|create\|update\|soft-delete` |
+| Documents | `docs`, `doc view <UUID>`, `doc create --title "…" […]`, `doc update <UUID> […]`, `doc soft-delete <UUID> --yes` |
+| Milestones | `milestones`, `milestone view <UUID>`, `milestone create …`, `milestone update <UUID> …`, `milestone delete <UUID> --yes` |
+| Cycles & labels | `cycles`, `cycle view\|update\|archive`, `labels`, `label create\|update\|delete` |
+| Saved views | `view list`, `view show <UUID>`, `view issues <UUID>`, `view create\|update\|delete` |
+| Agent sessions & custom fields | `agent-session list\|view <UUID>`, `custom-field list\|get <ID>\|set <ID> <field> <value>` |
 | Issue audit history | `history <ID> [--since ISO] [--limit N]` |
 | Markdown renderer lint | `lint <file> [--fix]` or `lint --text "…" [--fix]` |
 | GraphQL escape hatch | `raw '<query>'` (mutations require `--allow-mutation --yes`) |
@@ -87,6 +95,7 @@ lebop workspace explore /
 lebop workspace explore /projects --team ENG --query "Billing"
 lebop workspace fetch /projects/<uuid>
 lebop workspace fetch TEAM-101 --max-bytes 16384
+lebop notifications --limit 20
 ```
 
 - Explore roots: `/`, `/teams`, `/projects`, `/issues`, `/initiatives`, `/documents`, `/cycles`.
@@ -102,11 +111,12 @@ lebop show TEAM-101 --comments --content-file ./issue.md
 
 Multiple IDs execute in one aliased GraphQL query and emit tabular TOON.
 
-### Multi-field & surgical CAS write
+### Multi-field, surgical CAS & bulk write
 
 ```sh
-# Discover workflow state UUIDs once per team:
-lebop team view ENG
+# Discover workflow state UUIDs once per team (or resolve one directly):
+lebop states ENG
+lebop lookup state ENG "In Progress"
 
 # Single-turn multi-field update with surgical patch, CAS guard, and auto-lint:
 lebop set TEAM-101 \
@@ -119,24 +129,40 @@ lebop set TEAM-101 \
   --expected-updated-at 2026-08-01T12:00:00.000Z \
   --lint-fix
 
+# Uniform bulk update (up to 50 issues in one mutation):
+lebop bulk TEAM-101 TEAM-102 TEAM-103 --state-id <state-uuid> --priority 2
+
+# Comments, relations & attachments:
 lebop comment add TEAM-101 --body "Ready for review." --lint-fix
+lebop comment update <comment-uuid> --body "Updated note." --lint-fix
+lebop comment delete <comment-uuid> --yes
+lebop relations TEAM-101
 lebop link TEAM-101 --blocks TEAM-102
+lebop relations update <relation-uuid> --type related
 lebop unlink <relation-uuid> --yes
+lebop attachment link TEAM-101 --url "https://example.com/pr/42" --title "PR #42"
 ```
 
 Priority integers: `0` none, `1` urgent, `2` high, `3` medium, `4` low. Do not pass both `--description` and `--patch-old`/`--patch-new` in the same call.
 
-### Pull, diff & reviewed publish
+### Pull, diff, push & reviewed publish
 
 ```sh
 lebop pull TEAM-101..TEAM-105                     # hydrates ~/.lebop/cache/<ws>/issues/<ID>/
+lebop pull --project <project-uuid>               # hydrates a whole project + its issues
 lebop status                                      # checks live updatedAt vs local cache snapshots
 lebop diff TEAM-101                               # Myers unified diff: remote vs local description.md
+lebop diff --project <project-uuid>               # Myers unified diff: remote vs local project content
+lebop push --dry-run                              # preview modified cached descriptions
+lebop push --lint-fix                             # CAS-guarded push (refuses if remote updatedAt moved)
+lebop cache gc --max-age-days 30 --dry-run        # preview pruning clean stale cache entries
+
+# Hash-locked structured batch publish:
 lebop publish review --changes-file staged.json   # Myers diffs + CAS conflicts + lint + review_id/content_hash
 lebop publish apply --review-id <id> --hash <sha256> --yes
 ```
 
-`publish review` saves the reviewed batch under `~/.lebop/publish-reviews/<review_id>.json`. `publish apply` refuses if `content_hash` does not match or `--yes` is omitted.
+`push` checks remote `updatedAt` CAS per issue; `--force --yes` bypasses the stale guard and should only be used after reviewing diffs and confirming explicitly. `publish review` saves the reviewed batch under `~/.lebop/publish-reviews/<review_id>.json`; `publish apply` refuses if `content_hash` does not match or `--yes` is omitted.
 
 ### Declarative project plan
 
@@ -149,32 +175,38 @@ plans/<name>/
 
 ```sh
 lebop plan validate plans/<name>
-lebop publish review --plan plans/<name>
+lebop plan lint plans/<name> --fix
+lebop plan apply plans/<name> --dry-run
 lebop plan apply plans/<name> --yes
+lebop plan diff plans/<name>
+lebop plan pull plans/<name> --yes
 ```
 
 - `plan validate` parses frontmatter, verifies refs, computes Kahn topological parent order, detects cycles, and counts lint warnings.
-- `plan apply <dir> --yes` creates/reuses the project, creates issues in topological order (parents before children) with auto-lint, wires `blocks` / `blocked_by` / `related` links, and writes `linear_id` back to markdown frontmatter.
+- `plan lint <dir> --fix` repairs Linear markdown renderer quirks across every file in the plan directory in place.
+- `plan apply <dir> --yes` creates/reuses the project, creates issues in topological order (parents before children) with auto-lint, wires `blocks` / `blocked_by` / `related` links, and writes `linear_id` back to markdown frontmatter. Preview first with `--dry-run`.
+- `plan diff <dir>` compares local plan files (with `linear_id`) against live Linear; `plan pull <dir> --yes` refreshes local plan bodies from live Linear while preserving frontmatter.
 - One plan dir = **one Linear project + issues** — there is no `_initiative.md` plan root. Commit `linear_id` writeback immediately for shared plans.
 
-### Create / archive ad-hoc
+### Create / archive / unarchive ad-hoc
 
 ```sh
 lebop new --team ENG --title "Add usage metering" --project "Billing API v2" --state Backlog --priority 2 --estimate 3 --label type:feature --lint-fix
 lebop archive TEAM-101 --yes
+lebop unarchive TEAM-101 --yes
 ```
 
 ## Linear renderer quirks (lint)
 
 - Setext H2: always leave a blank line before `---` (text immediately above `---` becomes an H2). (`L006`)
 - Table cells starting with `N.` / `-` / `*` break Linear markdown tables. (`L001`/`L002`)
-- Check explicitly with `lebop lint <file> --fix` or `lebop lint --text "…" --fix`, or pass `--lint-fix` inline on `set`, `new`, `comment add`, and `doc create`.
+- Check explicitly with `lebop lint <file> --fix`, `lebop lint --text "…" --fix`, or `lebop plan lint <dir> --fix`, or pass `--lint-fix` inline on `set`, `new`, `push`, `comment add|update`, `doc create|update`, `project-update create|update`, and `initiative-update create|update`.
 
 ## Escape hatch (`raw`)
 
-First-class v0.2.0 verbs cover the core 39 operations. Anything outside that surface — unarchiving issues, creating/attaching initiatives, project/initiative status updates, soft-deleting projects/documents/initiatives, custom fields/views, notifications, or reading agent sessions — is accessible via `lebop raw`:
+First-class v0.2.0 CLI verbs cover the full 105-operation parity surface. Reserve `lebop raw` strictly for niche Linear GraphQL fields or mutations outside standard verbs:
 
 ```sh
 lebop raw 'query { viewer { id email } }'
-lebop raw 'mutation { issueUnarchive(id: "<uuid>") { success } }' --allow-mutation --yes
+lebop raw 'mutation { ... }' --allow-mutation --yes
 ```

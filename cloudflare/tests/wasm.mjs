@@ -22,7 +22,7 @@ const core = host.manifest("core");
 const full = host.manifest("full");
 assert(compact.tools.length === 3, `expected 3 compact tools, got ${compact.tools.length}`);
 assert(core.tools.length === 17, `expected 17 core tools, got ${core.tools.length}`);
-assert(full.tools.length === 39, `expected 39 full tools, got ${full.tools.length}`);
+assert(full.tools.length === 104, `expected 104 full tools, got ${full.tools.length}`);
 
 // 3. Verify sync op (lint_text) + compact meta_catalog/meta_schema/meta_call
 const lintRes = await host.runSession({

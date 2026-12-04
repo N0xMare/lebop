@@ -85,6 +85,73 @@ pub const OpId = enum {
     meta_catalog,
     meta_schema,
     meta_call,
+    // --- Full v0.1.1 103-tool parity ops ---
+    issues_unarchive,
+    issues_bulk_update,
+    comments_update,
+    comments_delete,
+    relations_list,
+    relations_update,
+    attachments_list,
+    attachments_link_url,
+    attachments_update,
+    attachments_delete,
+    projects_delete,
+    project_updates_list,
+    project_updates_create,
+    project_updates_update,
+    project_updates_delete,
+    initiatives_create,
+    initiatives_update,
+    initiatives_archive,
+    initiatives_unarchive,
+    initiatives_delete,
+    initiatives_add_project,
+    initiatives_remove_project,
+    initiative_updates_list,
+    initiative_updates_create,
+    initiative_updates_update,
+    initiative_updates_delete,
+    documents_update,
+    documents_delete,
+    milestones_get,
+    milestones_update,
+    milestones_delete,
+    cycles_get,
+    cycles_update,
+    cycles_archive,
+    labels_update,
+    views_list,
+    views_get,
+    views_create,
+    views_update,
+    views_delete,
+    views_materialize,
+    agent_sessions_list,
+    agent_sessions_get,
+    custom_fields_list,
+    custom_fields_get,
+    custom_fields_set,
+    notifications_list,
+    workflow_states_list,
+    team_members_list,
+    lookup_label,
+    lookup_state,
+    lookup_user,
+    auth_refresh_whoami,
+    plan_lint,
+    plan_apply,
+    plan_diff,
+    plan_pull,
+    pull_project,
+    cache_push,
+    cache_diff_issue,
+    cache_diff_project,
+    cache_gc,
+    lint_files,
+    auth_list_workspaces,
+    auth_set_default_workspace,
+    config_set_workspace_default_team,
 };
 
 pub const OpSpec = struct {
@@ -101,7 +168,7 @@ pub const OpSpec = struct {
     fields: []const FieldSpec,
 };
 
-pub const ALL_OPS = [_]OpSpec{
+const BASE_OPS = [_]OpSpec{
     .{
         .id = .teams_list,
         .op_name = "teams.list",
@@ -453,13 +520,14 @@ pub const ALL_OPS = [_]OpSpec{
         .op_name = "plan.validate",
         .domain = "plan",
         .cli_command = "plan validate",
-        .mcp_tool = "validate_plan",
+        .mcp_tool = "plan_validate",
         .title = "Validate a declarative markdown plan directory",
         .description = "Parse _project.md + *.md frontmatter, check slug/ref integrity, detect parent cycles via Kahn topo-sort, and lint markdown bodies.",
         .in_core = false,
         .safety = .{ .read_only = true, .idempotent = true, .open_world = false },
         .fields = &.{
-            .{ .name = "files", .kind = .object_array, .required = true, .description = "Virtual plan files [{name, content}]." },
+            .{ .name = "dir", .kind = .string, .description = "Local plan directory path (native CLI / stdio MCP)." },
+            .{ .name = "files", .kind = .object_array, .description = "Virtual plan files [{name, content}] (works everywhere including Wasm)." },
         },
     },
     .{
@@ -498,7 +566,7 @@ pub const ALL_OPS = [_]OpSpec{
         .op_name = "users.viewer",
         .domain = "users",
         .cli_command = "whoami",
-        .mcp_tool = "get_viewer",
+        .mcp_tool = "whoami",
         .title = "Inspect authenticated Linear viewer and organization",
         .description = "Return the authenticated Linear user profile and active workspace organization.",
         .in_core = false,
@@ -720,7 +788,7 @@ pub const ALL_OPS = [_]OpSpec{
         .op_name = "relations.create",
         .domain = "relations",
         .cli_command = "link",
-        .mcp_tool = "create_relation",
+        .mcp_tool = "add_relation",
         .title = "Link two Linear issues",
         .description = "Create a blocks, blocked_by, related, or duplicate relation between two issues (resolves identifiers automatically).",
         .in_core = false,
@@ -763,7 +831,8 @@ pub const ALL_OPS = [_]OpSpec{
             .{ .name = "name", .kind = .string, .required = true, .description = "Project name." },
             .{ .name = "description", .kind = .string, .description = "Short project summary." },
             .{ .name = "content", .kind = .string, .description = "Full project markdown content." },
-            .{ .name = "state", .kind = .string, .description = "Optional state (planned|started|paused|completed|canceled)." },
+            .{ .name = "state", .kind = .string, .description = "Optional status name or type (Backlog|Planned|In Progress|Completed|Canceled), resolved to statusId." },
+            .{ .name = "status_id", .kind = .string, .description = "Optional Linear ProjectStatus UUID (skips name resolution)." },
             .{ .name = "start_date", .kind = .string, .description = "Optional ISO start date." },
             .{ .name = "target_date", .kind = .string, .description = "Optional ISO target date." },
             .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
@@ -784,7 +853,8 @@ pub const ALL_OPS = [_]OpSpec{
             .{ .name = "name", .kind = .string, .description = "New project name." },
             .{ .name = "description", .kind = .string, .description = "New short summary." },
             .{ .name = "content", .kind = .string, .description = "New markdown content." },
-            .{ .name = "state", .kind = .string, .description = "New state." },
+            .{ .name = "state", .kind = .string, .description = "New status name or type (resolved to statusId)." },
+            .{ .name = "status_id", .kind = .string, .description = "New Linear ProjectStatus UUID." },
             .{ .name = "start_date", .kind = .string, .description = "New start date." },
             .{ .name = "target_date", .kind = .string, .description = "New target date." },
             .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
@@ -857,9 +927,19 @@ pub const ALL_OPS = [_]OpSpec{
     },
 };
 
+pub const ALL_OPS = BASE_OPS ++ @import("ops_parity_specs.zig").PARITY_OPS;
+
 pub fn findByOpOrTool(name: []const u8) ?*const OpSpec {
+    const canonical: []const u8 = if (std.mem.eql(u8, name, "get_viewer"))
+        "whoami"
+    else if (std.mem.eql(u8, name, "create_relation"))
+        "add_relation"
+    else if (std.mem.eql(u8, name, "validate_plan"))
+        "plan_validate"
+    else
+        name;
     for (&ALL_OPS) |*op| {
-        if (std.mem.eql(u8, op.op_name, name) or std.mem.eql(u8, op.mcp_tool, name)) {
+        if (std.mem.eql(u8, op.op_name, canonical) or (op.mcp_tool.len > 0 and std.mem.eql(u8, op.mcp_tool, canonical))) {
             return op;
         }
     }
@@ -867,6 +947,7 @@ pub fn findByOpOrTool(name: []const u8) ?*const OpSpec {
 }
 
 pub fn includedInProfile(op: *const OpSpec, profile: Profile) bool {
+    if (op.mcp_tool.len == 0) return false;
     return switch (profile) {
         .compact => op.in_compact,
         .core => op.in_core,
@@ -1225,13 +1306,47 @@ test "validateArgs rejects unknown keys and enforces bounds" {
     try std.testing.expect(err3 == null);
 }
 
-test "profile counts enforce exact Core-17 and Compact-3 contracts" {
+test "profile counts enforce exact Core-17, Compact-3, and full 103/103 v0.1.1 parity" {
     var core_count: usize = 0;
     var compact_count: usize = 0;
+    var full_count: usize = 0;
     for (&ALL_OPS) |*op| {
         if (includedInProfile(op, .core)) core_count += 1;
         if (includedInProfile(op, .compact)) compact_count += 1;
+        if (includedInProfile(op, .full)) full_count += 1;
     }
     try std.testing.expectEqual(@as(usize, 17), core_count);
     try std.testing.expectEqual(@as(usize, 3), compact_count);
+    try std.testing.expectEqual(@as(usize, 104), full_count);
+
+    // Assert every single one of the 103 v0.1.1 MCP tool names is present verbatim.
+    const v1_tools = [_][]const u8{
+        "add_comment",              "add_relation",               "archive_cycle",           "archive_initiative",        "archive_issue",
+        "bulk_update_issues",       "cache_gc",                   "cache_status",            "create_document",           "create_initiative",
+        "create_initiative_update", "create_issue",               "create_label",            "create_milestone",          "create_project",
+        "create_project_update",    "create_view",                "delete_attachment",       "delete_comment",            "delete_label",
+        "delete_milestone",         "delete_relation",            "delete_view",             "diff_issue",                "diff_project",
+        "explore_linear_workspace", "fetch_linear_workspace",     "get_agent_session",       "get_cycle",                 "get_document",
+        "get_initiative",           "get_issue",                  "get_issue_custom_fields", "get_milestone",             "get_project",
+        "get_team",                 "get_view",                   "initiative_add_project",  "initiative_remove_project", "link_url_to_issue",
+        "lint_files",               "lint_text",                  "list_agent_sessions",     "list_attachments",          "list_comments",
+        "list_custom_fields",       "list_cycles",                "list_documents",          "list_initiative_updates",   "list_initiatives",
+        "list_issue_history",       "list_issues",                "list_labels",             "list_milestones",           "list_project_updates",
+        "list_projects",            "list_relations",             "list_team_members",       "list_teams",                "list_views",
+        "list_workflow_states",     "list_workspaces",            "lookup_label_by_name",    "lookup_state_by_name",      "lookup_user_by_email",
+        "materialize_view",         "plan_apply",                 "plan_diff",               "plan_lint",                 "plan_pull",
+        "plan_validate",            "publish_linear_changes",     "pull_issues",             "pull_project",              "push_changes",
+        "raw_graphql",              "refresh_whoami",             "review_linear_changes",   "search_linear",             "set_default_workspace",
+        "set_issue_custom_field",   "set_workspace_default_team", "soft_delete_document",    "soft_delete_initiative",    "soft_delete_initiative_update",
+        "soft_delete_project",      "soft_delete_project_update", "unarchive_initiative",    "unarchive_issue",           "update_attachment",
+        "update_comment",           "update_cycle",               "update_document",         "update_initiative",         "update_initiative_update",
+        "update_issue",             "update_label",               "update_milestone",        "update_project",            "update_project_update",
+        "update_relations",         "update_view",                "whoami",
+    };
+    try std.testing.expectEqual(@as(usize, 103), v1_tools.len);
+    for (v1_tools) |name| {
+        const found = findByOpOrTool(name);
+        try std.testing.expect(found != null);
+        try std.testing.expectEqualStrings(name, found.?.mcp_tool);
+    }
 }

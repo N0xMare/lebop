@@ -15,8 +15,31 @@ pub const RESOLVE_TEAM_BY_KEY_QUERY =
     \\      projects(first: 100) { nodes { id name } }
     \\    }
     \\  }
+    \\  projectStatuses(first: 50) { nodes { id name type } }
     \\}
 ;
+
+pub const PROJECT_STATUSES_QUERY =
+    \\query ProjectStatuses {
+    \\  projectStatuses(first: 50) { nodes { id name type } }
+    \\}
+;
+
+pub fn resolveProjectStatusId(parsed: std.json.Value, wanted: []const u8) ?[]const u8 {
+    const nodes = getNestedArray(parsed, &.{ "data", "projectStatuses", "nodes" }) orelse return null;
+    for (nodes) |n| {
+        if (n != .object) continue;
+        const id = getStr(n.object, "id") orelse continue;
+        if (std.mem.eql(u8, id, wanted)) return id;
+        if (getStr(n.object, "name")) |nm| {
+            if (std.ascii.eqlIgnoreCase(nm, wanted)) return id;
+        }
+        if (getStr(n.object, "type")) |tp| {
+            if (std.ascii.eqlIgnoreCase(tp, wanted)) return id;
+        }
+    }
+    return null;
+}
 
 pub const CREATE_ISSUE_MUTATION =
     \\mutation CreateIssue($input: IssueCreateInput!) {
@@ -38,7 +61,7 @@ pub const ARCHIVE_ISSUE_MUTATION =
 pub const LIST_PROJECTS_ALL_QUERY =
     \\query ListProjects($filter: ProjectFilter, $first: Int!, $after: String, $includeArchived: Boolean) {
     \\  projects(filter: $filter, first: $first, after: $after, includeArchived: $includeArchived) {
-    \\    nodes { id name description icon state url updatedAt archivedAt }
+    \\    nodes { id name description icon status { id name type } url updatedAt archivedAt }
     \\    pageInfo { hasNextPage endCursor }
     \\  }
     \\}
@@ -50,7 +73,7 @@ pub const LIST_PROJECTS_TEAM_QUERY =
     \\    nodes {
     \\      key
     \\      projects(filter: $filter, first: $first, after: $after, includeArchived: $includeArchived) {
-    \\        nodes { id name description icon state url updatedAt archivedAt }
+    \\        nodes { id name description icon status { id name type } url updatedAt archivedAt }
     \\        pageInfo { hasNextPage endCursor }
     \\      }
     \\    }
@@ -61,7 +84,7 @@ pub const LIST_PROJECTS_TEAM_QUERY =
 pub const GET_PROJECT_QUERY =
     \\query GetProject($id: String!) {
     \\  project(id: $id) {
-    \\    id name description content icon state url updatedAt startDate targetDate archivedAt
+    \\    id name description content icon status { id name type } url updatedAt startDate targetDate archivedAt
     \\    teams { nodes { id key name } }
     \\    lead { id name email }
     \\  }
@@ -306,7 +329,11 @@ pub fn formatProjectsList(
         try jw.objectField("icon");
         if (getStr(o, "icon")) |v| try jw.write(v) else try jw.write(null);
         try jw.objectField("state");
-        try jw.write(getStr(o, "state") orelse "");
+        try jw.write(getNestedStr(n, &.{ "status", "name" }) orelse getStr(o, "state") orelse "");
+        if (o.get("status")) |sv| {
+            try jw.objectField("status");
+            try jw.write(sv);
+        }
         try jw.objectField("url");
         try jw.write(getStr(o, "url") orelse "");
         try jw.objectField("updated_at");
@@ -386,7 +413,11 @@ pub fn formatProjectGet(
     try jw.objectField("icon");
     if (getStr(o, "icon")) |v| try jw.write(v) else try jw.write(null);
     try jw.objectField("state");
-    try jw.write(getStr(o, "state") orelse "");
+    try jw.write(getNestedStr(proj_val.?, &.{ "status", "name" }) orelse getStr(o, "state") orelse "");
+    if (o.get("status")) |sv| {
+        try jw.objectField("status");
+        try jw.write(sv);
+    }
     try jw.objectField("url");
     try jw.write(getStr(o, "url") orelse "");
     try jw.objectField("updated_at");

@@ -359,6 +359,123 @@ pub fn readCachedDescription(
     return std.Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(4 * 1024 * 1024)) catch null;
 }
 
+pub fn readCachedProjectContent(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    workspace: ?[]const u8,
+    project_id: []const u8,
+) !?[]u8 {
+    const lh = (try resolveLebopHome(arena, env)) orelse return null;
+    const ws = sanitizePathSeg(workspace orelse "default");
+    const safe_pid = sanitizePathSeg(project_id);
+    const p = try std.fmt.allocPrint(arena, "{s}/cache/{s}/projects/{s}/content.md", .{ lh, ws, safe_pid });
+    return std.Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(4 * 1024 * 1024)) catch null;
+}
+
+pub fn writePullProjectCache(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    workspace: ?[]const u8,
+    payload_json: []const u8,
+) !usize {
+    const lh = (try resolveLebopHome(arena, env)) orelse return 0;
+    const ws = sanitizePathSeg(workspace orelse "default");
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, payload_json, .{}) catch return 0;
+    if (parsed != .object) return 0;
+    var written: usize = 0;
+    if (parsed.object.get("project")) |pv| {
+        if (pv == .object) {
+            if (getStr(pv.object, "id")) |pid| {
+                const safe_pid = sanitizePathSeg(pid);
+                const pdir = try std.fmt.allocPrint(arena, "{s}/cache/{s}/projects/{s}", .{ lh, ws, safe_pid });
+                const content = getStr(pv.object, "content") orelse getStr(pv.object, "description") orelse "";
+                try writeFileAtomic(io, try std.fmt.allocPrint(arena, "{s}/content.md", .{pdir}), content);
+                written += 1;
+            }
+        }
+    }
+    if (parsed.object.get("issues")) |iv| {
+        if (iv == .array) {
+            const root = try std.fmt.allocPrint(arena, "{s}/cache/{s}/issues", .{ lh, ws });
+            for (iv.array.items) |iss| {
+                if (iss != .object) continue;
+                const ident = getStr(iss.object, "identifier") orelse continue;
+                if (!core.graphql.isSafeIssueIdentifier(ident)) continue;
+                const idir = try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, ident });
+                const desc = getStr(iss.object, "description") orelse "";
+                try writeFileAtomic(io, try std.fmt.allocPrint(arena, "{s}/description.md", .{idir}), desc);
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(desc, &digest, .{});
+                const hex = std.fmt.bytesToHex(digest, .lower);
+                const updated_at = getStr(iss.object, "updatedAt") orelse "";
+                const meta_json = try std.fmt.allocPrint(arena, "{{\"identifier\":\"{s}\",\"_server\":{{\"updated_at\":\"{s}\",\"description_hash\":\"{s}\"}}}}\n", .{ ident, updated_at, &hex });
+                try writeFileAtomic(io, try std.fmt.allocPrint(arena, "{s}/metadata.json", .{idir}), meta_json);
+                written += 1;
+            }
+        }
+    }
+    return written;
+}
+
+pub fn listCacheMarkdownPaths(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    workspace: ?[]const u8,
+) ![][]const u8 {
+    var paths: std.ArrayList([]const u8) = .empty;
+    const root = (try cacheIssuesRoot(arena, env, workspace)) orelse return paths.toOwnedSlice(arena);
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch return paths.toOwnedSlice(arena);
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        if (!core.graphql.isSafeIssueIdentifier(entry.name)) continue;
+        try paths.append(arena, try std.fmt.allocPrint(arena, "{s}/{s}/description.md", .{ root, entry.name }));
+    }
+    return paths.toOwnedSlice(arena);
+}
+
+pub fn deleteCleanCacheEntries(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    workspace: ?[]const u8,
+    dry_run: bool,
+) ![][]const u8 {
+    var pruned: std.ArrayList([]const u8) = .empty;
+    const root = (try cacheIssuesRoot(arena, env, workspace)) orelse return pruned.toOwnedSlice(arena);
+    const snap_json = try scanCacheSnapshotsJson(arena, io, env, workspace);
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, snap_json, .{}) catch return pruned.toOwnedSlice(arena);
+    if (parsed != .array) return pruned.toOwnedSlice(arena);
+    for (parsed.array.items) |item| {
+        if (item != .object) continue;
+        const mod = if (item.object.get("local_modified")) |v| (v == .bool and v.bool) else false;
+        if (mod) continue; // Never delete dirty user edits!
+        const ident = getStr(item.object, "identifier") orelse continue;
+        if (!core.graphql.isSafeIssueIdentifier(ident)) continue;
+        try pruned.append(arena, ident);
+        if (!dry_run) {
+            const p = try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, ident });
+            std.Io.Dir.cwd().deleteTree(io, p) catch {};
+        }
+    }
+    return pruned.toOwnedSlice(arena);
+}
+
+pub fn replaceMarkdownBodyPreservingFrontmatter(arena: std.mem.Allocator, existing: []const u8, new_body: []const u8) ![]u8 {
+    if (!std.mem.startsWith(u8, existing, "---\n") and !std.mem.startsWith(u8, existing, "---\r\n")) {
+        return arena.dupe(u8, new_body);
+    }
+    const after_open: usize = if (std.mem.startsWith(u8, existing, "---\r\n")) 5 else 4;
+    const close_rel = std.mem.find(u8, existing[after_open..], "\n---") orelse return arena.dupe(u8, new_body);
+    var header_end = after_open + close_rel + 4;
+    while (header_end < existing.len and (existing[header_end] == '\r' or existing[header_end] == '\n')) : (header_end += 1) {}
+    return std.fmt.allocPrint(arena, "{s}\n{s}", .{ existing[0..header_end], new_body });
+}
+
 pub fn savePublishReview(
     arena: std.mem.Allocator,
     io: std.Io,

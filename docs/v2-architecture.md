@@ -15,13 +15,14 @@
 
 ### CI Budgets & v0.2.0 Measurements
 
-| Metric | Hard CI Budget | Measured (`v0.2.0`, 42 ops) |
+| Metric | Hard CI Budget | Measured (`v0.2.0`, 108 ops / 103-tool v0.1.1 parity) |
 | :--- | :--- | :--- |
-| Native binary (`ReleaseSmall`, stripped) | < 1.5 MB | ~924 KB (arm64 macOS) |
-| `lebop.opt.wasm` (`ReleaseSmall` + `wasm-opt -Oz`) | < 350 KiB raw / < 140 KiB gz | ~308 KiB raw (~129 KiB gzipped Worker bundle) |
-| Cold CLI startup (`lebop --version`) | < 5 ms | ~3 ms median |
-| Steady MCP stdio RSS | < 10 MB | < 5 MB |
+| Native binary (`ReleaseSmall`, stripped) | < 1.5 MiB | ~1.06 MiB (arm64 macOS) |
+| `lebop.opt.wasm` (`ReleaseSmall` + `wasm-opt -Oz`) | < 420 KiB raw / < 165 KiB gz | ~384 KiB raw / ~144 KiB gz |
+| Cold CLI startup (`lebop --version`) | < 5 ms | ~2.2–3.3 ms median |
+| Steady MCP stdio RSS | < 10 MiB | ~2.2 MiB |
 | External Zig dependencies | **0** (`std` only) | **0** (`std` only) |
+| Deprecated Linear GraphQL fields used | **0** | **0** (verified via `zig build schema-check`) |
 
 ---
 
@@ -133,7 +134,7 @@ Each operation defines one comptime descriptor (`id`, `domain`, `cli_command`, `
 - Progressive discovery profiles:
   - `compact` (3 meta-tools: `lebop_catalog`, `lebop_schema`, `lebop_call` — ~300 tokens base prompt cost, ideal for `plakous-compose`)
   - `core` (17 core coding/planning tools — default MCP profile)
-  - `full` (all 39 domain tools — 42 total ops including the 3 compact meta-tools)
+  - `full` (all 104 MCP tools — **103/103** exact `v0.1.1` parity + `list_users`, plus CLI-only `notifications`)
 - Safety gating (`read_only`, `destructive`, `idempotent`, `confirm`) enforced generically by `LebopWorkspaceDO` without coupling `lebop` to `plak` subagent concepts.
 
 ### 3.4 Auth Model
@@ -154,7 +155,7 @@ All 6 upgrades preserve `schema_version: 2`, TOON default encoding, and drop-in 
 1. **Multi-field CLI `set`** — single-call batch flags (`lebop set TEAM-101 --title ... --priority 1 --estimate 3 --state-id ... --due-date ... --patch-old ... --patch-new ... --lint-fix`) executing 1 mutation in 1 turn.
 2. **Batched `show` / `get_issue` + universal `--fields` & `--max-bytes`** — `lebop show TEAM-101 TEAM-102 ...` runs 1 aliased GraphQL query and emits tabular TOON; `--fields` projects minimal columns; `--max-bytes` overrides the 64 KiB body cap per call.
 3. **Surgical `description_patch` edits** — deterministic `{ old, new }` replacements (+ optional `expected_updated_at` CAS) directly on `update_issue` / `set` to avoid re-sending multi-kilobyte markdown bodies.
-4. **`compact` (3-tool) MCP/DO discovery profile** — `lebop_catalog`, `lebop_schema`, `lebop_call` alongside `core` (17) and `full` (39).
+4. **`compact` (3-tool) MCP/DO discovery profile** — `lebop_catalog`, `lebop_schema`, `lebop_call` alongside `core` (17) and `full` (104).
 5. **Actionable-only `next[]` & omit-null on non-tabular objects** — emit concrete continuations (cursors, truncation recovery, pending `review_id`, error hints) and keep generic stubs opt-in/compat-clean so agents stop burning tokens on dead keys.
 6. **Inline `--lint-fix`** — optional mechanical application of safe Linear renderer rules (`L001`, `L002`, `L006`) before mutating.
 

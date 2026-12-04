@@ -146,4 +146,23 @@ pub fn build(b: *std.Build) void {
     run_e2e.addPassthruArgs();
     const e2e_step = b.step("e2e", "Run black-box CLI + MCP integration suite (pass -- --live for sandbox E2E)");
     e2e_step.dependOn(&run_e2e.step);
+
+    // 8. Pure-Zig Linear GraphQL Schema & Deprecation Auditor (`zig build schema-check [-- --fetch-sdl | --sdl <path>]`).
+    const schema_mod = b.createModule(.{
+        .root_source_file = b.path("tests/schema_check.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "lebop_core", .module = core_mod },
+            .{ .name = "lebop_native", .module = native_adapters_mod },
+        },
+    });
+    const schema_exe = b.addExecutable(.{
+        .name = "lebop-schema-check",
+        .root_module = schema_mod,
+    });
+    const run_schema = b.addRunArtifact(schema_exe);
+    run_schema.addPassthruArgs();
+    const schema_step = b.step("schema-check", "Audit all lebop GraphQL queries/mutations/inputs against live Linear introspection or official Linear SDK SDL");
+    schema_step.dependOn(&run_schema.step);
 }

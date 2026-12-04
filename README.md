@@ -9,8 +9,8 @@
 
 One `std`-only Zig Sans-IO core compiles to:
 
-1. **`lebop`** — a single **~924 KB** static native binary (~3 ms cold start) serving both the agent-first CLI and stdio MCP server (`compact` 3 / `core` 17 / `full` 39 tools), with optional `--remote <url>` routing to Cloudflare.
-2. **`lebop.wasm`** — a **~315 KB** (`wasm-opt -Oz`) `wasm32-freestanding` module embedded in [`cloudflare/`](cloudflare/) (`LebopWorkspaceDO`) for Streamable HTTP MCP, Linear webhooks, hot DO SQLite mirror, atomic issue leases, and global rate-limit governance.
+1. **`lebop`** — a single **~1.06 MiB** static native binary (~3 ms cold start, ~2.2 MiB RSS) serving both the agent-first CLI and stdio MCP server (`compact` 3 / `core` 17 / `full` 104 tools — **100% drop-in `v0.1.1` 103-tool parity** + `list_users`), with optional `--remote <url>` routing to Cloudflare.
+2. **`lebop.wasm`** — a **~384 KiB** raw / **~144 KiB** gzip (`wasm-opt -Oz`) `wasm32-freestanding` module embedded in [`cloudflare/`](cloudflare/) (`LebopWorkspaceDO`) for Streamable HTTP MCP, Linear webhooks, hot DO SQLite mirror, atomic issue leases, and global rate-limit governance.
 
 Auth uses a Linear **Personal API Key** (Settings → API in Linear). Machine output (`schema_version: 2`, TOON default for tabular payloads / compact JSON for flat payloads) is the default for agents.
 
@@ -111,15 +111,23 @@ lebop archive TEAM-101 --yes
 ```sh
 # Pull issues into ~/.lebop/cache/<workspace>/issues/<ID>/:
 lebop pull TEAM-101 TEAM-102
+lebop pull --project <project-uuid>
 lebop status
 lebop diff TEAM-101                         # Myers unified diff: local cache vs live remote
+lebop push --dry-run                        # preview stale-guarded cache push
+lebop push                                  # push modified cache entries (updatedAt CAS; --force --yes to bypass)
+lebop cache gc --dry-run                    # prune clean stale cache entries
 
 # Linear renderer markdown lint (L001-L006 + repo rules R001/R002):
 lebop lint path/to/doc.md --fix             # mechanical safe rewrites (L001/L002/L006) + post-fix diagnostics
 
 # Declarative project + issue directory plan:
 lebop plan validate plans/billing-api-v2
+lebop plan lint plans/billing-api-v2 --fix
+lebop plan apply plans/billing-api-v2 --dry-run
 lebop plan apply plans/billing-api-v2 --yes # creates project + topo-sorted issues + relations; writes linear_id back
+lebop plan diff plans/billing-api-v2
+lebop plan pull plans/billing-api-v2 --yes
 
 # Two-step hash-locked batch publish (for structured change sets):
 lebop publish review --changes-file changes.json
@@ -131,11 +139,20 @@ lebop publish apply --review-id <id> --hash <content_hash> --yes
 ```sh
 lebop whoami
 lebop users --limit 20
+lebop states --team TEAM
+lebop members TEAM
+lebop lookup state TEAM "In Progress"
 lebop cycles --team TEAM
 lebop labels --team TEAM
 lebop milestones --project-id <project-id>
 lebop docs --limit 20
 lebop initiatives --limit 20
+lebop project-update list --project-id <project-id>
+lebop initiative-update list --initiative-id <initiative-id>
+lebop view list
+lebop attachment list TEAM-101
+lebop agent-session list
+lebop notifications
 lebop history TEAM-101
 
 # Raw GraphQL (mutations require --allow-mutation --yes):
@@ -146,13 +163,13 @@ lebop raw 'query { viewer { id email } }'
 
 ## MCP server (native stdio & Cloudflare Streamable HTTP)
 
-`lebop` exposes the exact same 42-operation Zig core across three progressive MCP tool profiles:
+`lebop` exposes **100% drop-in `v0.1.1` MCP tool parity** (103/103 exact `v0.1.1` tool names + `list_users` + 3 compact meta-tools = **107 MCP-accessible ops**, plus CLI `notifications`) across three progressive profiles:
 
 | Profile | Tools | Best for |
 | :--- | :---: | :--- |
-| `compact` | **3** (`lebop_catalog`, `lebop_schema`, `lebop_call`) | Token-tight multi-tool agents (~300 tokens base prompt) |
+| `compact` | **3** (`lebop_catalog`, `lebop_schema`, `lebop_call`) | Token-tight multi-tool agents (~300 tokens base prompt; invokes all 104 domain tools) |
 | `core` *(default)* | **17** | Coding/planning day-loop (workspace explore/fetch, issues, comments, projects, search, history, pull/cache/publish, raw GraphQL) |
-| `full` | **39** | Program management (adds teams, users, cycles, labels, milestones, documents, initiatives, relations, plan validate, lint) |
+| `full` | **104** | Complete surface (103/103 `v0.1.1` tools + `list_users`: full CRUD on issues, comments, relations, attachments, projects/updates, initiatives/updates, docs, milestones, cycles, labels, views, agent sessions, lookups, plan/cache/auth/lint) |
 
 ### Native stdio MCP (`lebop mcp`)
 
@@ -221,7 +238,8 @@ src/
 ├── adapters/                  # Native HTTP/TLS + ~/.lebop FS + 7-symbol wasm32 ABI
 └── bin/                       # Native CLI + stdio MCP server + remote proxy
 tests/
-└── e2e.zig                    # Pure-Zig black-box E2E harness (offline + --live sandbox)
+├── e2e.zig                    # Pure-Zig black-box E2E harness (offline + --live sandbox)
+└── schema_check.zig           # Pure-Zig Linear GraphQL introspection & @linear/sdk SDL deprecation auditor
 cloudflare/                    # Isolated Cloudflare Workers + Durable Object Wasm pack
 ├── src/                       # wasm_host.ts, sqlite_mirror.ts, durable_object.ts, index.ts
 └── tests/                     # wasm.mjs, workerd.mjs, live-cf.mjs, live-webhook.mjs
@@ -246,6 +264,10 @@ zig build e2e -Doptimize=small         # Pure-Zig offline black-box CLI + MCP + 
 
 # Live E2E against a dedicated sandbox workspace (requires LEBOP_SANDBOX_TOKEN):
 zig build e2e -Doptimize=small -- --live
+
+# Audit all GraphQL queries/mutations/inputs against Linear (0 deprecated fields):
+zig build schema-check                  # Live Linear production GraphQL introspection
+zig build schema-check -- --fetch-sdl   # Official linear/linear @linear/sdk schema.graphql SDL
 ```
 
 Cloudflare pack tests (isolated inside `cloudflare/`):

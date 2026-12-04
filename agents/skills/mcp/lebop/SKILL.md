@@ -1,47 +1,52 @@
 ---
 name: lebop-mcp
-description: "Linear workspace research and writes via lebop v0.2.0 MCP tools (no shell required). Compact (3), core (17), and full (39) profiles across local stdio and Cloudflare DO Streamable HTTP: explore/fetch, batched get_issue, multi-field/patch update_issue, pull, reviewed publish, plans, lint, raw_graphql. Personal API key only; MCP medium only."
+description: "Linear workspace research and writes via lebop v0.2.0 MCP tools (no shell required) with 100% drop-in v0.1.1 103-tool parity. Compact (3), core (17), and full (104 = all 103 v0.1.1 names + list_users) profiles across local stdio and Cloudflare DO Streamable HTTP: explore/fetch, batched get_issue, multi-field/patch update_issue, bulk/unarchive, comments, relations, attachments, projects/initiatives + status updates, docs/milestones/cycles/labels, saved views, agent sessions, custom fields, lookups, plans, pull/diff/push/cache_gc/publish, lint, raw_graphql. Personal API key only; MCP medium only."
 ---
 
 # lebop-mcp
 
-Complete guide for **lebop v0.2.0 MCP** (native `std`-only Zig binary and Cloudflare `LebopWorkspaceDO` WASM runtime — zero Bun/Node runtime dependencies). Tool text is always **compact JSON** (`schema_version: 2`).
+Complete guide for **lebop v0.2.0 MCP** (native `std`-only Zig binary and Cloudflare `LebopWorkspaceDO` WASM runtime — zero Bun/Node runtime dependencies) with **100% drop-in `v0.1.1` 103-tool parity** (+ `list_users` = **104** MCP tools). Tool text is always **compact JSON** (`schema_version: 2`).
 
-**Transport & hot mirror:** The same MCP tools work identically over local stdio (`lebop mcp`) and remote Streamable HTTP (`https://<worker>/mcp` or `?profile=compact`). When responses include `"source": "do_sqlite_mirror"`, reads came from the hot Cloudflare DO cache; pass `fresh: true` only when a forced live Linear GraphQL read is needed.
+**Transport, local-FS & hot mirror:**
+- All **104** MCP tools work natively on local stdio MCP, including local-FS tools (`plan_validate`/`plan_lint`/`plan_apply`/`plan_diff`/`plan_pull` with `dir`, `push_changes`, `lint_files`, `cache_gc`, `list_workspaces`, `set_default_workspace`, `set_workspace_default_team`).
+- On remote Cloudflare Streamable HTTP MCP (`https://<worker>/mcp` or `?profile=compact`), prefer stateless tools (`lint_text`, `review_linear_changes`, `publish_linear_changes`, `update_issue` + `description_patch`, `plan_validate`/`plan_lint` with `files`, `diff_issue` with `local_description`, `diff_project` with `local_content`) over local-disk `dir`/`paths` tools.
+- When responses include `"source": "do_sqlite_mirror"`, reads came from the hot Cloudflare DO cache; pass `fresh: true` only when a forced live Linear GraphQL read is needed.
 
-**Identity:** Linear personal API key configured on the server/worker. Not an app-agent host. If lebop MCP tools are unavailable in this host, stop and report that. Do not invent HTTP clients or CLI shell commands — this is the **MCP** medium only.
+**Identity:** Linear personal API key configured on the server/worker. Not an app-agent host. If lebop MCP tools are unavailable in this host, stop and report that. Do not invent HTTP clients or shell commands — this is the **MCP** medium only.
 
 ## Profiles
 
 | Profile | Tools | When |
 |---------|-------|------|
-| **`compact`** | **3** (`lebop_catalog`, `lebop_schema`, `lebop_call`) | Minimal-context subagents; progressive discovery & typed dispatch over all 39 operations |
+| **`compact`** | **3** (`lebop_catalog`, `lebop_schema`, `lebop_call`) | Minimal-context subagents; progressive discovery & typed dispatch over all **104** MCP tools |
 | **`core`** (default) | **17** | Day-to-day research, batched reads, multi-field/patch writes, pull, reviewed publish, `raw_graphql` |
-| **`full`** | **39** | Direct schemas for teams, users, cycles, labels, milestones, documents, initiatives, relations, projects, plan validation, lint |
+| **`full`** | **104** | Direct schemas for all 103 exact `v0.1.1` MCP tool names + `list_users` |
 
 ### Compact tools (3)
 
-`lebop_catalog` (optional `domain`), `lebop_schema` (`op`), `lebop_call` (`op`, `arguments`) — `op` accepts either dot-names (`issues.get`) or MCP tool names (`get_issue`) for any of the 39 operations.
+`lebop_catalog` (optional `domain`), `lebop_schema` (`op`), `lebop_call` (`op`, `arguments`) — `op` accepts either dot-names (`issues.get`) or MCP tool names (`get_issue`) for any of the **104** tools.
 
 ### Core tools (17)
 
 `explore_linear_workspace`, `fetch_linear_workspace`, `get_issue`, `list_issues`, `update_issue`, `create_issue`, `list_comments`, `add_comment`, `list_projects`, `get_project`, `search_linear`, `list_issue_history`, `pull_issues`, `cache_status`, `review_linear_changes`, `publish_linear_changes`, `raw_graphql`
 
-### Extended tools added in `full` (22 more → 39 total)
+### Extended tools added in `full` (87 more → 104 total)
 
-- **Teams / users:** `list_teams`, `get_team`, `get_viewer`, `list_users`
-- **Issues / relations:** `archive_issue`, `create_relation`, `delete_relation`
-- **Projects / initiatives:** `create_project`, `update_project`, `list_initiatives`, `get_initiative`
-- **Docs / milestones / cycles / labels:** `list_documents`, `get_document`, `create_document`, `list_milestones`, `create_milestone`, `list_cycles`, `list_labels`, `create_label`, `delete_label`
-- **Plan / lint:** `validate_plan`, `lint_text`
+- **Teams / users / lookups / local auth & config (13):** `list_teams`, `get_team`, `list_workflow_states`, `list_team_members`, `whoami`, `refresh_whoami`, `list_users`, `lookup_label_by_name`, `lookup_state_by_name`, `lookup_user_by_email`, `list_workspaces`, `set_default_workspace`, `set_workspace_default_team`
+- **Issues / comments / relations / attachments (13):** `archive_issue`, `unarchive_issue`, `bulk_update_issues`, `update_comment`, `delete_comment`, `list_relations`, `add_relation`, `update_relations`, `delete_relation`, `list_attachments`, `link_url_to_issue`, `update_attachment`, `delete_attachment`
+- **Projects & project updates (7):** `create_project`, `update_project`, `soft_delete_project`, `list_project_updates`, `create_project_update`, `update_project_update`, `soft_delete_project_update`
+- **Initiatives & initiative updates (13):** `list_initiatives`, `get_initiative`, `create_initiative`, `update_initiative`, `archive_initiative`, `unarchive_initiative`, `soft_delete_initiative`, `initiative_add_project`, `initiative_remove_project`, `list_initiative_updates`, `create_initiative_update`, `update_initiative_update`, `soft_delete_initiative_update`
+- **Docs / milestones / cycles / labels (18):** `list_documents`, `get_document`, `create_document`, `update_document`, `soft_delete_document`, `list_milestones`, `get_milestone`, `create_milestone`, `update_milestone`, `delete_milestone`, `list_cycles`, `get_cycle`, `update_cycle`, `archive_cycle`, `list_labels`, `create_label`, `update_label`, `delete_label`
+- **Saved views / agent sessions / custom fields (11):** `list_views`, `get_view`, `create_view`, `update_view`, `delete_view`, `materialize_view`, `list_agent_sessions`, `get_agent_session`, `list_custom_fields`, `get_issue_custom_fields`, `set_issue_custom_field`
+- **Plans / sync / cache / diff / lint (12):** `plan_validate`, `plan_lint`, `plan_apply`, `plan_diff`, `plan_pull`, `pull_project`, `push_changes`, `diff_issue`, `diff_project`, `cache_gc`, `lint_text`, `lint_files`
 
 ## Kernel (always)
 
 - **Relations & comments on `get_issue`:** omitted by default; pass `include_relations: true` / `include_comments: true` when needed. Supports batched `identifiers: [...]`, `fields` projection, per-call `max_bytes`, and `fresh: true`.
-- **Surgical guarded edits:** prefer `description_patch: [{old, new}]` + `expected_updated_at` + `lint_fix: true` on `update_issue` (works identically on local stdio and remote Cloudflare MCP). Do not pass both `description` and `description_patch` together.
-- **Explicit confirmation:** pass **`confirm: true`** on `publish_linear_changes`, `archive_issue`, `delete_label`, `delete_relation`, and `raw_graphql` mutations (which also require `allow_mutation: true`).
+- **Surgical guarded edits:** prefer `description_patch: [{old, new}]` + `expected_updated_at` + `lint_fix: true` on `update_issue` (works identically on local stdio and remote Cloudflare MCP), stale-guarded `push_changes` (`dry_run: true` first, local stdio), or `review_linear_changes` → `publish_linear_changes`. Do not pass both `description` and `description_patch` together.
+- **Explicit confirmation:** pass **`confirm: true`** on `publish_linear_changes`, `archive_issue`, `unarchive_issue`, `delete_comment`, `delete_relation`, `delete_attachment`, `soft_delete_project`, `soft_delete_project_update`, `archive_initiative`, `unarchive_initiative`, `soft_delete_initiative`, `initiative_remove_project`, `soft_delete_initiative_update`, `soft_delete_document`, `delete_milestone`, `archive_cycle`, `delete_label`, `delete_view`, `plan_apply` (when `dry_run` is false), `plan_pull`, `push_changes` (when `force: true`), and `raw_graphql` mutations (which also require `allow_mutation: true`).
 - **Strict schema validation:** unknown keys return `invalid_arguments` (`unrecognized_keys`). On `compact`, inspect `lebop_schema` before calling `lebop_call` if unsure of field names.
-- **Multi-workspace:** pass `workspace` (org `urlKey`) per call when multi-ws; prefer pinning `LEBOP_WORKSPACE` (or worker workspace route) in host config.
+- **Multi-workspace:** pass `workspace` (org `urlKey`) per call when multi-ws; prefer pinning `LEBOP_WORKSPACE` (or worker workspace route) in host config. On local stdio, manage defaults with `list_workspaces`, `set_default_workspace`, and `set_workspace_default_team`.
 - **Large text:** primary bodies default to **64 KiB** UTF-8. Tune with `max_bytes` or pass `full_content: true` only when full wire text is required; never rewrite from a truncated body.
 - **Shared plans:** **one first-applier** until `linear_id` writeback is committed — parallel creation without shared ids produces duplicate Linear issues.
 - **Prefer first-class tools** over `raw_graphql`. Follow `next` stubs and `next_cursor`.
@@ -50,12 +55,12 @@ Complete guide for **lebop v0.2.0 MCP** (native `std`-only Zig binary and Cloudf
 
 | Level | Use for | Typical tools |
 |-------|---------|---------------|
-| **L0** | Orient / discover | `lebop_catalog` + `lebop_schema` (on `compact`), or host tool list |
-| **L1** | Find + batched read + multi-field/patch write | `list_issues`, `search_linear`, `get_issue`, `update_issue`, `add_comment`, `create_issue` |
-| **L2** | Research + pull/status + reviewed batch publish | `explore_linear_workspace`→`fetch_linear_workspace`, `pull_issues`, `cache_status`, `review_linear_changes`→`publish_linear_changes` |
-| **L3** | Extended PM (`full` or `compact` `lebop_call`) + escape hatch | `get_team`, `create_project`, `update_project`, `list_initiatives`, `get_initiative`, `create_document`, `create_milestone`, `create_relation`, `validate_plan`, `lint_text`, `raw_graphql` |
+| **L0** | Orient / discover / lookups | `lebop_catalog` + `lebop_schema` (on `compact`), `whoami`, `list_teams`, `get_team`, `list_workflow_states`, `list_team_members`, `lookup_*` |
+| **L1** | Find + batched read + write | `list_issues`, `search_linear`, `get_issue`, `update_issue`, `bulk_update_issues`, `add_comment`/`update_comment`/`delete_comment`, `create_issue`, `archive_issue`/`unarchive_issue`, `list_relations`/`add_relation`/`update_relations`/`delete_relation`, `list_attachments`/`link_url_to_issue` |
+| **L2** | Research + sync/diff/push + reviewed publish + plans | `explore_linear_workspace`→`fetch_linear_workspace`, `pull_issues`, `pull_project`, `cache_status`, `diff_issue`, `diff_project`, `push_changes`, `cache_gc`, `review_linear_changes`→`publish_linear_changes`, `plan_validate`/`plan_lint`/`plan_diff`/`plan_apply`/`plan_pull` |
+| **L3** | Full PM surface + observability + escape hatch | `create_project`/`update_project`/`soft_delete_project`, `*_project_update`, `*_initiative*`, `*_document`, `*_milestone`, `*_cycle`, `*_label`, `*_view`/`materialize_view`, `*_agent_session*`, `*_custom_field*`, `lint_text`/`lint_files`, `raw_graphql` |
 
-Do not call `pull_issues` for research-only.
+Do not call `pull_issues` or `pull_project` for research-only.
 
 ## Goal → tool chooser
 
@@ -63,27 +68,30 @@ Do not call `pull_issues` for research-only.
 |------|---------|
 | Progressive discovery (`compact`) | `lebop_catalog` → `lebop_schema` → `lebop_call` |
 | Workspace research | `explore_linear_workspace` → `fetch_linear_workspace` |
-| Filter issues | `list_issues` (slim default; `fields: "full"` or comma list; optional `fresh: true`) |
-| Search issues | `search_linear` |
+| Auth / workspaces / team defaults | `whoami`, `refresh_whoami`; local stdio: `list_workspaces`, `set_default_workspace`, `set_workspace_default_team` |
+| Teams / states / members / users / lookups | `list_teams`, `get_team`, `list_workflow_states`, `list_team_members`, `list_users`, `lookup_label_by_name`, `lookup_state_by_name`, `lookup_user_by_email` |
+| Filter & search issues | `list_issues` (slim default; `fields: "full"` or comma list; optional `fresh: true`), `search_linear` |
 | Read one or many issues | `get_issue` (`identifier` or batched `identifiers`, `fields`, `max_bytes`, `include_relations`, `include_comments`, `fresh`) |
-| Multi-field / patched update | `update_issue` (`title`, `description_patch`, `description`, `priority` `0..4`, `estimate`, `state_id`, `due_date`, `expected_updated_at`, `lint_fix`) |
-| Comments | `list_comments`, `add_comment` (`lint_fix: true`) |
-| Create / archive issue | `create_issue` (`lint_fix: true`), `archive_issue` (`confirm: true`, `full`/`compact`) |
-| Relations | `create_relation`, `delete_relation` (`confirm: true`, `full`/`compact`) |
-| Pull & freshness check | `pull_issues` (supports `TEAM-1..TEAM-5`), `cache_status` |
+| Multi-field / patched / bulk update | `update_issue` (`title`, `description_patch`, `description`, `priority` `0..4`, `estimate`, `state_id`, `due_date`, `expected_updated_at`, `lint_fix`), `bulk_update_issues` (1..50 issues) |
+| Create / archive / unarchive issue | `create_issue` (`lint_fix: true`), `archive_issue` (`confirm: true`), `unarchive_issue` (`confirm: true`) |
+| Comments | `list_comments`, `add_comment`, `update_comment`, `delete_comment` (`confirm: true`) |
+| Relations | `list_relations`, `add_relation`, `update_relations`, `delete_relation` (`confirm: true`) |
+| Attachments | `list_attachments`, `link_url_to_issue`, `update_attachment`, `delete_attachment` (`confirm: true`) |
+| Pull, diff, cache push & GC | `pull_issues`, `pull_project`, `cache_status`, `diff_issue`, `diff_project`, `push_changes` (local stdio), `cache_gc` (local stdio) |
 | Reviewed batch publish | `review_linear_changes` → `publish_linear_changes` (`review_id`, `content_hash`, `confirm: true`) |
-| Projects | `list_projects`, `get_project` (`core`); `create_project`, `update_project` (`full`/`compact`) |
-| Initiatives (read) | `list_initiatives`, `get_initiative` (`full`/`compact`) |
-| Docs / milestones / cycles / labels | `list_documents`/`get_document`/`create_document`, `list_milestones`/`create_milestone`, `list_cycles`, `list_labels`/`create_label`/`delete_label` (`full`/`compact`) |
-| Teams / users / history | `list_teams`, `get_team`, `get_viewer`, `list_users` (`full`/`compact`); `list_issue_history` (`core`) |
-| Declarative plan & lint | `validate_plan`, `lint_text` (`full`/`compact`) |
+| Declarative plans & lint | `plan_validate`, `plan_lint`, `plan_diff`, `plan_apply` (`dry_run: true` → `confirm: true`), `plan_pull` (`confirm: true`), `lint_text`, `lint_files` (local stdio) |
+| Projects & status updates | `list_projects`, `get_project`, `create_project`, `update_project`, `soft_delete_project`; `list/create/update/soft_delete_project_update` |
+| Initiatives & status updates | `list/get/create/update/archive/unarchive/soft_delete_initiative`, `initiative_add_project`, `initiative_remove_project`; `list/create/update/soft_delete_initiative_update` |
+| Docs / milestones / cycles / labels | `list/get/create/update/soft_delete_document`, `list/get/create/update/delete_milestone`, `list/get/update/archive_cycle`, `list/create/update/delete_label` |
+| Saved views / agent sessions / custom fields | `list/get/create/update/delete/materialize_view`, `list_agent_sessions`/`get_agent_session`, `list_custom_fields`/`get_issue_custom_fields`/`set_issue_custom_field` |
+| Issue audit history | `list_issue_history` |
 | Escape hatch | `raw_graphql` (mutations require `allow_mutation: true` and `confirm: true`) |
 
 ## Workflows
 
 ### Progressive discovery (`compact` profile)
 
-1. `lebop_catalog` with optional `domain` (`issues`, `projects`, `teams`, `relations`, `plan`, `lint`, `raw`, …).
+1. `lebop_catalog` with optional `domain` (`issues`, `projects`, `initiatives`, `teams`, `lookups`, `relations`, `attachments`, `views`, `plan`, `cache`, `lint`, `raw`, …).
 2. `lebop_schema` with `op` (e.g. `update_issue` or `issues.update`) to inspect exact fields and safety hints.
 3. `lebop_call` with `op` and schema-validated `arguments`.
 
@@ -92,26 +100,29 @@ Do not call `pull_issues` for research-only.
 1. `explore_linear_workspace` with `path` (`/`, `/teams`, `/projects`, `/issues`, `/initiatives`, `/documents`, `/cycles`), optional `team` (`/projects` and `/issues`), `query`, `limit`, `cursor`.
 2. `fetch_linear_workspace` with a fetchable `path` (`/issues/TEAM-101` or bare `TEAM-101`, `/projects/<uuid>`, `/documents/<uuid>`) and optional `max_bytes` / `full_content`.
 
-### Multi-field & surgical CAS update
+### Multi-field, surgical CAS & bulk updates
 
-- Discover workflow `state_id` UUIDs via `get_team` (`full` or `compact` `lebop_call`).
+- Discover workflow `state_id` UUIDs via `list_workflow_states`, `lookup_state_by_name`, or `get_team`.
 - Call `update_issue` with `identifier` and all fields to change in one call, using `description_patch: [{old, new, replace_all?}]`, `expected_updated_at`, and `lint_fix: true`.
+- For uniform updates across up to 50 issues, use `bulk_update_issues` (`identifiers`, `priority`, `estimate`, `state_id`, `assignee_id`, `project_id`, `cycle_id`, `due_date`).
 - Priority integers: `0` none, `1` urgent, `2` high, `3` medium, `4` low.
 
-### Reviewed batch publish
+### Pull, diff, cache push & reviewed batch publish
 
-1. Optionally call `pull_issues` (hydrates hot DO mirror on remote) and `cache_status` (auto-hydrated on DO when `cached_issues` is omitted) to inspect remote `updatedAt` freshness.
-2. Call `review_linear_changes` with `changes: [{op: "update"|"create"|"comment"|"archive", identifier?, …, expected_updated_at?}]` (and/or `plan_files: [{name, content}]`) to compute Myers unified diffs, CAS conflicts, lint warnings, `review_id`, and SHA-256 `content_hash`.
-3. Call `publish_linear_changes` with `review_id`, `content_hash`, `confirm: true` (and `changes` if not auto-hydrated from saved DO review).
+1. Call `pull_issues` (supports `TEAM-1..TEAM-5`) or `pull_project` to hydrate issues/projects (writes local cache on local stdio; populates hot DO mirror on remote).
+2. Call `cache_status` (auto-hydrated from local cache / DO mirror when `cached_issues` is omitted) and `diff_issue` / `diff_project` (pass inline `local_description` / `local_content` on remote HTTP).
+3. On local stdio, preview cached description edits with `push_changes` (`dry_run: true`) then push with CAS stale guard (`push_changes`, optional `lint_fix: true`); prune stale clean cache entries with `cache_gc` (`dry_run: true` first).
+4. Across both local stdio and remote Cloudflare HTTP, run stateless reviewed batch publish: `review_linear_changes` (`changes: [{op: "update"|"create"|"comment"|"archive", …}]` and/or `plan_files`) → `publish_linear_changes` (`review_id`, `content_hash`, `confirm: true`).
 
-### Declarative plan validation (`full` or `compact`)
+### Declarative plans (`full` or `compact`)
 
-- Pass virtual `files: [{name, content}]` (`_project.md` with `name` + `team` KEY; issue `*.md` with `title` + optional `slug`, `state`, `priority` `0..4`, `estimate`, `labels`, `parent`, `blocks`/`blocked_by`/`related`, `linear_id`) to `validate_plan` (checks frontmatter, refs, Kahn topological parent order, cycles, and lint count).
-- Repair markdown renderer quirks with `lint_text` (`fix: true`). One plan = one project + issues (no `_initiative.md` plan root).
+- **Local stdio:** pass local `dir` to `plan_validate`, `plan_lint` (`fix: true`), `plan_diff`, `plan_apply` (`dry_run: true` then `confirm: true` — creates project + topo-sorted issues + relations and writes `linear_id` back to frontmatter), and `plan_pull` (`confirm: true`).
+- **Remote Cloudflare Streamable HTTP:** pass inline virtual `files: [{name, content}]` to `plan_validate` and `plan_lint`, repair text with `lint_text` (`fix: true`), and realize via stateless tools (`create_project`, `review_linear_changes`→`publish_linear_changes` or `create_issue`, `add_relation`).
+- One plan = one project + issues (no `_initiative.md` plan root).
 
 ## Hazards & escape hatch
 
 - `content_hash` mismatch or already-applied `review_id` returns `cas_error`; re-run `review_linear_changes` for subsequent edits.
 - Linear stores one relation record per issue pair (last write wins); `duplicate` relations may cancel issues as Duplicate.
-- Renderer quirks: leave a blank line before `---` (`L006`); never start table cells with `N.` / `-` / `*` (`L001`/`L002`). Pass `lint_fix: true` or run `lint_text`.
-- **Escape hatch (`raw_graphql`):** Anything outside the 39 first-class tools — unarchiving issues, creating/attaching initiatives, project/initiative status updates, soft-deleting projects/documents/initiatives, custom fields/views, notifications, or reading agent sessions — runs via `raw_graphql` (pass `allow_mutation: true` and `confirm: true` for mutations).
+- Renderer quirks: leave a blank line before `---` (`L006`); never start table cells with `N.` / `-` / `*` (`L001`/`L002`). Pass `lint_fix: true` or run `lint_text` / `lint_files` / `plan_lint`.
+- **Escape hatch (`raw_graphql`):** All 104 tools are first-class; reserve `raw_graphql` (`allow_mutation: true` and `confirm: true` for mutations) strictly for niche Linear GraphQL fields or mutations outside the 104-tool surface.

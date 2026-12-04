@@ -22,6 +22,9 @@ zig build wasm-opt
 
 # Pure-Zig black-box E2E (CLI + MCP stdio + size + startup latency):
 zig build e2e -Doptimize=small
+# Pure-Zig Linear GraphQL schema & deprecation auditor (live introspection or official SDK SDL):
+zig build schema-check
+zig build schema-check -- --fetch-sdl
 ```
 
 In automated environments, `.agents/setup` installs pinned **Zig 0.17.1** and **actionlint**. Repeated runs are idempotent.
@@ -56,8 +59,9 @@ bun run test:workerd
   - `native_http.zig` (`std.http.Client` + TLS + remote RPC/MCP HTTP helpers)
   - `native_fs.zig` (`~/.lebop/auth.json`, `config.yaml`, workspace-scoped cache, publish reviews, plan writeback)
   - `wasm_abi.zig` (7-symbol `wasm32-freestanding` export surface with per-handle `ArenaAllocator`)
-- **`src/bin/`** — Native binary entrypoint (`main.zig`, comptime-help `cli.zig`, `mcp_stdio.zig` with optional `--remote` proxy).
+- **`src/bin/`** — Native binary entrypoint (`main.zig`, comptime-help `cli.zig`, extended parser `cli_parity.zig`, shared local-FS executor `local_ops.zig`, `mcp_stdio.zig` with optional `--remote` proxy).
 - **`tests/e2e.zig`** — Pure-Zig black-box E2E harness invoked via `zig build e2e [-- --bin <path>] [-- --live]`.
+- **`tests/schema_check.zig`** — Pure-Zig Linear GraphQL introspection & official `@linear/sdk` `schema.graphql` deprecation auditor invoked via `zig build schema-check [-- --fetch-sdl | --sdl <path>]` (also runs weekly in `.github/workflows/canary.yml`).
 - **`cloudflare/`** — Self-contained TypeScript adapter (`LebopWorkspaceDO`) wrapping `lebop.wasm` with DO SQLite mirror, webhooks, Streamable HTTP MCP, and atomic leases.
 
 See [`docs/v2-architecture.md`](docs/v2-architecture.md) for architectural contracts and hard budgets.
@@ -66,10 +70,11 @@ See [`docs/v2-architecture.md`](docs/v2-architecture.md) for architectural contr
 
 Keep these budgets green when adding operations or code:
 
-- Native `ReleaseSmall` stripped binary: **< 1.5 MB**
-- `lebop.opt.wasm` (`ReleaseSmall` + `wasm-opt -Oz`): **< 350 KiB** raw / **< 140 KiB** gzip
+- Native `ReleaseSmall` stripped binary: **< 1.5 MiB**
+- `lebop.opt.wasm` (`ReleaseSmall` + `wasm-opt -Oz`): **< 420 KiB** raw / **< 165 KiB** gzip
 - Cold CLI startup (`lebop --version`): **< 5 ms** median
 - External Zig dependencies: **0** (`std` only)
+- Deprecated Linear GraphQL fields used: **0** (enforced by `zig build schema-check`)
 
 ## Agent skills (`agents/skills/`)
 

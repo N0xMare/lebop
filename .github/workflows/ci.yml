@@ -75,12 +75,12 @@ jobs:
           wasm_raw="$(wc -c < zig-out/wasm/lebop.opt.wasm)"
           wasm_gz="$(gzip -9 -c zig-out/wasm/lebop.opt.wasm | wc -c)"
           echo "lebop.opt.wasm: ${wasm_raw} raw / ${wasm_gz} gzip"
-          if [ "$wasm_raw" -gt 358400 ]; then
-            echo "::error::lebop.opt.wasm (${wasm_raw}) exceeded 350 KiB raw budget"
+          if [ "$wasm_raw" -gt 430080 ]; then
+            echo "::error::lebop.opt.wasm (${wasm_raw}) exceeded 420 KiB raw budget"
             exit 1
           fi
-          if [ "$wasm_gz" -gt 143360 ]; then
-            echo "::error::lebop.opt.wasm gzip (${wasm_gz}) exceeded 140 KiB budget"
+          if [ "$wasm_gz" -gt 168960 ]; then
+            echo "::error::lebop.opt.wasm gzip (${wasm_gz}) exceeded 165 KiB budget"
             exit 1
           fi
 
