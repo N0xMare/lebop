@@ -14,68 +14,122 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    name: lint + typecheck + test
+  zig-check:
+    name: zig unit tests + native + wasm + size budgets + e2e
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .node-version
-
-      - name: install bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.5
-
-      - name: install deps
-        run: bun install --frozen-lockfile
-
-      - name: verify workflow action refs
-        run: node scripts/check-npm-pack.mjs --workflow-action-refs
+      - name: install zig 0.17.1 and binaryen
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz" -o /tmp/zig.tar.xz
+          tar -xf /tmp/zig.tar.xz -C /tmp
+          echo "/tmp/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          sudo apt-get update -qq && sudo apt-get install -y -qq binaryen
 
       - name: install actionlint
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
-      - name: actionlint
+      - name: lint workflows
         run: actionlint .github/workflows/*.yml
 
-      - name: biome
-        run: bun run check
+      - name: check zig formatting
+        run: zig fmt --check build.zig build.zig.zon src tests
 
-      - name: typecheck
-        run: bun run typecheck
+      - name: zig unit tests
+        run: zig build test --summary all
 
-      - name: test
-        run: bun run test
-
-      - name: package dry-run
-        run: bun run check:package
-
-      - name: compiled binary smoke
+      - name: build optimized native and wasm
         run: |
           set -euo pipefail
-          bun build ./bin/lebop.ts --compile --outfile lebop-ci-smoke
-          expected_version="$(node -p "require('./package.json').version")"
-          actual_version="$(./lebop-ci-smoke --version | tr -d '\r\n')"
-          if [ "$actual_version" != "$expected_version" ]; then
-            echo "::error::compiled binary reported $actual_version, expected $expected_version"
+          zig build -Doptimize=small
+          zig build wasm-opt
+
+      - name: pure-zig offline CLI and MCP e2e
+        run: zig build e2e -Doptimize=small
+
+      - name: cross-compile release matrix
+        run: |
+          set -euo pipefail
+          zig build -Dtarget=x86_64-linux-musl -Doptimize=small -p dist/linux-x64
+          zig build -Dtarget=aarch64-linux-musl -Doptimize=small -p dist/linux-arm64
+          zig build -Dtarget=aarch64-macos -Doptimize=small -p dist/darwin-arm64
+          zig build -Dtarget=x86_64-macos -Doptimize=small -p dist/darwin-x64
+          ls -lh dist/*/bin/lebop zig-out/wasm/lebop.opt.wasm
+
+      - name: enforce binary and wasm size budgets
+        run: |
+          set -euo pipefail
+          for bin in zig-out/bin/lebop dist/linux-x64/bin/lebop dist/linux-arm64/bin/lebop dist/darwin-arm64/bin/lebop dist/darwin-x64/bin/lebop; do
+            sz="$(wc -c < "$bin")"
+            echo "$bin: ${sz} bytes"
+            if [ "$sz" -gt 1572864 ]; then
+              echo "::error::$bin (${sz} bytes) exceeded 1.5 MiB budget"
+              exit 1
+            fi
+          done
+          wasm_raw="$(wc -c < zig-out/wasm/lebop.opt.wasm)"
+          wasm_gz="$(gzip -9 -c zig-out/wasm/lebop.opt.wasm | wc -c)"
+          echo "lebop.opt.wasm: ${wasm_raw} raw / ${wasm_gz} gzip"
+          if [ "$wasm_raw" -gt 358400 ]; then
+            echo "::error::lebop.opt.wasm (${wasm_raw}) exceeded 350 KiB raw budget"
             exit 1
           fi
-          ./lebop-ci-smoke --help > /dev/null
-          ./lebop-ci-smoke workspace --help > /dev/null
-          {
-            printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1"}}}'
-          } | timeout 12 ./lebop-ci-smoke mcp > mcp-initialize.json
-          EXPECTED_VERSION="$expected_version" node -e '
-            const fs = require("node:fs");
-            const lines = fs.readFileSync("mcp-initialize.json", "utf8").trim().split(/\n+/).filter(Boolean);
-            if (lines.length !== 1) throw new Error("expected one MCP response line, got " + lines.length);
-            const msg = JSON.parse(lines[0]);
-            if (msg.result?.protocolVersion !== "2024-11-05") throw new Error("MCP initialize protocolVersion mismatch");
-            if (msg.result?.serverInfo?.version !== process.env.EXPECTED_VERSION) throw new Error("MCP serverInfo.version mismatch");
-          '
+          if [ "$wasm_gz" -gt 143360 ]; then
+            echo "::error::lebop.opt.wasm gzip (${wasm_gz}) exceeded 140 KiB budget"
+            exit 1
+          fi
+
+      - name: verify agent skill frontmatter
+        run: |
+          set -euo pipefail
+          for pair in \
+            "cli/lebop:lebop-cli" \
+            "cli/lebop-program:lebop-cli-program" \
+            "cli/lebop-execution:lebop-cli-execution" \
+            "mcp/lebop:lebop-mcp" \
+            "mcp/lebop-program:lebop-mcp-program" \
+            "mcp/lebop-execution:lebop-mcp-execution"; do
+            rel="${pair%%:*}"
+            want="${pair##*:}"
+            got="$(sed -n 's/^name:[[:space:]]*//p' "agents/skills/${rel}/SKILL.md" | head -n1 | tr -d '\r')"
+            if [ "$got" != "$want" ]; then
+              echo "::error::agents/skills/${rel}/SKILL.md name='$got' != '$want'"
+              exit 1
+            fi
+          done
+
+  cloudflare-check:
+    name: cloudflare DO wasm + wrangler dry-run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: install bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: install zig 0.17.1 and binaryen
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz" -o /tmp/zig.tar.xz
+          tar -xf /tmp/zig.tar.xz -C /tmp
+          echo "/tmp/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          sudo apt-get update -qq && sudo apt-get install -y -qq binaryen
+
+      - name: build wasm and test cloudflare DO host
+        run: |
+          set -euo pipefail
+          zig build wasm-opt
+          mkdir -p cloudflare/wasm
+          cp zig-out/wasm/lebop.opt.wasm cloudflare/wasm/lebop.wasm
+          cd cloudflare
+          bun install --frozen-lockfile
+          bun run test:wasm
+          ./node_modules/.bin/wrangler deploy --dry-run

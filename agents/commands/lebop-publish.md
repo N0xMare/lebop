@@ -1,22 +1,20 @@
 ---
-description: Review then apply plan or cache changes via publish workflow (CLI)
-argument-hint: --plan <dir> | --cache [ids…] | apply <review_id>
+description: Review then apply structured change-set updates via hash-locked publish workflow (CLI)
+argument-hint: review --changes-file <file.json> | apply --review-id <id> --hash <hash> --yes
 ---
 
 **CLI only.** If `lebop` is missing, stop and report.
 
-**Review** (preview + store `review_id`):
+**Review** (validate + lint + compute `review_id` and `content_hash`):
 
 ```sh
-lebop publish review --plan <dir>
-# or
-lebop publish review --cache [IDS…]   # or --all-modified
+lebop publish review --changes-file <changes.json>
 ```
 
-**Apply** only the reviewed snapshot:
+**Apply** only the exact reviewed hash:
 
 ```sh
-lebop publish apply <review_id>
+lebop publish apply --review-id <review_id> --hash <content_hash> --yes
 ```
 
-Apply refuses if local review hash or remote `updatedAt` drifted.
+Apply refuses with `cas_error` if the reviewed `content_hash` does not match. For declarative markdown plan directories (`_project.md` + `*.md`), use `lebop plan validate <dir>` → `lebop plan apply <dir> --yes`.

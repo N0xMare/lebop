@@ -18,8 +18,7 @@ To use it:
 3. (Optional) Tweak titles, labels, priorities, and bodies to match a real
    project (this plan is project-rooted via `_project.md`, not a Linear Initiative).
 4. `lebop plan validate plans/getting-started-demo`
-5. `lebop plan apply plans/getting-started-demo --dry-run`
-6. `lebop plan apply plans/getting-started-demo`
+5. `lebop plan apply plans/getting-started-demo --yes`
 
 After the first apply, `linear_id:` is written back to each frontmatter and
 slug-based link entries (`blocks: [02-impl]`) are rewritten to the real

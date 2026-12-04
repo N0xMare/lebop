@@ -1,6 +1,6 @@
 ---
 description: Lint markdown for Linear renderer quirks (CLI)
-argument-hint: [paths…] [--fix] [--strict]
+argument-hint: <file-path | --text "..."> [--fix]
 ---
 
 **CLI only.** If `lebop` is missing, stop and report.
@@ -9,6 +9,6 @@ argument-hint: [paths…] [--fix] [--strict]
 lebop lint $ARGUMENTS
 ```
 
-Omit paths to lint the repo cache. `--fix` safe rewrites; `--strict` fail on warnings.
+Pass a file path or `--text "..."`. Add `--fix` to apply safe rewrites (L001/L002/L006) and return remaining diagnostics.
 
 Rules catch table-cell list markers and setext H2 (`text` + `---` with no blank line).

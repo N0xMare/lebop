@@ -1,0 +1,385 @@
+const std = @import("std");
+
+pub const OutputFormat = enum {
+    auto,
+    toon,
+    json,
+    pretty,
+
+    pub fn parse(raw: ?[]const u8) ?OutputFormat {
+        const s = raw orelse return null;
+        if (std.mem.eql(u8, s, "toon")) return .toon;
+        if (std.mem.eql(u8, s, "json")) return .json;
+        if (std.mem.eql(u8, s, "pretty")) return .pretty;
+        if (std.mem.eql(u8, s, "auto")) return .auto;
+        return null;
+    }
+};
+
+pub const ResolvedFormat = enum {
+    toon,
+    json,
+    pretty,
+};
+
+pub const DEFAULT_NESTED_DEPTH: usize = 3;
+
+/// Encode a JSON string into the requested agent wire format (TOON / compact JSON / pretty JSON).
+/// When `format == .auto`, mirrors v0.1.1 encode.ts heuristics: uniform tabular envelopes and
+/// shallow flat records emit TOON; deeply nested shapes fall back to compact JSON.
+pub fn encodeJsonForAgent(
+    gpa: std.mem.Allocator,
+    json_bytes: []const u8,
+    format: OutputFormat,
+) ![]u8 {
+    if (format == .json) return gpa.dupe(u8, json_bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_bytes, .{});
+    defer parsed.deinit();
+
+    const resolved = resolveFormat(parsed.value, format);
+    switch (resolved) {
+        .json => return gpa.dupe(u8, json_bytes),
+        .pretty => {
+            var out: std.Io.Writer.Allocating = .init(gpa);
+            errdefer out.deinit();
+            try std.json.Stringify.value(parsed.value, .{ .whitespace = .indent_2 }, &out.writer);
+            return out.toOwnedSlice();
+        },
+        .toon => {
+            var out: std.Io.Writer.Allocating = .init(gpa);
+            errdefer out.deinit();
+            try encodeToonValue(parsed.value, 0, &out.writer);
+            const slice = out.written();
+            if (slice.len > 0 and slice[slice.len - 1] == '\n') {
+                out.shrinkRetainingCapacity(slice.len - 1);
+            }
+            return out.toOwnedSlice();
+        },
+    }
+}
+
+pub fn resolveFormat(val: std.json.Value, requested: OutputFormat) ResolvedFormat {
+    return switch (requested) {
+        .pretty => .pretty,
+        .json => .json,
+        .toon => .toon,
+        .auto => {
+            if (isUniformListEnvelope(val)) return .toon;
+            if (maxDepth(val, 0) > DEFAULT_NESTED_DEPTH) return .json;
+            if (isUniformObjectArray(val) or isFlatObject(val)) return .toon;
+            return .json;
+        },
+    };
+}
+
+pub fn maxDepth(val: std.json.Value, depth: usize) usize {
+    return switch (val) {
+        .array => |arr| {
+            if (arr.items.len == 0) return depth + 1;
+            var best = depth + 1;
+            for (arr.items) |item| best = @max(best, maxDepth(item, depth + 1));
+            return best;
+        },
+        .object => |obj| {
+            if (obj.count() == 0) return depth + 1;
+            var best = depth + 1;
+            var it = obj.iterator();
+            while (it.next()) |entry| best = @max(best, maxDepth(entry.value_ptr.*, depth + 1));
+            return best;
+        },
+        else => depth,
+    };
+}
+
+fn isScalar(v: std.json.Value) bool {
+    return switch (v) {
+        .null, .bool, .integer, .float, .number_string, .string => true,
+        else => false,
+    };
+}
+
+fn isFlatObject(val: std.json.Value) bool {
+    if (val != .object) return false;
+    var it = val.object.iterator();
+    while (it.next()) |entry| {
+        const v = entry.value_ptr.*;
+        if (isScalar(v)) continue;
+        if (v == .array) {
+            for (v.array.items) |item| {
+                if (!isScalar(item)) return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn isUniformObjectArray(val: std.json.Value) bool {
+    if (val != .array) return false;
+    const items = val.array.items;
+    if (items.len == 0) return false;
+    if (items[0] != .object) return false;
+    const first_obj = items[0].object;
+    const expected_len = first_obj.count();
+    if (expected_len == 0) return false;
+
+    // Require every row to be an object with identical keys and scalar values (tabular TOON).
+    for (items) |row| {
+        if (row != .object) return false;
+        if (row.object.count() != expected_len) return false;
+        var it = first_obj.iterator();
+        while (it.next()) |entry| {
+            const rv = row.object.get(entry.key_ptr.*) orelse return false;
+            if (!isScalar(rv)) return false;
+        }
+    }
+    return true;
+}
+
+fn isNonRowEnvelopeKey(key: []const u8) bool {
+    const keys = [_][]const u8{
+        "schema_version", "ok",        "count",      "limit",  "has_more",
+        "next_cursor",    "truncated", "next",       "team",   "all_teams",
+        "query",          "scope",     "identifier", "status", "cmd",
+        "usage",          "s",         "error",      "hint",   "_meta",
+    };
+    for (keys) |k| {
+        if (std.mem.eql(u8, key, k)) return true;
+    }
+    return false;
+}
+
+fn isUniformListEnvelope(val: std.json.Value) bool {
+    if (val != .object) return false;
+    var it = val.object.iterator();
+    while (it.next()) |entry| {
+        if (isNonRowEnvelopeKey(entry.key_ptr.*)) continue;
+        if (isUniformObjectArray(entry.value_ptr.*)) return true;
+    }
+    return false;
+}
+
+fn writeIndent(w: *std.Io.Writer, indent: usize) !void {
+    for (0..indent) |_| try w.writeAll("  ");
+}
+
+fn encodeToonValue(val: std.json.Value, indent: usize, w: *std.Io.Writer) anyerror!void {
+    switch (val) {
+        .object => |obj| {
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const k = entry.key_ptr.*;
+                const v = entry.value_ptr.*;
+                try encodeToonField(k, v, indent, w);
+            }
+        },
+        .array => |arr| {
+            if (isUniformObjectArray(val)) {
+                try writeTabularArray(null, arr.items, indent, w);
+            } else if (isPrimitiveArray(arr.items)) {
+                try writeIndent(w, indent);
+                try w.print("[{d}]:", .{arr.items.len});
+                if (arr.items.len > 0) {
+                    try w.writeByte(' ');
+                    try writePrimitiveList(arr.items, w);
+                }
+                try w.writeByte('\n');
+            } else {
+                try writeIndent(w, indent);
+                try w.print("[{d}]:\n", .{arr.items.len});
+                for (arr.items) |item| {
+                    try writeListItem(item, indent + 1, w);
+                }
+            }
+        },
+        else => {
+            try writeIndent(w, indent);
+            try writeToonScalar(val, w);
+            try w.writeByte('\n');
+        },
+    }
+}
+
+fn encodeToonField(key: []const u8, val: std.json.Value, indent: usize, w: *std.Io.Writer) anyerror!void {
+    switch (val) {
+        .object => |obj| {
+            try writeIndent(w, indent);
+            try writeToonKey(key, w);
+            try w.writeAll(":\n");
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                try encodeToonField(entry.key_ptr.*, entry.value_ptr.*, indent + 1, w);
+            }
+        },
+        .array => |arr| {
+            if (isUniformObjectArray(val)) {
+                try writeTabularArray(key, arr.items, indent, w);
+            } else if (isPrimitiveArray(arr.items)) {
+                try writeIndent(w, indent);
+                try writeToonKey(key, w);
+                try w.print("[{d}]:", .{arr.items.len});
+                if (arr.items.len > 0) {
+                    try w.writeByte(' ');
+                    try writePrimitiveList(arr.items, w);
+                }
+                try w.writeByte('\n');
+            } else {
+                try writeIndent(w, indent);
+                try writeToonKey(key, w);
+                try w.print("[{d}]:\n", .{arr.items.len});
+                for (arr.items) |item| {
+                    try writeListItem(item, indent + 1, w);
+                }
+            }
+        },
+        else => {
+            try writeIndent(w, indent);
+            try writeToonKey(key, w);
+            try w.writeAll(": ");
+            try writeToonScalar(val, w);
+            try w.writeByte('\n');
+        },
+    }
+}
+
+fn writeTabularArray(key: ?[]const u8, items: []const std.json.Value, indent: usize, w: *std.Io.Writer) !void {
+    const first_obj = items[0].object;
+    try writeIndent(w, indent);
+    if (key) |k| try writeToonKey(k, w);
+    try w.print("[{d}]{{", .{items.len});
+    {
+        var it = first_obj.iterator();
+        var i: usize = 0;
+        while (it.next()) |entry| : (i += 1) {
+            if (i > 0) try w.writeByte(',');
+            try writeToonKey(entry.key_ptr.*, w);
+        }
+    }
+    try w.writeAll("}:\n");
+
+    for (items) |row| {
+        try writeIndent(w, indent + 1);
+        var it = first_obj.iterator();
+        var i: usize = 0;
+        while (it.next()) |entry| : (i += 1) {
+            if (i > 0) try w.writeByte(',');
+            const cell = row.object.get(entry.key_ptr.*).?;
+            try writeToonScalar(cell, w);
+        }
+        try w.writeByte('\n');
+    }
+}
+
+fn writeListItem(item: std.json.Value, indent: usize, w: *std.Io.Writer) anyerror!void {
+    if (item == .object) {
+        var it = item.object.iterator();
+        var first = true;
+        while (it.next()) |entry| {
+            if (first) {
+                first = false;
+                try writeIndent(w, indent);
+                try w.writeAll("- ");
+                try writeToonKey(entry.key_ptr.*, w);
+                if (isScalar(entry.value_ptr.*)) {
+                    try w.writeAll(": ");
+                    try writeToonScalar(entry.value_ptr.*, w);
+                    try w.writeByte('\n');
+                } else {
+                    try w.writeAll(":\n");
+                    try encodeToonValue(entry.value_ptr.*, indent + 2, w);
+                }
+            } else {
+                try encodeToonField(entry.key_ptr.*, entry.value_ptr.*, indent + 1, w);
+            }
+        }
+        if (first) {
+            try writeIndent(w, indent);
+            try w.writeAll("- {}\n");
+        }
+    } else {
+        try writeIndent(w, indent);
+        try w.writeAll("- ");
+        try writeToonScalar(item, w);
+        try w.writeByte('\n');
+    }
+}
+
+fn isPrimitiveArray(items: []const std.json.Value) bool {
+    for (items) |item| {
+        if (!isScalar(item)) return false;
+    }
+    return true;
+}
+
+fn writePrimitiveList(items: []const std.json.Value, w: *std.Io.Writer) !void {
+    for (items, 0..) |item, i| {
+        if (i > 0) try w.writeByte(',');
+        try writeToonScalar(item, w);
+    }
+}
+
+fn writeToonKey(key: []const u8, w: *std.Io.Writer) !void {
+    if (needsKeyQuoting(key)) {
+        try std.json.Stringify.encodeJsonString(key, .{}, w);
+    } else {
+        try w.writeAll(key);
+    }
+}
+
+fn needsKeyQuoting(key: []const u8) bool {
+    if (key.len == 0) return true;
+    for (key) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '.' or ch == '-')) return true;
+    }
+    return false;
+}
+
+fn writeToonScalar(val: std.json.Value, w: *std.Io.Writer) !void {
+    switch (val) {
+        .null => try w.writeAll("null"),
+        .bool => |b| try w.writeAll(if (b) "true" else "false"),
+        .integer => |n| try w.print("{d}", .{n}),
+        .float => |f| try w.print("{d}", .{f}),
+        .number_string => |s| try w.writeAll(s),
+        .string => |s| {
+            if (needsStringQuoting(s)) {
+                try std.json.Stringify.encodeJsonString(s, .{}, w);
+            } else {
+                try w.writeAll(s);
+            }
+        },
+        else => try std.json.Stringify.value(val, .{}, w),
+    }
+}
+
+fn needsStringQuoting(s: []const u8) bool {
+    if (s.len == 0) return true;
+    if (std.ascii.isWhitespace(s[0]) or std.ascii.isWhitespace(s[s.len - 1])) return true;
+    if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "null")) return true;
+    if (s[0] == '-' and (s.len == 1 or s[1] == ' ')) return true;
+    // Quote numeric-looking strings so decoders don't coerce them.
+    if (std.fmt.parseInt(i64, s, 10) != error.InvalidCharacter and std.fmt.parseInt(i64, s, 10) != error.Overflow) return true;
+    for (s) |ch| {
+        if (ch < 0x20 or ch == ',' or ch == ':' or ch == '"' or ch == '\\' or ch == '[' or ch == ']' or ch == '{' or ch == '}') {
+            return true;
+        }
+    }
+    return false;
+}
+
+test "encodeJsonForAgent emits compact tabular TOON for list envelopes" {
+    const gpa = std.testing.allocator;
+    const raw =
+        \\{"schema_version":2,"count":2,"teams":[{"id":"1","key":"LEB","name":"Lebop"},{"id":"t2","key":"ENG","name":"Core, Team"}]}
+    ;
+    const toon = try encodeJsonForAgent(gpa, raw, .auto);
+    defer gpa.free(toon);
+
+    try std.testing.expect(std.mem.find(u8, toon, "schema_version: 2") != null);
+    try std.testing.expect(std.mem.find(u8, toon, "teams[2]{id,key,name}:") != null);
+    // Numeric-looking string "1" stays quoted so TOON decoders preserve string type.
+    try std.testing.expect(std.mem.find(u8, toon, "  \"1\",LEB,Lebop") != null);
+    try std.testing.expect(std.mem.find(u8, toon, "  t2,ENG,\"Core, Team\"") != null);
+}

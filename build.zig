@@ -6,14 +6,14 @@ pub fn build(b: *std.Build) void {
 
     // 1. Pure Sans-IO core module (exported to Zig consumers; zero OS/network imports).
     const core_mod = b.addModule("lebop_core", .{
-        .root_source_file = b.path("zig/core/root.zig"),
+        .root_source_file = b.path("src/core/root.zig"),
         .target = target,
         .optimize = optimize,
     });
 
     // 2. Native adapters module (exported to native Zig consumers).
     const native_adapters_mod = b.addModule("lebop_native", .{
-        .root_source_file = b.path("zig/adapters/native.zig"),
+        .root_source_file = b.path("src/adapters/native.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
 
     // 3. Native CLI + stdio MCP executable.
     const exe_mod = b.createModule(.{
-        .root_source_file = b.path("zig/bin/main.zig"),
+        .root_source_file = b.path("src/bin/main.zig"),
         .target = target,
         .optimize = optimize,
         .strip = optimize != .debug,
@@ -51,14 +51,14 @@ pub fn build(b: *std.Build) void {
     ) orelse .small;
 
     const wasm_core_mod = b.createModule(.{
-        .root_source_file = b.path("zig/core/root.zig"),
+        .root_source_file = b.path("src/core/root.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
         .strip = wasm_optimize != .debug,
     });
 
     const wasm_mod = b.createModule(.{
-        .root_source_file = b.path("zig/adapters/wasm_abi.zig"),
+        .root_source_file = b.path("src/adapters/wasm_abi.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
         .strip = wasm_optimize != .debug,
@@ -89,7 +89,7 @@ pub fn build(b: *std.Build) void {
     wasm_step.dependOn(&install_wasm.step);
     b.getInstallStep().dependOn(&install_wasm.step);
 
-    // Optional `wasm-opt -Oz` step (invoked via `zig build wasm-opt`, or `-Dwasm-opt=/path/to/wasm-opt`).
+    // Optional `wasm-opt -Oz` step (`zig build wasm-opt`, or `-Dwasm-opt=/path/to/wasm-opt`).
     const wasm_opt_bin = b.option([]const u8, "wasm-opt", "Path to Binaryen wasm-opt binary") orelse "wasm-opt";
     const wasm_opt_step = b.step("wasm-opt", "Optimize zig-out/wasm/lebop.wasm with wasm-opt -Oz");
     const run_wasm_opt = b.addSystemCommand(&.{
@@ -113,7 +113,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run native lebop CLI");
     run_step.dependOn(&run_cmd.step);
 
-    // 6. Unit tests (core + native adapters + CLI).
+    // 6. Unit tests (colocated in src/core, src/adapters, src/bin).
     const test_step = b.step("test", "Run all Zig unit tests");
 
     const core_tests = b.addTest(.{ .root_module = core_mod });
@@ -127,4 +127,23 @@ pub fn build(b: *std.Build) void {
     const bin_tests = b.addTest(.{ .root_module = exe_mod });
     const run_bin_tests = b.addRunArtifact(bin_tests);
     test_step.dependOn(&run_bin_tests.step);
+
+    // 7. Black-box native CLI + stdio MCP integration & live E2E suite (`zig build e2e [-- --live]`).
+    const e2e_mod = b.createModule(.{
+        .root_source_file = b.path("tests/e2e.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "lebop_core", .module = core_mod },
+        },
+    });
+    const e2e_exe = b.addExecutable(.{
+        .name = "lebop-e2e",
+        .root_module = e2e_mod,
+    });
+    const run_e2e = b.addRunArtifact(e2e_exe);
+    run_e2e.step.dependOn(b.getInstallStep());
+    run_e2e.addPassthruArgs();
+    const e2e_step = b.step("e2e", "Run black-box CLI + MCP integration suite (pass -- --live for sandbox E2E)");
+    e2e_step.dependOn(&run_e2e.step);
 }

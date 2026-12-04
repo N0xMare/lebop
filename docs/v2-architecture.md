@@ -1,6 +1,6 @@
 # lebop v2 Architecture — Zig `std`-Only Library, Native CLI/MCP & Cloudflare Durable Object WASM
 
-**Status:** Active (Phase 0/1 baseline, Zig `0.17.1`, staged on `main` alongside v0.1.1 TS until Phase 4 cutover)
+**Status:** Live (`v0.2.0` pure-Zig cutover complete on Zig `0.17.1`, legacy TS/Bun removed)
 
 ---
 
@@ -11,16 +11,16 @@
 1. **`lebop_core` (Zig module)** — zero OS/network imports; compiles identically for native and `wasm32-freestanding`.
 2. **`lebop` (native static binary)** — standalone CLI + stdio MCP server using Zig `std.http.Client` + `std.crypto.tls` + `std.Io` + `~/.lebop/` storage (with optional `--remote <url>` mode to route through `LebopWorkspaceDO`).
 3. **`lebop.wasm` (`wasm32-freestanding`)** — embeddable Wasm module optimized with `-Doptimize=ReleaseSmall` + `wasm-opt -Oz` for Cloudflare Workers & Durable Objects.
-4. **`@lebop/cloudflare` (`bindings/cloudflare/`)** — thin TypeScript Durable Object adapter (`LebopWorkspaceDO`) exposing Workers RPC, Streamable HTTP MCP, Linear webhook ingestion, hot DO SQLite mirror, atomic issue leases, and global rate-limit governance.
+4. **`@lebop/cloudflare` (`cloudflare/`)** — self-contained TypeScript Durable Object adapter (`LebopWorkspaceDO`) exposing Workers RPC, Streamable HTTP MCP, Linear webhook ingestion, hot DO SQLite mirror, atomic issue leases, and global rate-limit governance.
 
-### CI Budgets (Tracked from Phase 1)
+### CI Budgets & v0.2.0 Measurements
 
-| Metric | Phase 1 Vertical Slice | Full 103-Op Target |
+| Metric | Hard CI Budget | Measured (`v0.2.0`, 42 ops) |
 | :--- | :--- | :--- |
-| Native binary (`ReleaseSmall`, stripped) | < 700 KB | < 1.5 MB |
-| `lebop.wasm` (`ReleaseSmall` + `wasm-opt -Oz`) | < 120 KB raw / < 50 KB gz | < 350 KB raw / < 140 KB gz |
-| Cold CLI startup (`lebop --version`) | < 5 ms | < 5 ms |
-| Steady MCP stdio RSS | < 8 MB | < 10 MB |
+| Native binary (`ReleaseSmall`, stripped) | < 1.5 MB | ~924 KB (arm64 macOS) |
+| `lebop.opt.wasm` (`ReleaseSmall` + `wasm-opt -Oz`) | < 350 KiB raw / < 140 KiB gz | ~308 KiB raw (~129 KiB gzipped Worker bundle) |
+| Cold CLI startup (`lebop --version`) | < 5 ms | ~3 ms median |
+| Steady MCP stdio RSS | < 10 MB | < 5 MB |
 | External Zig dependencies | **0** (`std` only) | **0** (`std` only) |
 
 ---
@@ -28,41 +28,58 @@
 ## 2. Package & Directory Layout
 
 ```text
-build.zig                         # Root Zig 0.17.1 build: lebop_core, native lebop, lebop.wasm, zig tests
-zig/
+build.zig                         # Root Zig 0.17.1 build: lebop_core, native lebop, lebop.wasm, test, e2e
+build.zig.zon                     # Zero-dependency Zig package manifest (v0.2.0)
+src/
 ├── core/                         # Pure Sans-IO core (0 OS/net imports — compiles native + wasm32)
 │   ├── root.zig                  # Public core barrel
-│   ├── version.zig               # Version + SCHEMA_VERSION = 2
+│   ├── version.zig               # Version ("0.2.0") + SCHEMA_VERSION = 2
 │   ├── errors.zig                # LebopError taxonomy (auth/config/validation/invalid_arguments/cas/network/rate_limit/not_found/permission)
-│   ├── envelope.zig              # schema_version: 2 result & error envelopes, _meta.linear_api, omit-null helpers
 │   ├── toon.zig                  # Agent TOON serializer + auto depth/tabular format selector
 │   ├── content_size.zig          # UTF-8 byte-cap truncation & content policy (default 64 KiB + per-call max_bytes)
 │   ├── rate_limit.zig            # Linear x-ratelimit-* header parser + exponential backoff / retry FSM
 │   ├── graphql.zig               # Linear GraphQL POST builder, response/error mapper, auth header (PAK vs Bearer)
 │   ├── lint.zig                  # Linear renderer rules L001-L006 + repo rules R001 + PikeVM R002
 │   ├── patch.zig                 # Deterministic search/replace body patching + auto-lint option
+│   ├── diff.zig                  # Pure Myers unified diff engine
+│   ├── plan.zig                  # Declarative markdown plan parser, validator & topo-sort
+│   ├── yaml.zig                  # Zero-dep strict YAML subset parser & line-preserving patcher
+│   ├── regex.zig                 # Linear-time PikeVM regex engine (ReDoS-safe)
 │   ├── webhook.zig               # Pure HMAC-SHA256 verification (Linear-Signature + timestamp) + mirror/event normalization
 │   ├── ports.zig                 # Step/Effect FSM contract (HttpRequest, HttpResponse, Effect, Store ops)
-│   ├── ops.zig                   # Comptime Operation registry (single source of truth for CLI/MCP/WASM + JSON Schema emitter)
+│   ├── ops.zig                   # Comptime Operation registry (42 ops: compact 3 / core 17 / full 39 + JSON Schema emitter)
+│   ├── ops_workspace.zig         # Workspace explore/fetch & plan validation formatters
+│   ├── ops_projects.zig          # Project list/get/create/update formatters
+│   ├── ops_social.zig            # Comments, history & search formatters
+│   ├── ops_extended.zig          # Extended domain (teams, users, cycles, labels, milestones, docs, initiatives, relations)
 │   ├── session.zig               # Per-invocation Session engine (ArenaAllocator-owned FSM driving multi-step ops)
 │   └── mcp_proto.zig             # Transport-agnostic JSON-RPC 2.0 MCP router (compact / core / full profiles + strict validator)
 ├── adapters/
-│   ├── native_http.zig           # std.http.Client + std.crypto.tls + std.Io.Group batch executor
-│   ├── native_fs.zig             # ~/.lebop/ auth.json v2 + config + cache + atomic writes + symlink/perm guards
+│   ├── native.zig                # Native adapters barrel
+│   ├── native_http.zig           # std.http.Client + std.crypto.tls + remote RPC/MCP HTTP bridge
+│   ├── native_fs.zig             # ~/.lebop/ auth.json v2 + config + cache + publish reviews + atomic writes
 │   └── wasm_abi.zig              # 7-symbol wasm32-freestanding ABI (per-handle ArenaAllocator, DO re-entrancy safe)
 └── bin/
     ├── main.zig                  # CLI + `lebop mcp` + optional `--remote` entrypoint
-    ├── cli.zig                   # Comptime-driven arg parser, dense TOON help, multi-field `set`, minimal-ANSI `--human`
-    └── mcp_stdio.zig             # Line-delimited stdio loop over core/mcp_proto.zig
-bindings/
-└── cloudflare/
-    ├── wrangler.jsonc            # Single Worker exporting LebopWorkspaceDO (SQLite migrations)
-    ├── package.json              # Wrangler + vitest/miniflare dev dependencies
-    └── src/
-        ├── wasm_host.ts          # Instantiates lebop.wasm, drives Step/Effect loop via fetch() + setTimeout()
-        ├── sqlite_mirror.ts      # DO SQLite tables (`lebop_*`), mirror queries, echo dedupe, atomic leases
-        ├── durable_object.ts     # Composable `createLebopRuntime` + `LebopWorkspaceDO` (Workers RPC, MCP HTTP, Webhooks)
-        └── index.ts              # Worker router (`/webhooks/linear`, `/mcp`, `/rpc`, `/health`)
+    ├── cli.zig                   # Comptime-driven arg parser, dense TOON help, per-command --help, multi-field `set`
+    └── mcp_stdio.zig             # Line-delimited stdio loop over core/mcp_proto.zig + remote HTTP proxy
+tests/
+└── e2e.zig                       # Pure-Zig black-box E2E harness (offline CLI/MCP/size/perf + --live sandbox)
+cloudflare/
+├── wrangler.jsonc                # Single Worker exporting LebopWorkspaceDO (SQLite migrations)
+├── package.json                  # Wrangler + deploy/test scripts (isolated from Zig root)
+├── deploy.mjs                    # Automated deploy + secret sync helper
+├── sync-agy-mcp.mjs              # Local Antigravity MCP config helper
+├── src/
+│   ├── wasm_host.ts              # Instantiates lebop.wasm, drives Step/Effect loop via fetch() + setTimeout()
+│   ├── sqlite_mirror.ts          # DO SQLite tables (`lebop_*`), mirror queries, echo dedupe, atomic leases
+│   ├── durable_object.ts         # Composable `createLebopRuntime` + `LebopWorkspaceDO` (Workers RPC, MCP HTTP, Webhooks)
+│   └── index.ts                  # Worker router (`/webhooks/linear`, `/mcp`, `/rpc`, `/health`)
+└── tests/
+    ├── wasm.mjs                  # Raw Wasm ABI + concurrent re-entrancy test
+    ├── workerd.mjs               # Local workerd Durable Object suite
+    ├── live-cf.mjs               # Deployed Worker E2E suite
+    └── live-webhook.mjs          # Deployed Worker live Linear webhook round-trip
 ```
 
 ---
@@ -116,7 +133,7 @@ Each operation defines one comptime descriptor (`id`, `domain`, `cli_command`, `
 - Progressive discovery profiles:
   - `compact` (3 meta-tools: `lebop_catalog`, `lebop_schema`, `lebop_call` — ~300 tokens base prompt cost, ideal for `plakous-compose`)
   - `core` (17 core coding/planning tools — default MCP profile)
-  - `full` (all 103 tools — Phase 3 parity)
+  - `full` (all 39 domain tools — 42 total ops including the 3 compact meta-tools)
 - Safety gating (`read_only`, `destructive`, `idempotent`, `confirm`) enforced generically by `LebopWorkspaceDO` without coupling `lebop` to `plak` subagent concepts.
 
 ### 3.4 Auth Model
@@ -134,12 +151,12 @@ Each operation defines one comptime descriptor (`id`, `domain`, `cli_command`, `
 
 All 6 upgrades preserve `schema_version: 2`, TOON default encoding, and drop-in CLI/MCP wire parity:
 
-1. **Multi-field CLI `set`** — keep `lebop set <field> <ID> <val>` intact, and add multi-field batch flags (`lebop set TEAM-101 --state ... --priority ... --assignee ... --labels +a,-b`) executing 1 mutation in 1 turn.
+1. **Multi-field CLI `set`** — single-call batch flags (`lebop set TEAM-101 --title ... --priority 1 --estimate 3 --state-id ... --due-date ... --patch-old ... --patch-new ... --lint-fix`) executing 1 mutation in 1 turn.
 2. **Batched `show` / `get_issue` + universal `--fields` & `--max-bytes`** — `lebop show TEAM-101 TEAM-102 ...` runs 1 aliased GraphQL query and emits tabular TOON; `--fields` projects minimal columns; `--max-bytes` overrides the 64 KiB body cap per call.
 3. **Surgical `description_patch` edits** — deterministic `{ old, new }` replacements (+ optional `expected_updated_at` CAS) directly on `update_issue` / `set` to avoid re-sending multi-kilobyte markdown bodies.
-4. **`compact` (3-tool) MCP/DO discovery profile** — `lebop_catalog`, `lebop_schema`, `lebop_call` alongside `core` (17) and `full` (103).
+4. **`compact` (3-tool) MCP/DO discovery profile** — `lebop_catalog`, `lebop_schema`, `lebop_call` alongside `core` (17) and `full` (39).
 5. **Actionable-only `next[]` & omit-null on non-tabular objects** — emit concrete continuations (cursors, truncation recovery, pending `review_id`, error hints) and keep generic stubs opt-in/compat-clean so agents stop burning tokens on dead keys.
-6. **Inline `--lint-fix`** — optional mechanical application of safe Linear renderer rules (`L001`–`L003`) before mutating.
+6. **Inline `--lint-fix`** — optional mechanical application of safe Linear renderer rules (`L001`, `L002`, `L006`) before mutating.
 
 ---
 
@@ -156,6 +173,6 @@ Bundled as a composable runtime (`createLebopRuntime(sql, env, { tablePrefix: "l
 - `lebop_events(seq, event_type, entity_id, payload_json, created_at)` — normalized webhook event log for Root Agent wakeups
 
 ### RPC & HTTP Endpoints
-- **Workers RPC:** `listTools(profile, policy)`, `invoke(op, args, policy)`, `claimLease(...)`, `renewLease(...)`, `releaseLease(...)`, `drainEvents(sinceSeq)`
+- **Workers RPC:** `listTools(profile, policy)`, `invoke(op, args, policy)`, `claimLease(...)` (re-entrant renewal for same holder), `releaseLease(...)`, `drainEvents(sinceSeq)`
 - **HTTP:** `POST /mcp` (Streamable HTTP MCP, bearer-protected via `LEBOP_REMOTE_TOKEN`), `POST /rpc` (remote CLI `--remote` transport), `POST /webhooks/linear` (HMAC-SHA256 verified via `lebop_ingest_webhook`), `GET /health`
 - **Freshness model:** Reads check the hot DO SQLite mirror by default (when mirror is populated & within freshness policy), with `fresh: true` forcing live GraphQL and automatic transparent fallback to live GraphQL when webhooks are not yet configured.

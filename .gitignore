@@ -12,7 +12,7 @@ auth.json
 /cache/
 
 # Claude Code per-project local state (permissions allowlist, etc.) — user-local,
-# not for the repo. The tracked `claude/` (no dot) is the agent integration assets;
+# not for the repo. The tracked `agents/` dir holds the agent integration assets;
 # `.claude/` (with dot) is the harness's local config.
 .claude/
 
@@ -22,12 +22,14 @@ docs/local/
 # Thread-local orb portal registrations are not project configuration.
 .amp/portals/
 
-# Zig v2 build caches & outputs
+# Zig build caches & outputs
 .zig-cache/
 zig-out/
 
-# Cloudflare Workers local dev secrets & wrangler state
+# Cloudflare Workers local dev secrets, wrangler state, and copied WASM artifact
 .dev.vars*
 .wrangler/
-bindings/cloudflare/wasm/*.wasm
+cloudflare/wasm/*.wasm
+cloudflare/.wrangler/
+cloudflare/node_modules/
 

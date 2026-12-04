@@ -1,0 +1,14 @@
+.{
+    .name = .lebop,
+    .version = "0.2.0",
+    .fingerprint = 0x6f2b737a9e376eba,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "LICENSE",
+        "README.md",
+    },
+}

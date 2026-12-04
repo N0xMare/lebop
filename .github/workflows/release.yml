@@ -13,536 +13,166 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Gate every release on the same correctness checks that CI runs on `main`.
-  # Without this, `git tag v0.0.X && git push --tags` from an unreviewed
-  # branch would publish without typecheck/biome/test ever running.
-  gate:
-    name: gate (test + typecheck + biome + version-tag match)
+  gate-and-build:
+    name: gate + cross-compile all release targets
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .node-version
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.5
-      - name: install deps
-        run: bun install --frozen-lockfile
-      - name: verify workflow action refs
-        run: node scripts/check-npm-pack.mjs --workflow-action-refs
 
-      - name: install actionlint
+      - name: install zig 0.17.1 and binaryen
         run: |
-          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          curl -fsSL "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz" -o /tmp/zig.tar.xz
+          tar -xf /tmp/zig.tar.xz -C /tmp
+          echo "/tmp/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          sudo apt-get update -qq && sudo apt-get install -y -qq binaryen
 
-      - name: actionlint
-        run: actionlint .github/workflows/*.yml
-      - name: assert package.json.version matches tag
-        # Tagging v0.0.4 with package.json still saying "0.0.3" would publish a
-        # binary that lies about its own --version. Fail fast.
+      - name: assert tag matches versions and formatting
         run: |
+          set -euo pipefail
           tag="${{ github.ref_name }}"
           expected="${tag#v}"
-          actual=$(node -e 'process.stdout.write(require("./package.json").version)')
-          if [ "$actual" != "$expected" ]; then
-            echo "::error::tag $tag implies version $expected, but package.json says $actual"
+          ver_zig="$(sed -n 's/^pub const VERSION[^"]*"\([^"]*\)".*/\1/p' src/core/version.zig | head -n1)"
+          ver_zon="$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' build.zig.zon | head -n1)"
+          ver_cf="$(sed -n 's/.*"version": "\([^"]*\)".*/\1/p' cloudflare/package.json | head -n1)"
+          ver_do="$(sed -n 's/.*serverInfo:.*version: "\([^"]*\)".*/\1/p' cloudflare/src/durable_object.ts | head -n1)"
+          if [ "$ver_zig" != "$expected" ] || [ "$ver_zon" != "$expected" ] || [ "$ver_cf" != "$expected" ] || [ "$ver_do" != "$expected" ]; then
+            echo "::error::tag $tag expects $expected, got version.zig=$ver_zig build.zig.zon=$ver_zon cloudflare/package.json=$ver_cf durable_object.ts=$ver_do"
             exit 1
           fi
-      - name: typecheck
-        run: bun run typecheck
-      - name: biome
-        run: bun run check
-      - name: tests
-        run: bun run test
-      - name: package dry-run
-        run: bun run check:package
+          zig fmt --check build.zig build.zig.zon src tests
 
-  build:
-    name: build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    needs: gate
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target: bun-darwin-arm64
-            asset: lebop-darwin-arm64
-          - os: macos-15-intel
-            target: bun-darwin-x64
-            asset: lebop-darwin-x64
-          - os: ubuntu-24.04
-            target: bun-linux-x64
-            asset: lebop-linux-x64
-          - os: ubuntu-24.04-arm
-            target: bun-linux-arm64
-            asset: lebop-linux-arm64
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: zig unit tests
+        run: zig build test --summary all
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .node-version
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.5
-
-      - name: install deps
-        run: bun install --frozen-lockfile
-
-      - name: compile
+      - name: cross-compile all native binaries + optimized wasm
         run: |
-          bun build ./bin/lebop.ts \
-            --compile \
-            --target=${{ matrix.target }} \
-            --outfile ${{ matrix.asset }}
+          set -euo pipefail
+          mkdir -p release-assets
+          zig build -Dtarget=x86_64-linux-musl -Doptimize=small -p dist/linux-x64
+          zig build -Dtarget=aarch64-linux-musl -Doptimize=small -p dist/linux-arm64
+          zig build -Dtarget=aarch64-macos -Doptimize=small -p dist/darwin-arm64
+          zig build -Dtarget=x86_64-macos -Doptimize=small -p dist/darwin-x64
+          zig build wasm-opt
 
-      - name: smoke
-        # `--version` and `--help` both short-circuit before any subcommand
-        # registration runs, so they wouldn't catch a binary that crashes the
-        # moment it tries to load a real command. Exercise the subcommand
-        # tree (forces every `register*` import to evaluate) AND verify the
-        # MCP stdio transport can handshake — both are pre-auth so they can
-        # run in CI without credentials.
-        run: |
-          expected_version=$(node -e 'process.stdout.write(require("./package.json").version)')
-          cli_version=$(./${{ matrix.asset }} --version | tr -d '\r\n')
-          if [ "$cli_version" != "$expected_version" ]; then
-            echo "::error::CLI --version reported $cli_version, expected $expected_version"
-            exit 1
-          fi
-          ./${{ matrix.asset }} --help > /dev/null
-          ./${{ matrix.asset }} list --help > /dev/null
-          ./${{ matrix.asset }} plan --help > /dev/null
-          ./${{ matrix.asset }} mcp --help > /dev/null
-          ./${{ matrix.asset }} project --help > /dev/null
-          ./${{ matrix.asset }} initiative --help > /dev/null
-          ASSET="./${{ matrix.asset }}" EXPECTED_VERSION="$expected_version" node <<'NODE'
-          const { spawn } = require("node:child_process");
+          cp dist/linux-x64/bin/lebop release-assets/lebop-linux-x64
+          cp dist/linux-arm64/bin/lebop release-assets/lebop-linux-arm64
+          cp dist/darwin-arm64/bin/lebop release-assets/lebop-darwin-arm64
+          cp dist/darwin-x64/bin/lebop release-assets/lebop-darwin-x64
+          cp zig-out/wasm/lebop.opt.wasm release-assets/lebop.opt.wasm
 
-          const child = spawn(process.env.ASSET, ["mcp"], { stdio: ["pipe", "pipe", "pipe"] });
-          let stdout = "";
-          let stderr = "";
-          let completed = false;
+          (cd release-assets && sha256sum lebop-darwin-arm64 lebop-darwin-x64 lebop-linux-x64 lebop-linux-arm64 lebop.opt.wasm > SHA256SUMS)
+          ls -lh release-assets
 
-          function fail(message) {
-            if (completed) return;
-            completed = true;
-            clearTimeout(timer);
-            child.kill("SIGTERM");
-            console.error(`::error::${message}`);
-            if (stdout.trim()) console.error(`stdout:\n${stdout}`);
-            if (stderr.trim()) console.error(`stderr:\n${stderr}`);
-            process.exit(1);
-          }
-
-          const timer = setTimeout(() => fail("MCP initialize handshake timed out"), 8000);
-
-          child.stderr.on("data", (chunk) => {
-            stderr += chunk.toString();
-          });
-
-          child.stdout.on("data", (chunk) => {
-            stdout += chunk.toString();
-            const nl = stdout.indexOf("\n");
-            if (nl === -1 || completed) return;
-            const line = stdout.slice(0, nl).trim();
-            let message;
-            try {
-              message = JSON.parse(line);
-            } catch (err) {
-              fail(`MCP initialize returned non-JSON stdout: ${err.message}`);
-              return;
-            }
-            const protocolVersion = message.result?.protocolVersion;
-            const serverVersion = message.result?.serverInfo?.version;
-            if (!protocolVersion) {
-              fail("MCP initialize response missing protocolVersion");
-              return;
-            }
-            if (serverVersion !== process.env.EXPECTED_VERSION) {
-              fail(`MCP serverInfo.version was ${serverVersion}, expected ${process.env.EXPECTED_VERSION}`);
-              return;
-            }
-            completed = true;
-            clearTimeout(timer);
-            child.kill("SIGTERM");
-            process.exit(0);
-          });
-
-          child.on("exit", (code, signal) => {
-            if (!completed) fail(`MCP exited before initialize response (code=${code}, signal=${signal})`);
-          });
-
-          child.stdin.write(`${JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "initialize",
-            params: {
-              protocolVersion: "2024-11-05",
-              capabilities: {},
-              clientInfo: { name: "release-smoke", version: "1" },
-            },
-          })}\n`);
-          NODE
-
-      - name: sha256
-        run: |
-          shasum -a 256 ${{ matrix.asset }} > ${{ matrix.asset }}.sha256
+      - name: offline linux binary smoke via pure-zig e2e
+        run: zig build e2e -Doptimize=small -- --bin release-assets/lebop-linux-x64
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.asset }}
-          path: |
-            ${{ matrix.asset }}
-            ${{ matrix.asset }}.sha256
+          name: release-assets
+          path: release-assets
           if-no-files-found: error
           retention-days: 1
 
-  compiled-linux-live-smoke:
-    name: compiled Linux x64 full live smoke
+  live-sandbox-smoke:
+    name: live Linear sandbox e2e (release binary)
     runs-on: ubuntu-24.04
-    needs: build
-    timeout-minutes: 45
+    needs: gate-and-build
+    timeout-minutes: 15
     concurrency:
       group: sandbox-live-write
       cancel-in-progress: false
     env:
-      LEBOP_HOME: /tmp/lebop-release-compiled-sandbox
       LEBOP_SANDBOX_TOKEN: ${{ secrets.LEBOP_SANDBOX_TOKEN }}
+      LEBOP_2ND_SANDBOX_TOKEN: ${{ secrets.LEBOP_2ND_SANDBOX_TOKEN }}
+      LEBOP_LIVE_WORKSPACE: lebop-playground
+      LEBOP_LIVE_TEAM: LEB
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .node-version
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.5
+      - name: install zig 0.17.1
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz" -o /tmp/zig.tar.xz
+          tar -xf /tmp/zig.tar.xz -C /tmp
+          echo "/tmp/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: lebop-linux-x64
-          path: compiled-live
+          name: release-assets
+          path: release-assets
 
-      - name: gate on token presence
+      - name: run live e2e against Linear sandbox
         run: |
+          set -euo pipefail
           if [ -z "$LEBOP_SANDBOX_TOKEN" ]; then
-            echo "::error::LEBOP_SANDBOX_TOKEN secret is required for compiled-binary live smoke."
+            echo "::error::LEBOP_SANDBOX_TOKEN secret is required for release live smoke."
             exit 1
           fi
+          chmod +x release-assets/lebop-linux-x64
+          zig build e2e -Doptimize=small -- --bin release-assets/lebop-linux-x64 --live
 
-      - name: compiled full live harness
-        run: |
-          set -euo pipefail
-          chmod +x compiled-live/lebop-linux-x64
-          export LEBOP_LIVE_BIN="$PWD/compiled-live/lebop-linux-x64"
-
-          expected_version="$(node -e 'process.stdout.write(require("./package.json").version)')"
-          actual_version="$("$LEBOP_LIVE_BIN" --version | tr -d '\r\n')"
-          if [ "$actual_version" != "$expected_version" ]; then
-            echo "::error::compiled binary reported $actual_version, expected $expected_version"
-            exit 1
-          fi
-
-          export LEBOP_LIVE_STAMP="compiled-${{ github.run_id }}-${{ github.run_attempt }}"
-          export LEBOP_LIVE_WORKSPACE=lebop-playground
-          export LEBOP_LIVE_TEAM=LEB
-          bun scripts/live-surface-smoke.mjs
-
-      - name: validate compiled full live harness report
-        env:
-          LEBOP_LIVE_STAMP: compiled-${{ github.run_id }}-${{ github.run_attempt }}
-          LEBOP_LIVE_EXPECT_WORKSPACE: lebop-playground
-          LEBOP_LIVE_EXPECT_TEAM: LEB
-          LEBOP_LIVE_EXPECT_STAMP: compiled-${{ github.run_id }}-${{ github.run_attempt }}
-          LEBOP_LIVE_EXPECT_BIN_MODE: compiled-binary
-        run: |
-          set -euo pipefail
-          lebop_live_expect_bin_sha256="$(shasum -a 256 compiled-live/lebop-linux-x64 | awk '{print $1}')"
-          export LEBOP_LIVE_EXPECT_BIN_SHA256="$lebop_live_expect_bin_sha256"
-          report="docs/local/live-surface-report-${LEBOP_LIVE_STAMP}.json"
-          bun scripts/live-surface-smoke.mjs --validate-report "$report"
-
-      - name: upload compiled live harness report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-compiled-live-sandbox-report
-          path: docs/local/live-surface-report-*.json
-          if-no-files-found: error
-
-      - name: cleanup
-        if: always()
-        run: rm -rf "$LEBOP_HOME"
-
-  # Secondary discovery smoke (search/history/views/CF/related) — not version-tied.
-  compiled-linux-discovery-smoke:
-    name: compiled Linux x64 discovery live smoke
+  publish:
+    name: publish GitHub release and smoke installer
     runs-on: ubuntu-24.04
-    needs: build
-    timeout-minutes: 30
-    concurrency:
-      group: sandbox-live-write
-      cancel-in-progress: false
-    env:
-      LEBOP_HOME: /tmp/lebop-release-discovery-sandbox
-      LEBOP_SANDBOX_TOKEN: ${{ secrets.LEBOP_SANDBOX_TOKEN }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .node-version
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.5
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: lebop-linux-x64
-          path: compiled-live
-
-      - name: gate on token presence
-        run: |
-          if [ -z "$LEBOP_SANDBOX_TOKEN" ]; then
-            echo "::error::LEBOP_SANDBOX_TOKEN secret is required for discovery live smoke."
-            exit 1
-          fi
-
-      - name: compiled discovery live harness
-        run: |
-          set -euo pipefail
-          chmod +x compiled-live/lebop-linux-x64
-          export LEBOP_LIVE_BIN="$PWD/compiled-live/lebop-linux-x64"
-          export LEBOP_LIVE_STAMP="discovery-${{ github.run_id }}-${{ github.run_attempt }}"
-          export LEBOP_LIVE_WORKSPACE=lebop-playground
-          export LEBOP_LIVE_TEAM=LEB
-          bun scripts/live-discovery-smoke.mjs
-
-      - name: validate discovery live report
-        env:
-          LEBOP_LIVE_STAMP: discovery-${{ github.run_id }}-${{ github.run_attempt }}
-          LEBOP_LIVE_EXPECT_WORKSPACE: lebop-playground
-          LEBOP_LIVE_EXPECT_TEAM: LEB
-        run: |
-          report="docs/local/live-discovery-report-${LEBOP_LIVE_STAMP}.json"
-          bun scripts/live-discovery-smoke.mjs --validate-report "$report"
-
-      - name: upload discovery live report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-compiled-discovery-live-report
-          path: docs/local/live-discovery-report-*.json
-          if-no-files-found: error
-
-      - name: cleanup
-        if: always()
-        run: rm -rf "$LEBOP_HOME"
-
-  release:
-    name: publish release
-    runs-on: ubuntu-24.04
-    needs: [build, compiled-linux-live-smoke, compiled-linux-discovery-smoke]
+    needs: [gate-and-build, live-sandbox-smoke]
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          node-version-file: .node-version
+          name: release-assets
+          path: release-assets
 
-      - name: download release binary artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: lebop-*
-          path: dist
-          merge-multiple: true
-
-      - name: verify release asset allowlist and aggregate SHA256SUMS
-        working-directory: dist
-        run: |
-          set -euo pipefail
-          release_assets=(
-            lebop-darwin-arm64
-            lebop-darwin-x64
-            lebop-linux-x64
-            lebop-linux-arm64
-          )
-          allowed_files=()
-          for asset in "${release_assets[@]}"; do
-            test -f "$asset" || { echo "::error::missing release asset $asset"; exit 1; }
-            test -f "$asset.sha256" || { echo "::error::missing checksum $asset.sha256"; exit 1; }
-            shasum -a 256 -c "$asset.sha256"
-            allowed_files+=("$asset" "$asset.sha256")
-          done
-          unexpected=()
-          while IFS= read -r file; do
-            matched=false
-            for allowed in "${allowed_files[@]}"; do
-              if [ "$file" = "$allowed" ]; then
-                matched=true
-                break
-              fi
-            done
-            if [ "$matched" = false ]; then
-              unexpected+=("$file")
-            fi
-          done < <(find . -maxdepth 1 -type f -print | sed 's#^\./##')
-          if [ "${#unexpected[@]}" -gt 0 ]; then
-            echo "::error::unexpected release artifact(s) in dist:"
-            printf '%s\n' "${unexpected[@]}"
-            exit 1
-          fi
-          cat "${release_assets[@]/%/.sha256}" > SHA256SUMS
-          shasum -a 256 -c SHA256SUMS
-          rm "${release_assets[@]/%/.sha256}"
-
-      - name: publish prerelease for installer smoke (idempotent)
+      - name: create or update prerelease
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           tag="${{ github.ref_name }}"
-          notes_file=".github/release-notes/${tag}.md"
-          if [ -f "$notes_file" ]; then
-            create_notes_args=(--notes-file "$notes_file")
-            edit_notes_args=(--notes-file "$notes_file")
-          else
-            create_notes_args=(--generate-notes)
-            edit_notes_args=()
-          fi
-          release_assets=(
-            ./dist/lebop-darwin-arm64
-            ./dist/lebop-darwin-x64
-            ./dist/lebop-linux-x64
-            ./dist/lebop-linux-arm64
-            ./dist/SHA256SUMS
+          assets=(
+            release-assets/lebop-darwin-arm64
+            release-assets/lebop-darwin-x64
+            release-assets/lebop-linux-x64
+            release-assets/lebop-linux-arm64
+            release-assets/lebop.opt.wasm
+            release-assets/SHA256SUMS
           )
-          if release_json="$(gh release view "$tag" --json isPrerelease,isLatest 2>/dev/null)"; then
-            is_prerelease="$(node -e 'const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.isPrerelease));' "$release_json")"
-            is_latest="$(node -e 'const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.isLatest));' "$release_json")"
-            if [ "$is_prerelease" = "true" ]; then
-              echo "release $tag exists as a prerelease; uploading assets with --clobber as non-latest prerelease"
-              gh release edit "$tag" \
-                --title "$tag" \
-                "${edit_notes_args[@]}" \
-                --prerelease \
-                --latest=false
-            else
-              echo "release $tag already exists as final (latest=$is_latest); preserving release state during rerun"
-              gh release edit "$tag" \
-                --title "$tag" \
-                "${edit_notes_args[@]}"
-            fi
-            gh release upload "$tag" --clobber "${release_assets[@]}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" --clobber "${assets[@]}"
           else
-            gh release create "$tag" \
-              --title "$tag" \
-              --prerelease \
-              --latest=false \
-              "${create_notes_args[@]}" \
-              "${release_assets[@]}"
+            gh release create "$tag" --title "$tag" --generate-notes --prerelease --latest=false "${assets[@]}"
           fi
 
-      - name: smoke published installer
+      - name: smoke scripts/install.sh
         env:
           LEBOP_INSTALL_DIR: ${{ runner.temp }}/lebop-release-install
         run: |
           set -euo pipefail
           tag="${{ github.ref_name }}"
           expected="${tag#v}"
-          LEBOP_VERSION="$tag" bash scripts/install.sh
+          LEBOP_REPO="${{ github.repository }}" LEBOP_VERSION="$tag" bash scripts/install.sh
           actual="$("$LEBOP_INSTALL_DIR/lebop" --version | tr -d '\r\n')"
           if [ "$actual" != "$expected" ]; then
             echo "::error::installed lebop reported $actual, expected $expected"
             exit 1
           fi
-          "$LEBOP_INSTALL_DIR/lebop" --help > /dev/null
-          "$LEBOP_INSTALL_DIR/lebop" list --help > /dev/null
-          "$LEBOP_INSTALL_DIR/lebop" plan --help > /dev/null
-          "$LEBOP_INSTALL_DIR/lebop" mcp --help > /dev/null
-          BIN="$LEBOP_INSTALL_DIR/lebop" EXPECTED_VERSION="$expected" node <<'NODE'
-          const { spawn } = require("node:child_process");
+          "$LEBOP_INSTALL_DIR/lebop" --help >/dev/null
+          "$LEBOP_INSTALL_DIR/lebop" list --help >/dev/null
+          "$LEBOP_INSTALL_DIR/lebop" plan --help >/dev/null
+          "$LEBOP_INSTALL_DIR/lebop" mcp --help >/dev/null
 
-          const child = spawn(process.env.BIN, ["mcp"], { stdio: ["pipe", "pipe", "pipe"] });
-          let stdout = "";
-          let stderr = "";
-          let completed = false;
-
-          function fail(message) {
-            if (completed) return;
-            completed = true;
-            clearTimeout(timer);
-            child.kill("SIGTERM");
-            console.error(`::error::${message}`);
-            if (stdout.trim()) console.error(`stdout:\n${stdout}`);
-            if (stderr.trim()) console.error(`stderr:\n${stderr}`);
-            process.exit(1);
-          }
-
-          const timer = setTimeout(() => fail("installed MCP initialize handshake timed out"), 8000);
-
-          child.stderr.on("data", (chunk) => {
-            stderr += chunk.toString();
-          });
-
-          child.stdout.on("data", (chunk) => {
-            stdout += chunk.toString();
-            const nl = stdout.indexOf("\n");
-            if (nl === -1 || completed) return;
-            const line = stdout.slice(0, nl).trim();
-            let message;
-            try {
-              message = JSON.parse(line);
-            } catch (err) {
-              fail(`installed MCP initialize returned non-JSON stdout: ${err.message}`);
-              return;
-            }
-            const protocolVersion = message.result?.protocolVersion;
-            const serverVersion = message.result?.serverInfo?.version;
-            if (!protocolVersion) {
-              fail("installed MCP initialize response missing protocolVersion");
-              return;
-            }
-            if (serverVersion !== process.env.EXPECTED_VERSION) {
-              fail(`installed MCP serverInfo.version was ${serverVersion}, expected ${process.env.EXPECTED_VERSION}`);
-              return;
-            }
-            completed = true;
-            clearTimeout(timer);
-            child.kill("SIGTERM");
-            process.exit(0);
-          });
-
-          child.on("exit", (code, signal) => {
-            if (!completed) fail(`installed MCP exited before initialize response (code=${code}, signal=${signal})`);
-          });
-
-          child.stdin.write(`${JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "initialize",
-            params: {
-              protocolVersion: "2024-11-05",
-              capabilities: {},
-              clientInfo: { name: "release-installed-smoke", version: "1" },
-            },
-          })}\n`);
-          NODE
-
-      - name: promote release to latest
+      - name: promote stable release to latest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${{ github.ref_name }}"
-          gh release edit "$tag" --prerelease=false --latest
+          if [[ "$tag" == *-* ]]; then
+            echo "Keeping prerelease tag $tag as prerelease"
+          else
+            gh release edit "$tag" --prerelease=false --latest
+          fi

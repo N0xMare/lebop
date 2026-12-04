@@ -1,6 +1,6 @@
 ---
-description: Pull Linear issues/projects into ~/.lebop cache for editing (CLI)
-argument-hint: [ids or --project …]
+description: Pull Linear issues into local ~/.lebop cache for inspection and diffing (CLI)
+argument-hint: <ID...>
 ---
 
 **CLI only.** If `lebop` is missing, stop and report.
@@ -9,8 +9,6 @@ argument-hint: [ids or --project …]
 lebop pull $ARGUMENTS
 ```
 
-Prefer ids, ranges (`TEAM-1..TEAM-5`), or `--project` / `--project-id`.  
-Overwrite dirty cache only with `--refresh --yes`.  
-Export without cache: `--to DIR`.
+Pulls one or more issue identifiers (`TEAM-101 TEAM-102`) into `~/.lebop/cache/<workspace>/issues/<ID>/description.md`.
 
-Print the cache path from output. Edit `description.md` / `metadata.yaml` (not `_server:`). Then `/lebop-push` or `publish review --cache` → `publish apply`.
+Inspect local modifications with `lebop status` and unified Myers diffs against live remote with `lebop diff <ID>`, then apply updates via `lebop set <ID> ...` or `/lebop-publish`.

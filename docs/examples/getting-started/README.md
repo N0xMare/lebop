@@ -3,7 +3,7 @@
 A minimal three-issue plan that demonstrates the major plan features:
 
 - A project (`_project.md`) with metadata + body
-- Issues with `priority`, `estimate`, `labels`
+- Issues with `priority` (integer `0..4`), `estimate`, `labels`
 - A `blocks` / `blocked_by` link pair
 - A `parent:` sub-issue relationship
 - A `related:` cross-link
@@ -22,29 +22,21 @@ plan_dir=plans/getting-started-demo
 
 # (Optional) The three issue files include a `labels: [type:feature]` line
 # as an example. If your workspace doesn't have that label, either:
-#   - create one first:  lebop label create --team YOUR-TEAM type:feature
+#   - create one first:  lebop label create type:feature --team YOUR-TEAM
 #   - or delete the `labels:` line from each issue file before running.
 
-# 3. Validate the plan (no Linear writes; just parses + checks).
+# 3. Validate the plan (no Linear writes; parses, checks refs, computes topo order).
 lebop plan validate "$plan_dir"
 
-# 4. Preview what `apply` would do.
-lebop plan apply "$plan_dir" --dry-run
-
-# 5. Apply for real. Creates the project + 3 issues + relations in Linear,
+# 4. Apply for real (requires --yes). Creates the project + 3 issues + relations in Linear,
 #    then writes `linear_id:` into each frontmatter.
-#    Agents: prefer `lebop publish review --plan "$plan_dir"` then
-#    `lebop publish apply <review_id>` instead of raw plan apply.
-lebop plan apply "$plan_dir"
+lebop plan apply "$plan_dir" --yes
 
-# 6. Re-apply is idempotent — same files, no changes, no-op.
-lebop plan apply "$plan_dir"
+# 5. Re-apply skips issues that already have `linear_id:` written back.
+lebop plan apply "$plan_dir" --yes
 ```
 
-`docs/examples/getting-started` is a read-only template. After step 5, all
-slug references (`blocks: [02-impl]`) in your copied plan become real Linear
-identifiers (`blocks: [TEAM-42]`). The copied plan directory is now the
-source of truth — edit the markdown, run `apply` again to push diffs.
+`docs/examples/getting-started` is a read-only template. Commit the `linear_id:` writeback immediately so teammates do not create duplicate issues.
 
 ## Cleanup
 
@@ -54,15 +46,13 @@ To clean up the issues this plan created in Linear:
 # Lists the linear_ids written back into the plan files
 grep linear_id plans/getting-started-demo/*.md
 
-# Archive each one (reversible from the Linear UI)
-lebop archive TEAM-42 TEAM-43 TEAM-44 --yes
-
-# To clean up the project too, use the first-class project command:
-lebop project soft-delete <project-uuid-from-_project.md> --yes
+# Archive each issue (reversible from the Linear UI)
+lebop archive TEAM-42 --yes
+lebop archive TEAM-43 --yes
+lebop archive TEAM-44 --yes
 ```
 
 ## See also
 
-- `docs/spec.md` — full plan format reference (frontmatter schema, apply
-  semantics, idempotency rules, lint rules)
+- [`docs/v2-architecture.md`](../../v2-architecture.md) — v0.2.0 architecture & contracts
 - `lebop plan --help` — CLI surface

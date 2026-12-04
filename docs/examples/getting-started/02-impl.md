@@ -1,7 +1,7 @@
 ---
 title: "Implementation"
 state: Backlog
-priority: normal
+priority: 3
 estimate: 5
 labels: [type:feature]
 parent: 01-design                   # this issue is a sub-issue of 01-design

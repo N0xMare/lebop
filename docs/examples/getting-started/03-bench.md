@@ -1,7 +1,7 @@
 ---
 title: "Benchmark + verify"
 state: Backlog
-priority: normal
+priority: 3
 estimate: 3
 labels: [type:feature]
 blocked_by:

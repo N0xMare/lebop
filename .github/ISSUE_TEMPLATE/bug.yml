@@ -18,16 +18,16 @@ body:
     attributes:
       label: lebop version
       description: Output of `lebop --version`
-      placeholder: e.g. 0.0.3
+      placeholder: e.g. 0.2.0
     validations:
       required: true
 
   - type: input
-    id: bun-version
+    id: platform
     attributes:
-      label: Bun version (source installs only)
-      description: Output of `bun --version` if you installed from source. Leave blank for standalone binary installs.
-      placeholder: e.g. 1.4.4, or blank for binary install
+      label: OS / Architecture & Zig version (source builds)
+      description: Output of `uname -sm` (and `zig version` if built from source).
+      placeholder: e.g. Darwin arm64 (or Linux x86_64, Zig 0.17.1)
     validations:
       required: false
 

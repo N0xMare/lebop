@@ -1,0 +1,20 @@
+{
+  "name": "@lebop/cloudflare",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "bun ./deploy.mjs",
+    "deploy:secrets": "bun ./deploy.mjs --secrets-only",
+    "test:wasm": "bun ./tests/wasm.mjs",
+    "test:workerd": "bun ./tests/workerd.mjs",
+    "test:live": "bun ./tests/live-cf.mjs",
+    "test:webhook": "bun ./tests/live-webhook.mjs",
+    "sync-mcp": "bun ./sync-agy-mcp.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4",
+    "wrangler": "^4"
+  }
+}

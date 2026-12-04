@@ -1,7 +1,7 @@
 ---
 title: "Design: outline the approach"
 state: Backlog
-priority: high
+priority: 2
 estimate: 2
 labels: [type:feature]
 blocks:
