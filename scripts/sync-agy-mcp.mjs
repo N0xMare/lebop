@@ -24,7 +24,10 @@ function getFlag(name, fallback) {
 const option = getFlag("--option", "both"); // "1" | "2" | "both"
 const profile = getFlag("--profile", "core"); // "core" | "compact" | "full"
 const workspace = getFlag("--workspace", "test-workspace1243523");
-const workerUrl = getFlag("--worker-url", "https://lebop-workspace.cjmace.workers.dev").replace(/\/$/, "");
+const workerUrl = getFlag("--worker-url", "https://lebop-workspace.cjmace.workers.dev").replace(
+  /\/$/,
+  "",
+);
 
 function loadDotEnv(filePath) {
   const env = {};

@@ -74,7 +74,9 @@ if (linearKey) {
 if (secondLinearKey) {
   wsMap["test-workspace1243523"] = {
     api_key: secondLinearKey,
-    ...(secondWebhookSecret || webhookSecret ? { webhook_secret: secondWebhookSecret || webhookSecret } : {}),
+    ...(secondWebhookSecret || webhookSecret
+      ? { webhook_secret: secondWebhookSecret || webhookSecret }
+      : {}),
   };
 }
 const wsSecretsJson = Object.keys(wsMap).length > 0 ? JSON.stringify(wsMap) : "";

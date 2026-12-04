@@ -1,6 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import lebopWasmModule from "../wasm/lebop.wasm";
-import { LebopSqliteMirror, type LeaseResult, type MirrorEventRow, type SqlStorageLike } from "./sqlite_mirror";
+import {
+  type LeaseResult,
+  LebopSqliteMirror,
+  type MirrorEventRow,
+  type SqlStorageLike,
+} from "./sqlite_mirror";
 import { LebopWasmHost, type SessionRunResult, type WebhookIngestResult } from "./wasm_host";
 
 export interface WorkspaceCredentialEntry {
@@ -24,12 +29,22 @@ export interface CallerPolicy {
 }
 
 export interface LebopRuntime {
-  listTools(profile?: "compact" | "core" | "full", policy?: CallerPolicy): Promise<Record<string, unknown>>;
-  invoke(op: string, args?: Record<string, unknown>, policy?: CallerPolicy): Promise<SessionRunResult>;
+  listTools(
+    profile?: "compact" | "core" | "full",
+    policy?: CallerPolicy,
+  ): Promise<Record<string, unknown>>;
+  invoke(
+    op: string,
+    args?: Record<string, unknown>,
+    policy?: CallerPolicy,
+  ): Promise<SessionRunResult>;
   claimLease(entityId: string, holderId: string, ttlMs?: number): LeaseResult;
   releaseLease(entityId: string, holderId: string): boolean;
   drainEvents(sinceSeq?: number, limit?: number): MirrorEventRow[];
-  ingestWebhook(headers: Headers, rawBody: string): Promise<WebhookIngestResult & { suppressed_echo?: boolean }>;
+  ingestWebhook(
+    headers: Headers,
+    rawBody: string,
+  ): Promise<WebhookIngestResult & { suppressed_echo?: boolean }>;
   handleMcpJsonRpc(
     bodyText: string,
     policy?: CallerPolicy,
@@ -55,7 +70,10 @@ export function createLebopRuntime(
   const resolveCreds = (ws: string): { apiKey: string; webhookSecret: string } => {
     if (env.LINEAR_WORKSPACE_SECRETS_JSON) {
       try {
-        const map = JSON.parse(env.LINEAR_WORKSPACE_SECRETS_JSON) as Record<string, WorkspaceCredentialEntry>;
+        const map = JSON.parse(env.LINEAR_WORKSPACE_SECRETS_JSON) as Record<
+          string,
+          WorkspaceCredentialEntry
+        >;
         const entry = map[ws];
         if (entry) {
           return {
@@ -146,7 +164,10 @@ export function createLebopRuntime(
       const effectiveArgs: Record<string, unknown> = { ...args };
 
       // Auto-hydrate `cache.status` from hot DO SQLite mirror when caller omits `cached_issues`.
-      if ((op === "cache.status" || op === "cache_status") && effectiveArgs.cached_issues === undefined) {
+      if (
+        (op === "cache.status" || op === "cache_status") &&
+        effectiveArgs.cached_issues === undefined
+      ) {
         effectiveArgs.cached_issues = mirror.listMirrorSnapshots();
       }
 
@@ -199,7 +220,8 @@ export function createLebopRuntime(
 
         if (op === "issues.get" || op === "get_issue") {
           const issueObj = res.payload.issue as Record<string, unknown> | undefined;
-          const srv = (issueObj?.metadata as { _server?: Record<string, unknown> } | undefined)?._server;
+          const srv = (issueObj?.metadata as { _server?: Record<string, unknown> } | undefined)
+            ?._server;
           if (srv && typeof srv.id === "string") {
             const ident = typeof srv.identifier === "string" ? srv.identifier : null;
             const teamKey = ident?.includes("-") ? ident.split("-")[0] : null;
@@ -216,7 +238,8 @@ export function createLebopRuntime(
           const issuesArr = Array.isArray(res.payload.issues) ? res.payload.issues : [];
           for (const raw of issuesArr) {
             const issueObj = raw as Record<string, unknown>;
-            const srv = (issueObj?.metadata as { _server?: Record<string, unknown> } | undefined)?._server;
+            const srv = (issueObj?.metadata as { _server?: Record<string, unknown> } | undefined)
+              ?._server;
             if (srv && typeof srv.id === "string") {
               const ident = typeof srv.identifier === "string" ? srv.identifier : null;
               const teamKey = ident?.includes("-") ? ident.split("-")[0] : null;
@@ -263,12 +286,20 @@ export function createLebopRuntime(
                 : typeof commentObj.created_at === "string"
                   ? commentObj.created_at
                   : "";
-            mirror.recordMutationFingerprint(commentObj.id, await sha256Hex(`comment|create|${commentObj.id}|${updatedAt}`));
-            mirror.recordMutationFingerprint(commentObj.id, await sha256Hex(`comment|create|${commentObj.id}`), 30_000);
+            mirror.recordMutationFingerprint(
+              commentObj.id,
+              await sha256Hex(`comment|create|${commentObj.id}|${updatedAt}`),
+            );
+            mirror.recordMutationFingerprint(
+              commentObj.id,
+              await sha256Hex(`comment|create|${commentObj.id}`),
+              30_000,
+            );
           }
         } else if (op === "publish.review" || op === "review_linear_changes") {
           const rid = typeof res.payload.review_id === "string" ? res.payload.review_id : "";
-          const chash = typeof res.payload.content_hash === "string" ? res.payload.content_hash : "";
+          const chash =
+            typeof res.payload.content_hash === "string" ? res.payload.content_hash : "";
           if (rid && chash && res.payload.changes !== undefined) {
             mirror.saveReview(rid, chash, JSON.stringify(res.payload.changes));
           }
@@ -334,7 +365,7 @@ export function createLebopRuntime(
           parsed.kind === "issue" &&
           parsed.action === "update" &&
           parsed.data &&
-          Boolean((parsed.data as Record<string, unknown>).archivedAt)
+          (parsed.data as Record<string, unknown>).archivedAt
         ) {
           const archiveFp = await sha256Hex(`issue|archive|${parsed.entity_id}`);
           if (mirror.consumeSelfEcho(archiveFp)) {
@@ -347,7 +378,7 @@ export function createLebopRuntime(
       if (parsed.kind && parsed.entity_id) {
         const dataRec = (parsed.data ?? null) as Record<string, unknown> | null;
         if (parsed.mirror_action === "upsert" && dataRec) {
-          if (parsed.kind === "issue" && Boolean(dataRec.archivedAt)) {
+          if (parsed.kind === "issue" && dataRec.archivedAt) {
             mirror.removeEntity("issue", parsed.entity_id);
           } else {
             const normalizedPayload =
@@ -367,7 +398,12 @@ export function createLebopRuntime(
       }
 
       if (parsed.kind && parsed.kind !== "unknown") {
-        mirror.appendEvent(`${parsed.kind}.${parsed.action ?? "event"}`, parsed.entity_id ?? null, parsed.identifier ?? null, parsed);
+        mirror.appendEvent(
+          `${parsed.kind}.${parsed.action ?? "event"}`,
+          parsed.entity_id ?? null,
+          parsed.identifier ?? null,
+          parsed,
+        );
       }
 
       return parsed;
@@ -380,12 +416,18 @@ export function createLebopRuntime(
       } catch {
         return {
           status: 400,
-          body: JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }),
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32700, message: "Parse error" },
+          }),
         };
       }
 
-      const dispatchOne = async (msg: Record<string, unknown>): Promise<Record<string, unknown> | null> => {
-        const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
+      const dispatchOne = async (
+        msg: Record<string, unknown>,
+      ): Promise<Record<string, unknown> | null> => {
+        const hasId = Object.hasOwn(msg, "id") && msg.id !== undefined;
         const id = msg.id ?? null;
         const method = String(msg.method ?? "");
 
@@ -416,7 +458,10 @@ export function createLebopRuntime(
           return { jsonrpc: "2.0", id, result: { tools: manifest.tools } };
         }
         if (method === "tools/call") {
-          const params = (msg.params ?? {}) as { name?: string; arguments?: Record<string, unknown> };
+          const params = (msg.params ?? {}) as {
+            name?: string;
+            arguments?: Record<string, unknown>;
+          };
           const res = await this.invoke(String(params.name ?? ""), params.arguments ?? {}, policy);
           return {
             jsonrpc: "2.0",
@@ -445,7 +490,11 @@ export function createLebopRuntime(
       if (!parsed || typeof parsed !== "object") {
         return {
           status: 400,
-          body: JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }),
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Invalid Request" },
+          }),
         };
       }
 
@@ -476,9 +525,13 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
     const resolved = ws || this.boundWorkspace || this.env.LEBOP_DEFAULT_WORKSPACE || "default";
     if (!this.runtime || (ws && ws !== this.boundWorkspace)) {
       this.boundWorkspace = resolved;
-      this.runtime = createLebopRuntime(this.ctx.storage.sql as unknown as SqlStorageLike, this.env, {
-        workspaceSlug: resolved,
-      });
+      this.runtime = createLebopRuntime(
+        this.ctx.storage.sql as unknown as SqlStorageLike,
+        this.env,
+        {
+          workspaceSlug: resolved,
+        },
+      );
     }
     return this.runtime;
   }
@@ -538,7 +591,8 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
         headers: {
           Allow: "POST, DELETE, OPTIONS",
           "Access-Control-Allow-Methods": "POST, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Session-Id, X-Lebop-Mode, X-Lebop-Profile, X-Lebop-Workspace",
+          "Access-Control-Allow-Headers":
+            "Content-Type, Authorization, Mcp-Session-Id, X-Lebop-Mode, X-Lebop-Profile, X-Lebop-Workspace",
         },
       });
     }
@@ -549,7 +603,11 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
       const expected = `Bearer ${this.env.LEBOP_REMOTE_TOKEN}`;
       if (!(await timingSafeEqualStrings(auth, expected))) {
         return Response.json(
-          { schema_version: 2, ok: false, error: { code: "auth_error", message: "invalid remote bearer token" } },
+          {
+            schema_version: 2,
+            ok: false,
+            error: { code: "auth_error", message: "invalid remote bearer token" },
+          },
           { status: 401 },
         );
       }
@@ -565,7 +623,8 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
       }
       if (request.method === "POST") {
         const readOnly = request.headers.get("X-Lebop-Mode") === "read_only";
-        const profRaw = url.searchParams.get("profile") ?? request.headers.get("X-Lebop-Profile") ?? "core";
+        const profRaw =
+          url.searchParams.get("profile") ?? request.headers.get("X-Lebop-Profile") ?? "core";
         const profile = profRaw === "compact" || profRaw === "full" ? profRaw : "core";
         const reqText = await request.text();
         const out = await runtime.handleMcpJsonRpc(reqText, { read_only: readOnly }, profile);
@@ -580,7 +639,11 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
     }
 
     if (url.pathname === "/rpc" && request.method === "POST") {
-      const reqBody = (await request.json()) as { op?: string; arguments?: Record<string, unknown>; read_only?: boolean };
+      const reqBody = (await request.json()) as {
+        op?: string;
+        arguments?: Record<string, unknown>;
+        read_only?: boolean;
+      };
       const res = await runtime.invoke(String(reqBody.op ?? ""), reqBody.arguments ?? {}, {
         read_only: reqBody.read_only === true,
       });
@@ -608,12 +671,18 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
       const entityId = String(body.entity_id ?? "");
       const holderId = String(body.holder_id ?? "");
       if (!entityId || !holderId) {
-        return Response.json({ ok: false, error: "entity_id and holder_id are required" }, { status: 400 });
+        return Response.json(
+          { ok: false, error: "entity_id and holder_id are required" },
+          { status: 400 },
+        );
       }
       if (body.action === "release") {
         return Response.json({ ok: true, released: runtime.releaseLease(entityId, holderId) });
       }
-      return Response.json({ ok: true, lease: runtime.claimLease(entityId, holderId, body.ttl_ms) });
+      return Response.json({
+        ok: true,
+        lease: runtime.claimLease(entityId, holderId, body.ttl_ms),
+      });
     }
 
     return Response.json({ error: "not_found" }, { status: 404 });
@@ -626,15 +695,16 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
  * have identical structure whether populated via GraphQL or live Linear webhooks.
  */
 function normalizeWebhookIssueShell(data: Record<string, unknown>): Record<string, unknown> {
-  const stateObj = (data.state && typeof data.state === "object" ? data.state : {}) as Record<string, unknown>;
-  const assigneeObj = (data.assignee && typeof data.assignee === "object" ? data.assignee : null) as Record<
+  const stateObj = (data.state && typeof data.state === "object" ? data.state : {}) as Record<
     string,
     unknown
-  > | null;
-  const projectObj = (data.project && typeof data.project === "object" ? data.project : null) as Record<
-    string,
-    unknown
-  > | null;
+  >;
+  const assigneeObj = (
+    data.assignee && typeof data.assignee === "object" ? data.assignee : null
+  ) as Record<string, unknown> | null;
+  const projectObj = (
+    data.project && typeof data.project === "object" ? data.project : null
+  ) as Record<string, unknown> | null;
   const labelsRaw = Array.isArray(data.labels) ? data.labels : [];
   const labelNames = labelsRaw
     .map((l) => (l && typeof l === "object" ? (l as Record<string, unknown>).name : null))
@@ -653,7 +723,11 @@ function normalizeWebhookIssueShell(data: Record<string, unknown>): Record<strin
       estimate: typeof data.estimate === "number" ? data.estimate : null,
       labels: labelNames,
       assignee: assigneeObj
-        ? (typeof assigneeObj.email === "string" ? assigneeObj.email : typeof assigneeObj.name === "string" ? assigneeObj.name : null)
+        ? typeof assigneeObj.email === "string"
+          ? assigneeObj.email
+          : typeof assigneeObj.name === "string"
+            ? assigneeObj.name
+            : null
         : null,
       project: projectObj && typeof projectObj.name === "string" ? projectObj.name : null,
       milestone: null,
@@ -663,7 +737,12 @@ function normalizeWebhookIssueShell(data: Record<string, unknown>): Record<strin
         id,
         identifier,
         url: typeof data.url === "string" ? data.url : "",
-        state_id: typeof stateObj.id === "string" ? stateObj.id : typeof data.stateId === "string" ? data.stateId : "",
+        state_id:
+          typeof stateObj.id === "string"
+            ? stateObj.id
+            : typeof data.stateId === "string"
+              ? data.stateId
+              : "",
         state_name: typeof stateObj.name === "string" ? stateObj.name : "",
         state_type: typeof stateObj.type === "string" ? stateObj.type : "",
         priority,
@@ -689,6 +768,6 @@ async function timingSafeEqualStrings(a: string, b: string): Promise<boolean> {
   const ba = new Uint8Array(da);
   const bb = new Uint8Array(db);
   let diff = 0;
-  for (let i = 0; i < ba.length; i++) diff |= ba[i]! ^ bb[i]!;
+  for (let i = 0; i < ba.length; i++) diff |= (ba[i] ?? 0) ^ (bb[i] ?? 0);
   return diff === 0;
 }

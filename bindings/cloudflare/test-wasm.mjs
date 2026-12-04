@@ -37,21 +37,30 @@ const metaCall = await host.runSession({
   op: "lebop_call",
   arguments: { op: "lint_text", arguments: { content: "hi\n---", fix: true } },
 });
-assert(!metaCall.isError && metaCall.payload.fixed === true, "lebop_call meta dispatch should succeed");
+assert(
+  !metaCall.isError && metaCall.payload.fixed === true,
+  "lebop_call meta dispatch should succeed",
+);
 
 // 4. Verify strict unknown-key rejection & read_only policy gate
 const badKey = await host.runSession({
   op: "issues.list",
   arguments: { bogus_field: 123 },
 });
-assert(badKey.isError && badKey.payload.error.code === "invalid_arguments", "unknown key must fail with invalid_arguments");
+assert(
+  badKey.isError && badKey.payload.error.code === "invalid_arguments",
+  "unknown key must fail with invalid_arguments",
+);
 
 const roBlocked = await host.runSession({
   op: "issues.update",
   read_only: true,
   arguments: { identifier: "LEB-1", title: "nope" },
 });
-assert(roBlocked.isError && roBlocked.payload.error.code === "permission_error", "read_only policy must block mutations");
+assert(
+  roBlocked.isError && roBlocked.payload.error.code === "permission_error",
+  "read_only policy must block mutations",
+);
 
 // 5. Verify HMAC-SHA256 webhook verification + replay window rejection
 const secret = "whsec_local_e2e";
@@ -60,16 +69,45 @@ const rawBody = JSON.stringify({
   type: "Issue",
   webhookTimestamp: 1733300000000,
   actor: { id: "user-1" },
-  data: { id: "iss-99", identifier: "LEB-99", title: "WASM webhook", updatedAt: "2026-12-04T12:00:00Z" },
+  data: {
+    id: "iss-99",
+    identifier: "LEB-99",
+    title: "WASM webhook",
+    updatedAt: "2026-12-04T12:00:00Z",
+  },
 });
 const sig = createHmac("sha256", secret).update(rawBody).digest("hex");
-const okHook = host.ingestWebhook({ secret, signature: sig, raw_body: rawBody, now_ms: 1733300005000 });
-assert(okHook.ok && okHook.verified && okHook.identifier === "LEB-99" && okHook.mirror_action === "upsert", "valid webhook failed");
+const okHook = host.ingestWebhook({
+  secret,
+  signature: sig,
+  raw_body: rawBody,
+  now_ms: 1733300005000,
+});
+assert(
+  okHook.ok &&
+    okHook.verified &&
+    okHook.identifier === "LEB-99" &&
+    okHook.mirror_action === "upsert",
+  "valid webhook failed",
+);
 
-const badHook = host.ingestWebhook({ secret, signature: "0".repeat(64), raw_body: rawBody, now_ms: 1733300005000 });
-assert(!badHook.ok && !badHook.verified && badHook.error_code === "invalid_signature", "bad sig should fail");
+const badHook = host.ingestWebhook({
+  secret,
+  signature: "0".repeat(64),
+  raw_body: rawBody,
+  now_ms: 1733300005000,
+});
+assert(
+  !badHook.ok && !badHook.verified && badHook.error_code === "invalid_signature",
+  "bad sig should fail",
+);
 
-const staleHook = host.ingestWebhook({ secret, signature: sig, raw_body: rawBody, now_ms: 1733300900000 });
+const staleHook = host.ingestWebhook({
+  secret,
+  signature: sig,
+  raw_body: rawBody,
+  now_ms: 1733300900000,
+});
 assert(!staleHook.ok && staleHook.error_code === "stale_timestamp", "stale timestamp should fail");
 
 // 6. Verify 16 CONCURRENT interleaved sessions (Durable Object re-entrancy stress test!)
@@ -157,15 +195,24 @@ const mirror = new LebopSqliteMirror(sqlAdapter, "lebop_");
 const l1 = mirror.claimLease("LEB-99", "session-A", 60_000, 1000);
 assert(l1.acquired === true, "session-A should acquire lease");
 const l2 = mirror.claimLease("LEB-99", "session-B", 60_000, 2000);
-assert(l2.acquired === false && l2.current_holder === "session-A", "session-B must be blocked by active lease");
+assert(
+  l2.acquired === false && l2.current_holder === "session-A",
+  "session-B must be blocked by active lease",
+);
 assert(mirror.releaseLease("LEB-99", "session-B") === false, "non-holder cannot release lease");
 assert(mirror.releaseLease("LEB-99", "session-A") === true, "holder should release lease");
 const l3 = mirror.claimLease("LEB-99", "session-B", 60_000, 3000);
 assert(l3.acquired === true, "session-B should acquire after release");
 
 mirror.recordMutationFingerprint("iss-99", okHook.fingerprint, 60_000, 1000);
-assert(mirror.consumeSelfEcho(okHook.fingerprint, 2000) === true, "echo suppression should consume matching fingerprint");
-assert(mirror.consumeSelfEcho(okHook.fingerprint, 2000) === false, "consumed fingerprint should not fire twice");
+assert(
+  mirror.consumeSelfEcho(okHook.fingerprint, 2000) === true,
+  "echo suppression should consume matching fingerprint",
+);
+assert(
+  mirror.consumeSelfEcho(okHook.fingerprint, 2000) === false,
+  "consumed fingerprint should not fire twice",
+);
 
 // 8. Optional Live Linear Sandbox E2E through lebop.opt.wasm + host fetch() + SQLite mirror!
 let liveSummary = { skipped: true };
@@ -178,7 +225,11 @@ if (process.argv.includes("--live")) {
     const eq = line.indexOf("=");
     if (eq !== -1) envMap[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
   }
-  const token = process.env.LINEAR_API_KEY || process.env.LEBOP_SANDBOX_TOKEN || envMap.LINEAR_API_KEY || envMap.LEBOP_SANDBOX_TOKEN;
+  const token =
+    process.env.LINEAR_API_KEY ||
+    process.env.LEBOP_SANDBOX_TOKEN ||
+    envMap.LINEAR_API_KEY ||
+    envMap.LEBOP_SANDBOX_TOKEN;
   const team = process.env.LEBOP_LIVE_TEAM || envMap.LEBOP_LIVE_TEAM || "LEB";
   assert(token, "LINEAR_API_KEY or LEBOP_SANDBOX_TOKEN required for --live");
 
@@ -189,7 +240,12 @@ if (process.argv.includes("--live")) {
     workspace: "lebop-playground",
     arguments: {},
   });
-  assert(!liveTeams.isError && Array.isArray(liveTeams.payload.teams) && liveTeams.payload.teams.length > 0, `WASM live teams failed: ${JSON.stringify(liveTeams.payload)}`);
+  assert(
+    !liveTeams.isError &&
+      Array.isArray(liveTeams.payload.teams) &&
+      liveTeams.payload.teams.length > 0,
+    `WASM live teams failed: ${JSON.stringify(liveTeams.payload)}`,
+  );
 
   const liveList = await host.runSession({
     op: "issues.list",
@@ -197,7 +253,10 @@ if (process.argv.includes("--live")) {
     workspace: "lebop-playground",
     arguments: { team, limit: 3 },
   });
-  assert(!liveList.isError && Array.isArray(liveList.payload.issues), `WASM live list failed: ${JSON.stringify(liveList.payload)}`);
+  assert(
+    !liveList.isError && Array.isArray(liveList.payload.issues),
+    `WASM live list failed: ${JSON.stringify(liveList.payload)}`,
+  );
 
   // Write-through first issue into SQLite mirror & verify <1ms mirror hit!
   let mirrorHitId = null;
@@ -209,7 +268,10 @@ if (process.argv.includes("--live")) {
       workspace: "lebop-playground",
       arguments: { identifier: id0, include_relations: false },
     });
-    assert(!liveGet.isError && liveGet.payload.issue?.metadata?.identifier === id0, "WASM live get_issue failed");
+    assert(
+      !liveGet.isError && liveGet.payload.issue?.metadata?.identifier === id0,
+      "WASM live get_issue failed",
+    );
     const srv = liveGet.payload.issue.metadata._server;
     mirror.upsertEntity({
       kind: "issue",
@@ -230,7 +292,8 @@ if (process.argv.includes("--live")) {
     issues_listed: liveList.payload.issues.length,
     mirror_hit_id: mirrorHitId,
     total_ms: Number((performance.now() - tLive0).toFixed(2)),
-    rate_limit_remaining: liveTeams.payload._meta?.linear_api?.rate_limit?.requests?.remaining ?? null,
+    rate_limit_remaining:
+      liveTeams.payload._meta?.linear_api?.rate_limit?.requests?.remaining ?? null,
   };
 }
 

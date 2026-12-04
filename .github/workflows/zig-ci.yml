@@ -1,0 +1,78 @@
+name: zig-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zig-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  zig-build-test:
+    name: zig core + native + wasm + size budgets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: install bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: install zig 0.17.1 and binaryen
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz" -o /tmp/zig.tar.xz
+          tar -xf /tmp/zig.tar.xz -C /tmp
+          echo "/tmp/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          sudo apt-get update -qq && sudo apt-get install -y -qq binaryen
+
+      - name: zig unit tests
+        run: zig build test --summary all
+
+      - name: build native and optimized wasm
+        run: |
+          set -euo pipefail
+          zig build -Doptimize=small
+          zig build wasm-opt
+          cp zig-out/wasm/lebop.opt.wasm bindings/cloudflare/wasm/lebop.wasm
+
+      - name: cross-compile release matrix (linux musl + macos arm64)
+        run: |
+          set -euo pipefail
+          zig build -Dtarget=x86_64-linux-musl -Doptimize=small -p dist/x86_64-linux-musl
+          zig build -Dtarget=aarch64-linux-musl -Doptimize=small -p dist/aarch64-linux-musl
+          zig build -Dtarget=aarch64-macos -Doptimize=small -p dist/aarch64-macos
+          ls -lh zig-out/bin/lebop dist/*/bin/lebop zig-out/wasm/lebop.opt.wasm
+
+      - name: enforce binary and wasm size budgets
+        run: |
+          bun -e '
+            import { readFileSync, statSync } from "node:fs";
+            import { gzipSync } from "node:zlib";
+            const nativeBytes = statSync("zig-out/bin/lebop").size;
+            const x64Musl = statSync("dist/x86_64-linux-musl/bin/lebop").size;
+            const arm64Musl = statSync("dist/aarch64-linux-musl/bin/lebop").size;
+            const macArm64 = statSync("dist/aarch64-macos/bin/lebop").size;
+            const wasmOpt = statSync("zig-out/wasm/lebop.opt.wasm").size;
+            const wasmGz = gzipSync(readFileSync("zig-out/wasm/lebop.opt.wasm"), { level: 9 }).length;
+            console.log(JSON.stringify({ nativeBytes, x64Musl, arm64Musl, macArm64, wasmOpt, wasmGz }, null, 2));
+            if (nativeBytes > 1572864 || x64Musl > 1572864 || arm64Musl > 1572864 || macArm64 > 1572864) {
+              throw new Error("Native binary exceeded 1.5 MiB budget");
+            }
+            if (wasmOpt > 358400) throw new Error(`lebop.opt.wasm (${wasmOpt}) exceeded 350 KiB raw budget`);
+            if (wasmGz > 143360) throw new Error(`lebop.opt.wasm gzip (${wasmGz}) exceeded 140 KiB budget`);
+          '
+
+      - name: offline cli, mcp, and wasm host smoke
+        run: |
+          set -euo pipefail
+          bun scripts/zig-e2e-smoke.mjs
+          bun bindings/cloudflare/test-wasm.mjs

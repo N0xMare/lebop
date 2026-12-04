@@ -15,7 +15,10 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const rootDir = resolve(import.meta.dir, "../..");
-const workerUrl = (process.argv[2] || "https://lebop-workspace.cjmace.workers.dev").replace(/\/$/, "");
+const workerUrl = (process.argv[2] || "https://lebop-workspace.cjmace.workers.dev").replace(
+  /\/$/,
+  "",
+);
 const binPath = resolve(rootDir, "zig-out/bin/lebop");
 
 function assert(cond, msg) {
@@ -65,7 +68,10 @@ async function mcpPost(payload, query = "", extraHeaders = {}) {
 const healthRes = await fetch(`${workerUrl}/health`);
 assert(healthRes.status === 200, `health HTTP ${healthRes.status}`);
 const health = await healthRes.json();
-assert(health.ok === true && health.service === "lebop-workspace-do", `unexpected health: ${JSON.stringify(health)}`);
+assert(
+  health.ok === true && health.service === "lebop-workspace-do",
+  `unexpected health: ${JSON.stringify(health)}`,
+);
 
 // 2. Auth gate (missing token -> 401)
 const unauth = await fetch(`${workerUrl}/mcp`, {
@@ -76,23 +82,56 @@ const unauth = await fetch(`${workerUrl}/mcp`, {
 assert(unauth.status === 401, `expected 401 without token, got ${unauth.status}`);
 
 // 3. MCP initialize + tools/list (core=17, compact=3)
-const init = await mcpPost({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } });
-assert(init.status === 200 && init.json.result?.serverInfo?.name === "lebop", `init failed: ${JSON.stringify(init.json)}`);
+const init = await mcpPost({
+  jsonrpc: "2.0",
+  id: 1,
+  method: "initialize",
+  params: { protocolVersion: "2024-11-05" },
+});
+assert(
+  init.status === 200 && init.json.result?.serverInfo?.name === "lebop",
+  `init failed: ${JSON.stringify(init.json)}`,
+);
 
 const coreList = await mcpPost({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-assert(coreList.status === 200 && coreList.json.result?.tools?.length === 17, `expected 17 core tools, got ${coreList.json.result?.tools?.length}`);
+assert(
+  coreList.status === 200 && coreList.json.result?.tools?.length === 17,
+  `expected 17 core tools, got ${coreList.json.result?.tools?.length}`,
+);
 
-const compactList = await mcpPost({ jsonrpc: "2.0", id: 3, method: "tools/list" }, "?profile=compact");
-assert(compactList.status === 200 && compactList.json.result?.tools?.length === 3, `expected 3 compact tools, got ${compactList.json.result?.tools?.length}`);
+const compactList = await mcpPost(
+  { jsonrpc: "2.0", id: 3, method: "tools/list" },
+  "?profile=compact",
+);
+assert(
+  compactList.status === 200 && compactList.json.result?.tools?.length === 3,
+  `expected 3 compact tools, got ${compactList.json.result?.tools?.length}`,
+);
 
 // 4. Live explore + list_issues + get_issue (live -> DO SQLite mirror hit!)
-const exp = await mcpPost({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "explore_linear_workspace", arguments: { path: "/" } } });
+const exp = await mcpPost({
+  jsonrpc: "2.0",
+  id: 4,
+  method: "tools/call",
+  params: { name: "explore_linear_workspace", arguments: { path: "/" } },
+});
 const expBody = JSON.parse(exp.json.result.content[0].text);
-assert(!exp.json.result.isError && expBody.count === 6, `explore / failed: ${JSON.stringify(expBody)}`);
+assert(
+  !exp.json.result.isError && expBody.count === 6,
+  `explore / failed: ${JSON.stringify(expBody)}`,
+);
 
-const list = await mcpPost({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "list_issues", arguments: { team, limit: 3 } } });
+const list = await mcpPost({
+  jsonrpc: "2.0",
+  id: 5,
+  method: "tools/call",
+  params: { name: "list_issues", arguments: { team, limit: 3 } },
+});
 const listBody = JSON.parse(list.json.result.content[0].text);
-assert(!list.json.result.isError && Array.isArray(listBody.issues), `list_issues failed: ${JSON.stringify(listBody)}`);
+assert(
+  !list.json.result.isError && Array.isArray(listBody.issues),
+  `list_issues failed: ${JSON.stringify(listBody)}`,
+);
 
 let liveGetMs = null;
 let mirrorHitMs = null;
@@ -117,19 +156,30 @@ if (listBody.issues.length > 0) {
     params: { name: "get_issue", arguments: { identifier: firstId } },
   });
   const g2Body = JSON.parse(g2.json.result.content[0].text);
-  assert(!g2.json.result.isError && g2Body.source === "do_sqlite_mirror", `expected do_sqlite_mirror hit, got: ${JSON.stringify(g2Body)}`);
+  assert(
+    !g2.json.result.isError && g2Body.source === "do_sqlite_mirror",
+    `expected do_sqlite_mirror hit, got: ${JSON.stringify(g2Body)}`,
+  );
   mirrorHitMs = g2.ms;
   mirrorSource = g2Body.source;
 }
 
 // 5. Read-only mode gate blocks mutations
 const roBlocked = await mcpPost(
-  { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "create_issue", arguments: { team, title: "Should block" } } },
+  {
+    jsonrpc: "2.0",
+    id: 8,
+    method: "tools/call",
+    params: { name: "create_issue", arguments: { team, title: "Should block" } },
+  },
   "",
   { "X-Lebop-Mode": "read_only" },
 );
 const roBody = JSON.parse(roBlocked.json.result.content[0].text);
-assert(roBlocked.json.result.isError === true && roBody.error?.code === "permission_error", `read_only gate failed: ${JSON.stringify(roBody)}`);
+assert(
+  roBlocked.json.result.isError === true && roBody.error?.code === "permission_error",
+  `read_only gate failed: ${JSON.stringify(roBody)}`,
+);
 
 // 6. DO SQLite lebop_reviews persistence + cas_error guard on tampered hash
 const rev = await mcpPost({
@@ -139,12 +189,21 @@ const rev = await mcpPost({
   params: {
     name: "review_linear_changes",
     arguments: {
-      changes: [{ op: "update", identifier: listBody.issues[0]?.identifier || `${team}-1`, title: "Dry-run review only" }],
+      changes: [
+        {
+          op: "update",
+          identifier: listBody.issues[0]?.identifier || `${team}-1`,
+          title: "Dry-run review only",
+        },
+      ],
     },
   },
 });
 const revBody = JSON.parse(rev.json.result.content[0].text);
-assert(!rev.json.result.isError && revBody.review_id?.startsWith("pub_"), `review failed: ${JSON.stringify(revBody)}`);
+assert(
+  !rev.json.result.isError && revBody.review_id?.startsWith("pub_"),
+  `review failed: ${JSON.stringify(revBody)}`,
+);
 
 const badApply = await mcpPost({
   jsonrpc: "2.0",
@@ -156,7 +215,10 @@ const badApply = await mcpPost({
   },
 });
 const badApplyBody = JSON.parse(badApply.json.result.content[0].text);
-assert(badApply.json.result.isError === true && badApplyBody.error?.code === "cas_error", `expected cas_error on tampered hash, got ${JSON.stringify(badApplyBody)}`);
+assert(
+  badApply.json.result.isError === true && badApplyBody.error?.code === "cas_error",
+  `expected cas_error on tampered hash, got ${JSON.stringify(badApplyBody)}`,
+);
 
 // 7. Native Zig CLI `--remote https://<worker>/rpc` round-trip!
 const tCli0 = performance.now();
@@ -166,13 +228,21 @@ const cliRemote = spawnSync(
   {
     encoding: "utf8",
     timeout: 20_000,
-    env: { ...process.env, LEBOP_REMOTE_TOKEN: remoteToken, LINEAR_API_KEY: "", LEBOP_SANDBOX_TOKEN: "" },
+    env: {
+      ...process.env,
+      LEBOP_REMOTE_TOKEN: remoteToken,
+      LINEAR_API_KEY: "",
+      LEBOP_SANDBOX_TOKEN: "",
+    },
   },
 );
 const cliRemoteMs = Number((performance.now() - tCli0).toFixed(2));
 assert(cliRemote.status === 0, `CLI --remote failed: ${cliRemote.stdout} ${cliRemote.stderr}`);
 const cliRemoteObj = JSON.parse(cliRemote.stdout);
-assert(cliRemoteObj.schema_version === 2 && Array.isArray(cliRemoteObj.issues), `CLI --remote unexpected payload: ${cliRemote.stdout}`);
+assert(
+  cliRemoteObj.schema_version === 2 && Array.isArray(cliRemoteObj.issues),
+  `CLI --remote unexpected payload: ${cliRemote.stdout}`,
+);
 
 // Re-check DO stats after test
 const healthAfter = await (await fetch(`${workerUrl}/health`)).json();

@@ -11,7 +11,10 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const rootDir = resolve(import.meta.dir, "../..");
-const workerUrl = (process.argv[2] || "https://lebop-workspace.cjmace.workers.dev").replace(/\/$/, "");
+const workerUrl = (process.argv[2] || "https://lebop-workspace.cjmace.workers.dev").replace(
+  /\/$/,
+  "",
+);
 const binPath = resolve(rootDir, "zig-out/bin/lebop");
 
 function assert(cond, msg) {
@@ -105,29 +108,51 @@ async function pollForEvent(sinceSeq, predicate, timeoutMs = 15_000) {
 }
 
 // --- 1. MCP Streamable HTTP 2025-03-26 compliance ---
-const getMcp = await fetch(`${workerUrl}/mcp`, { headers: { Authorization: `Bearer ${remoteToken}` } });
+const getMcp = await fetch(`${workerUrl}/mcp`, {
+  headers: { Authorization: `Bearer ${remoteToken}` },
+});
 assert(getMcp.status === 405, `GET /mcp expected 405, got ${getMcp.status}`);
-const delMcp = await fetch(`${workerUrl}/mcp`, { method: "DELETE", headers: { Authorization: `Bearer ${remoteToken}` } });
+const delMcp = await fetch(`${workerUrl}/mcp`, {
+  method: "DELETE",
+  headers: { Authorization: `Bearer ${remoteToken}` },
+});
 assert(delMcp.status === 204, `DELETE /mcp expected 204, got ${delMcp.status}`);
 
 const initRes = await mcpPost({
   jsonrpc: "2.0",
   id: 1,
   method: "initialize",
-  params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "cf-e2e", version: "1" } },
+  params: {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "cf-e2e", version: "1" },
+  },
 });
-assert(initRes.status === 200 && initRes.json?.result?.protocolVersion === "2025-03-26", `init 2025-03-26 failed: ${JSON.stringify(initRes.json)}`);
+assert(
+  initRes.status === 200 && initRes.json?.result?.protocolVersion === "2025-03-26",
+  `init 2025-03-26 failed: ${JSON.stringify(initRes.json)}`,
+);
 const sessionId = initRes.headers.get("mcp-session-id");
 assert(sessionId && sessionId.length > 0, "missing Mcp-Session-Id response header");
 
-const notifRes = await mcpPost({ jsonrpc: "2.0", method: "notifications/initialized" }, "", { "Mcp-Session-Id": sessionId });
-assert(notifRes.status === 202 && notifRes.json === null, `notification expected 202 empty, got ${notifRes.status}`);
+const notifRes = await mcpPost({ jsonrpc: "2.0", method: "notifications/initialized" }, "", {
+  "Mcp-Session-Id": sessionId,
+});
+assert(
+  notifRes.status === 202 && notifRes.json === null,
+  `notification expected 202 empty, got ${notifRes.status}`,
+);
 
 const batchRes = await mcpPost([
   { jsonrpc: "2.0", id: 10, method: "ping" },
   { jsonrpc: "2.0", id: 11, method: "tools/list", params: { profile: "compact" } },
 ]);
-assert(Array.isArray(batchRes.json) && batchRes.json.length === 2 && batchRes.json[1].result.tools.length === 3, "JSON-RPC batch failed");
+assert(
+  Array.isArray(batchRes.json) &&
+    batchRes.json.length === 2 &&
+    batchRes.json[1].result.tools.length === 3,
+  "JSON-RPC batch failed",
+);
 
 // --- 2. Invalid webhook HMAC rejected (401) ---
 const badHook = await fetch(`${workerUrl}/webhooks/linear`, {
@@ -170,8 +195,15 @@ try {
   assert(scratchId && scratchUuid, `missing issue id/identifier: ${created.stdout}`);
 
   // Wait for real Linear `issue.create` webhook delivery to Cloudflare Worker!
-  const createEv = await pollForEvent(lastSeq, (e) => e.identifier === scratchId && e.event_type === "issue.create", 15_000);
-  assert(createEv !== null, `did not receive live Linear issue.create webhook for ${scratchId} within 15s`);
+  const createEv = await pollForEvent(
+    lastSeq,
+    (e) => e.identifier === scratchId && e.event_type === "issue.create",
+    15_000,
+  );
+  assert(
+    createEv !== null,
+    `did not receive live Linear issue.create webhook for ${scratchId} within 15s`,
+  );
   createWebhookMs = Number((performance.now() - tCreate).toFixed(0));
   lastSeq = createEv.maxSeq;
 
@@ -196,8 +228,15 @@ try {
   const upd = runDirectCli(["set", scratchId, "--title", updatedTitle, "--format", "json"]);
   assert(upd.status === 0, `direct CLI set failed: ${upd.stdout}`);
 
-  const updEv = await pollForEvent(lastSeq, (e) => e.identifier === scratchId && e.event_type === "issue.update", 15_000);
-  assert(updEv !== null, `did not receive live Linear issue.update webhook for ${scratchId} within 15s`);
+  const updEv = await pollForEvent(
+    lastSeq,
+    (e) => e.identifier === scratchId && e.event_type === "issue.update",
+    15_000,
+  );
+  assert(
+    updEv !== null,
+    `did not receive live Linear issue.update webhook for ${scratchId} within 15s`,
+  );
   updateWebhookMs = Number((performance.now() - tUpd).toFixed(0));
   lastSeq = updEv.maxSeq;
 
@@ -221,7 +260,10 @@ try {
     params: { name: "update_issue", arguments: { identifier: scratchId, priority: 1 } },
   });
   const doMutBody = JSON.parse(doMut.json.result.content[0].text);
-  assert(!doMut.json.result.isError && doMutBody.success === true, `DO update_issue failed: ${JSON.stringify(doMutBody)}`);
+  assert(
+    !doMut.json.result.isError && doMutBody.success === true,
+    `DO update_issue failed: ${JSON.stringify(doMutBody)}`,
+  );
   const doMutUpdatedAt = doMutBody.issue?.updatedAt;
 
   // Give Linear 4s to deliver its echo webhook and confirm it did NOT emit an unsuppressed event for doMutUpdatedAt!
@@ -244,7 +286,12 @@ try {
     await fetch(`${workerUrl}/leases`, {
       method: "POST",
       headers: authHeaders,
-      body: JSON.stringify({ action: "claim", entity_id: scratchId, holder_id: "session-A", ttl_ms: 60_000 }),
+      body: JSON.stringify({
+        action: "claim",
+        entity_id: scratchId,
+        holder_id: "session-A",
+        ttl_ms: 60_000,
+      }),
     })
   ).json();
   assert(l1.lease?.acquired === true, `session-A lease failed: ${JSON.stringify(l1)}`);
@@ -253,10 +300,18 @@ try {
     await fetch(`${workerUrl}/leases`, {
       method: "POST",
       headers: authHeaders,
-      body: JSON.stringify({ action: "claim", entity_id: scratchId, holder_id: "session-B", ttl_ms: 60_000 }),
+      body: JSON.stringify({
+        action: "claim",
+        entity_id: scratchId,
+        holder_id: "session-B",
+        ttl_ms: 60_000,
+      }),
     })
   ).json();
-  assert(l2.lease?.acquired === false && l2.lease?.current_holder === "session-A", `session-B should be blocked: ${JSON.stringify(l2)}`);
+  assert(
+    l2.lease?.acquired === false && l2.lease?.current_holder === "session-A",
+    `session-B should be blocked: ${JSON.stringify(l2)}`,
+  );
 
   const rel = await (
     await fetch(`${workerUrl}/leases`, {
@@ -271,7 +326,12 @@ try {
     await fetch(`${workerUrl}/leases`, {
       method: "POST",
       headers: authHeaders,
-      body: JSON.stringify({ action: "claim", entity_id: scratchId, holder_id: "session-B", ttl_ms: 60_000 }),
+      body: JSON.stringify({
+        action: "claim",
+        entity_id: scratchId,
+        holder_id: "session-B",
+        ttl_ms: 60_000,
+      }),
     })
   ).json();
   assert(l3.lease?.acquired === true, `session-B takeover failed: ${JSON.stringify(l3)}`);
@@ -286,7 +346,12 @@ try {
   const stdioReplies = await new Promise((resolvePromise, reject) => {
     const child = spawn(binPath, ["--remote", `${workerUrl}/mcp`, "mcp", "--profile", "compact"], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, LEBOP_REMOTE_TOKEN: remoteToken, LINEAR_API_KEY: "", LEBOP_SANDBOX_TOKEN: "" },
+      env: {
+        ...process.env,
+        LEBOP_REMOTE_TOKEN: remoteToken,
+        LINEAR_API_KEY: "",
+        LEBOP_SANDBOX_TOKEN: "",
+      },
     });
     let buf = "";
     let err = "";
@@ -316,7 +381,12 @@ try {
       { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } },
       { jsonrpc: "2.0", method: "notifications/initialized" },
       { jsonrpc: "2.0", id: 2, method: "tools/list" },
-      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "lebop_catalog", arguments: { domain: "issues" } } },
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "lebop_catalog", arguments: { domain: "issues" } },
+      },
     ];
     for (const r of reqs) child.stdin.write(`${JSON.stringify(r)}\n`);
   });

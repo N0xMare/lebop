@@ -1,18 +1,19 @@
-import { LebopWorkspaceDO, type LebopEnv } from "./durable_object";
+import type { LebopEnv } from "./durable_object";
 
-export { createLebopRuntime, LebopWorkspaceDO } from "./durable_object";
 export type { CallerPolicy, LebopEnv, LebopRuntime } from "./durable_object";
+export { createLebopRuntime, LebopWorkspaceDO } from "./durable_object";
 
 export default {
   async fetch(request: Request, env: LebopEnv): Promise<Response> {
     if (!env.LEBOP_WORKSPACE) {
-      return Response.json({ error: "LEBOP_WORKSPACE Durable Object binding missing" }, { status: 500 });
+      return Response.json(
+        { error: "LEBOP_WORKSPACE Durable Object binding missing" },
+        { status: 500 },
+      );
     }
     const url = new URL(request.url);
     let workspace =
-      request.headers.get("X-Lebop-Workspace") ??
-      url.searchParams.get("workspace") ??
-      null;
+      request.headers.get("X-Lebop-Workspace") ?? url.searchParams.get("workspace") ?? null;
 
     // Auto-route Linear webhooks by workspace slug extracted from `url` / `data.url`
     // (e.g. `https://linear.app/<workspace-slug>/...`) when `?workspace=` is not explicit.
@@ -53,7 +54,7 @@ function extractLinearWebhookWorkspace(rawBody: string): string | null {
           ? parsed.data.url
           : "";
     const m = candidate.match(/^https:\/\/linear\.app\/([a-zA-Z0-9_-]+)(?:\/|$)/);
-    return m ? m[1]! : null;
+    return m?.[1] ?? null;
   } catch {
     return null;
   }

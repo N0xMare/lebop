@@ -160,8 +160,7 @@ export class LebopWasmHost {
 
   async runSession(opts: SessionRunOptions): Promise<SessionRunResult> {
     const fetchFn = opts.fetchImpl ?? fetch;
-    const sleepFn =
-      opts.sleepImpl ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    const sleepFn = opts.sleepImpl ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 
     const startPayload = JSON.stringify({
       op: opts.op,
@@ -187,7 +186,8 @@ export class LebopWasmHost {
     try {
       let hostReply = "";
       for (let guard = 0; guard < 64; guard++) {
-        const replySlice = hostReply.length > 0 ? this.writeBytes(encoder.encode(hostReply)) : { ptr: 0, len: 0 };
+        const replySlice =
+          hostReply.length > 0 ? this.writeBytes(encoder.encode(hostReply)) : { ptr: 0, len: 0 };
         let effectText = "";
         try {
           const packed = this.exports.lebop_session_step(handle, replySlice.ptr, replySlice.len);

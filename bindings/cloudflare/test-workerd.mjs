@@ -1,6 +1,13 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { resolve } from "node:path";
 
 const cfDir = import.meta.dir;
@@ -34,7 +41,11 @@ copyFileSync(existsSync(optWasmSrc) ? optWasmSrc : rawWasmSrc, wasmDest);
 
 // 2. Write ephemeral gitignored .dev.vars with sandbox Linear token + local random test secrets.
 const envLocal = readEnvLocal();
-const linearKey = process.env.LINEAR_API_KEY || process.env.LEBOP_SANDBOX_TOKEN || envLocal.LINEAR_API_KEY || envLocal.LEBOP_SANDBOX_TOKEN;
+const linearKey =
+  process.env.LINEAR_API_KEY ||
+  process.env.LEBOP_SANDBOX_TOKEN ||
+  envLocal.LINEAR_API_KEY ||
+  envLocal.LEBOP_SANDBOX_TOKEN;
 const team = process.env.LEBOP_LIVE_TEAM || envLocal.LEBOP_LIVE_TEAM || "LEB";
 assert(linearKey, "LINEAR_API_KEY or LEBOP_SANDBOX_TOKEN required in .env.local");
 
@@ -50,11 +61,15 @@ writeFileSync(
 const port = 8791;
 const baseUrl = `http://127.0.0.1:${port}`;
 const wranglerBin = resolve(cfDir, "node_modules/.bin/wrangler");
-const child = spawn(wranglerBin, ["dev", "--port", String(port), "--ip", "127.0.0.1", "--show-interactive-dev-session=false"], {
-  cwd: cfDir,
-  stdio: ["ignore", "pipe", "pipe"],
-  env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
-});
+const child = spawn(
+  wranglerBin,
+  ["dev", "--port", String(port), "--ip", "127.0.0.1", "--show-interactive-dev-session=false"],
+  {
+    cwd: cfDir,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
+  },
+);
 
 let logs = "";
 child.stdout.on("data", (d) => {
@@ -83,7 +98,10 @@ async function waitForHealth(timeoutMs = 25_000) {
 
 try {
   const health = await waitForHealth();
-  assert(health.ok === true && health.service === "lebop-workspace-do", `unexpected health: ${JSON.stringify(health)}`);
+  assert(
+    health.ok === true && health.service === "lebop-workspace-do",
+    `unexpected health: ${JSON.stringify(health)}`,
+  );
 
   // A. Auth guard check on /mcp and /rpc (must reject missing bearer token with 401)
   const unauthMcp = await fetch(`${baseUrl}/mcp`, {
@@ -113,7 +131,10 @@ try {
     headers: { "Content-Type": "application/json", "Linear-Signature": "0".repeat(64) },
     body: webhookPayload,
   });
-  assert(badSigResp.status === 401, `expected 401 on invalid webhook signature, got ${badSigResp.status}`);
+  assert(
+    badSigResp.status === 401,
+    `expected 401 on invalid webhook signature, got ${badSigResp.status}`,
+  );
 
   const validSig = createHmac("sha256", localWebhookSecret).update(webhookPayload).digest("hex");
   const okHookResp = await fetch(`${baseUrl}/webhooks/linear`, {
@@ -128,7 +149,10 @@ try {
   });
   assert(okHookResp.status === 200, `expected 200 on valid webhook, got ${okHookResp.status}`);
   const okHookJson = await okHookResp.json();
-  assert(okHookJson.ok === true && okHookJson.verified === true && okHookJson.identifier === "LEB-9999", `unexpected webhook result: ${JSON.stringify(okHookJson)}`);
+  assert(
+    okHookJson.ok === true && okHookJson.verified === true && okHookJson.identifier === "LEB-9999",
+    `unexpected webhook result: ${JSON.stringify(okHookJson)}`,
+  );
 
   // C. Verify hot DO SQLite mirror read (<5ms, zero Linear network call!) for LEB-9999
   const tMirror0 = performance.now();
@@ -140,13 +164,21 @@ try {
   const mirrorMs = Number((performance.now() - tMirror0).toFixed(2));
   assert(mirrorResp.status === 200, `mirror read failed: ${mirrorResp.status}`);
   const mirrorJson = await mirrorResp.json();
-  assert(mirrorJson.source === "do_sqlite_mirror" && mirrorJson.issue?.identifier === "LEB-9999", `expected do_sqlite_mirror hit, got ${JSON.stringify(mirrorJson)}`);
+  assert(
+    mirrorJson.source === "do_sqlite_mirror" && mirrorJson.issue?.identifier === "LEB-9999",
+    `expected do_sqlite_mirror hit, got ${JSON.stringify(mirrorJson)}`,
+  );
 
   // D. Live Streamable HTTP MCP through workerd -> lebop.wasm -> Linear API!
   const mcpInit = await fetch(`${baseUrl}/mcp`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${localRemoteToken}` },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }),
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2024-11-05" },
+    }),
   });
   assert(mcpInit.status === 200, "MCP init failed");
   const mcpInitJson = await mcpInit.json();
@@ -155,11 +187,19 @@ try {
   const mcpTeams = await fetch(`${baseUrl}/mcp`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${localRemoteToken}` },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_teams", arguments: {} } }),
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "list_teams", arguments: {} },
+    }),
   });
   const mcpTeamsJson = await mcpTeams.json();
   const teamsPayload = JSON.parse(mcpTeamsJson.result.content[0].text);
-  assert(!mcpTeamsJson.result.isError && teamsPayload.teams.length > 0, `workerd live MCP list_teams failed: ${JSON.stringify(mcpTeamsJson)}`);
+  assert(
+    !mcpTeamsJson.result.isError && teamsPayload.teams.length > 0,
+    `workerd live MCP list_teams failed: ${JSON.stringify(mcpTeamsJson)}`,
+  );
 
   // E. Enforce X-Lebop-Mode: read_only header on Streamable HTTP MCP
   const mcpRo = await fetch(`${baseUrl}/mcp`, {
@@ -169,11 +209,19 @@ try {
       Authorization: `Bearer ${localRemoteToken}`,
       "X-Lebop-Mode": "read_only",
     },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "update_issue", arguments: { identifier: "LEB-1", title: "blocked" } } }),
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "update_issue", arguments: { identifier: "LEB-1", title: "blocked" } },
+    }),
   });
   const mcpRoJson = await mcpRo.json();
   const mcpRoPayload = JSON.parse(mcpRoJson.result.content[0].text);
-  assert(mcpRoJson.result.isError === true && mcpRoPayload.error.code === "permission_error", "read_only MCP guard failed");
+  assert(
+    mcpRoJson.result.isError === true && mcpRoPayload.error.code === "permission_error",
+    "read_only MCP guard failed",
+  );
 
   // F. FULL LOOP: Native Zig CLI `--remote` -> Cloudflare workerd LebopWorkspaceDO -> lebop.wasm -> live Linear + DO SQLite mirror!
   const remoteCliTeams = spawnSync(
@@ -181,18 +229,40 @@ try {
     ["--remote", `${baseUrl}/rpc`, "--remote-token", localRemoteToken, "teams", "--format", "json"],
     { encoding: "utf8", timeout: 20_000 },
   );
-  assert(remoteCliTeams.status === 0, `native CLI --remote teams failed: ${remoteCliTeams.stdout} ${remoteCliTeams.stderr}`);
+  assert(
+    remoteCliTeams.status === 0,
+    `native CLI --remote teams failed: ${remoteCliTeams.stdout} ${remoteCliTeams.stderr}`,
+  );
   const remoteTeamsObj = JSON.parse(remoteCliTeams.stdout);
-  assert(Array.isArray(remoteTeamsObj.teams) && remoteTeamsObj.teams.length > 0, "native CLI --remote teams empty");
+  assert(
+    Array.isArray(remoteTeamsObj.teams) && remoteTeamsObj.teams.length > 0,
+    "native CLI --remote teams empty",
+  );
 
   const remoteCliMirror = spawnSync(
     binPath,
-    ["--remote", `${baseUrl}/rpc`, "--remote-token", localRemoteToken, "show", "LEB-9999", "--no-relations", "--format", "json"],
+    [
+      "--remote",
+      `${baseUrl}/rpc`,
+      "--remote-token",
+      localRemoteToken,
+      "show",
+      "LEB-9999",
+      "--no-relations",
+      "--format",
+      "json",
+    ],
     { encoding: "utf8", timeout: 20_000 },
   );
-  assert(remoteCliMirror.status === 0, `native CLI --remote mirror show failed: ${remoteCliMirror.stdout}`);
+  assert(
+    remoteCliMirror.status === 0,
+    `native CLI --remote mirror show failed: ${remoteCliMirror.stdout}`,
+  );
   const remoteMirrorObj = JSON.parse(remoteCliMirror.stdout);
-  assert(remoteMirrorObj.source === "do_sqlite_mirror", `expected mirror hit from native --remote CLI, got ${remoteCliMirror.stdout}`);
+  assert(
+    remoteMirrorObj.source === "do_sqlite_mirror",
+    `expected mirror hit from native --remote CLI, got ${remoteCliMirror.stdout}`,
+  );
 
   const finalHealth = await (await fetch(`${baseUrl}/health`)).json();
 

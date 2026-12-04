@@ -28,5 +28,5 @@
     "noUnusedParameters": false,
     "noPropertyAccessFromIndexSignature": false
   },
-  "exclude": ["node_modules", "dist", "docs/local"]
+  "exclude": ["node_modules", "dist", "docs/local", "bindings/cloudflare", "zig-out", ".zig-cache"]
 }

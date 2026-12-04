@@ -195,7 +195,12 @@ export class LebopSqliteMirror {
   }
 
   /** Record a recent agent mutation fingerprint for self-echo webhook suppression. */
-  recordMutationFingerprint(entityId: string, fingerprint: string, ttlMs = 120_000, nowMs = Date.now()): void {
+  recordMutationFingerprint(
+    entityId: string,
+    fingerprint: string,
+    ttlMs = 120_000,
+    nowMs = Date.now(),
+  ): void {
     this.sql.exec(`DELETE FROM ${this.t("recent_mutations")} WHERE expires_at <= ?`, nowMs);
     this.sql.exec(
       `INSERT OR REPLACE INTO ${this.t("recent_mutations")} (fingerprint, entity_id, expires_at) VALUES (?, ?, ?)`,
@@ -209,7 +214,10 @@ export class LebopSqliteMirror {
   consumeSelfEcho(fingerprint: string, nowMs = Date.now()): boolean {
     this.sql.exec(`DELETE FROM ${this.t("recent_mutations")} WHERE expires_at <= ?`, nowMs);
     const rows = this.sql
-      .exec(`SELECT fingerprint FROM ${this.t("recent_mutations")} WHERE fingerprint = ? LIMIT 1`, fingerprint)
+      .exec(
+        `SELECT fingerprint FROM ${this.t("recent_mutations")} WHERE fingerprint = ? LIMIT 1`,
+        fingerprint,
+      )
       .toArray();
     if (rows.length === 0) return false;
     this.sql.exec(`DELETE FROM ${this.t("recent_mutations")} WHERE fingerprint = ?`, fingerprint);
@@ -219,7 +227,10 @@ export class LebopSqliteMirror {
   /** Atomic single-threaded DO SQLite lease acquisition (prevents multi-session race conditions). */
   claimLease(entityId: string, holderId: string, ttlMs = 300_000, nowMs = Date.now()): LeaseResult {
     const existing = this.sql
-      .exec(`SELECT holder_id, expires_at FROM ${this.t("leases")} WHERE entity_id = ? LIMIT 1`, entityId)
+      .exec(
+        `SELECT holder_id, expires_at FROM ${this.t("leases")} WHERE entity_id = ? LIMIT 1`,
+        entityId,
+      )
       .toArray()[0];
 
     if (
@@ -272,7 +283,13 @@ export class LebopSqliteMirror {
     );
   }
 
-  appendEvent(eventType: string, entityId: string | null, identifier: string | null, payload: unknown, nowMs = Date.now()): void {
+  appendEvent(
+    eventType: string,
+    entityId: string | null,
+    identifier: string | null,
+    payload: unknown,
+    nowMs = Date.now(),
+  ): void {
     this.sql.exec(
       `INSERT INTO ${this.t("events")} (event_type, entity_id, identifier, payload_json, created_at)
        VALUES (?, ?, ?, ?, ?)`,
@@ -298,7 +315,9 @@ export class LebopSqliteMirror {
       .toArray() as unknown as MirrorEventRow[];
   }
 
-  listMirrorSnapshots(limit = 50): Array<{ identifier: string; updated_at: string; local_modified: boolean }> {
+  listMirrorSnapshots(
+    limit = 50,
+  ): Array<{ identifier: string; updated_at: string; local_modified: boolean }> {
     const rows = this.sql
       .exec(
         `SELECT identifier, updated_at FROM ${this.t("entities")}
@@ -356,13 +375,21 @@ export class LebopSqliteMirror {
 
   stats(): { entities: number; active_leases: number; events: number; pending_reviews: number } {
     const now = Date.now();
-    const e = Number(this.sql.exec(`SELECT COUNT(*) AS c FROM ${this.t("entities")}`).toArray()[0]?.c ?? 0);
-    const l = Number(
-      this.sql.exec(`SELECT COUNT(*) AS c FROM ${this.t("leases")} WHERE expires_at > ?`, now).toArray()[0]?.c ?? 0,
+    const e = Number(
+      this.sql.exec(`SELECT COUNT(*) AS c FROM ${this.t("entities")}`).toArray()[0]?.c ?? 0,
     );
-    const ev = Number(this.sql.exec(`SELECT COUNT(*) AS c FROM ${this.t("events")}`).toArray()[0]?.c ?? 0);
+    const l = Number(
+      this.sql
+        .exec(`SELECT COUNT(*) AS c FROM ${this.t("leases")} WHERE expires_at > ?`, now)
+        .toArray()[0]?.c ?? 0,
+    );
+    const ev = Number(
+      this.sql.exec(`SELECT COUNT(*) AS c FROM ${this.t("events")}`).toArray()[0]?.c ?? 0,
+    );
     const rv = Number(
-      this.sql.exec(`SELECT COUNT(*) AS c FROM ${this.t("reviews")} WHERE status = 'pending'`).toArray()[0]?.c ?? 0,
+      this.sql
+        .exec(`SELECT COUNT(*) AS c FROM ${this.t("reviews")} WHERE status = 'pending'`)
+        .toArray()[0]?.c ?? 0,
     );
     return { entities: e, active_leases: l, events: ev, pending_reviews: rv };
   }

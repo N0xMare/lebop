@@ -35,6 +35,16 @@
     }
   },
   "files": {
-    "includes": ["**", "!**/node_modules", "!**/dist", "!**/bun.lock", "!docs/local"]
+    "includes": [
+      "**",
+      "!**/node_modules",
+      "!**/dist",
+      "!**/bun.lock",
+      "!docs/local",
+      "!zig-out",
+      "!.zig-cache",
+      "!bindings/cloudflare/wasm",
+      "!bindings/cloudflare/.wrangler"
+    ]
   }
 }

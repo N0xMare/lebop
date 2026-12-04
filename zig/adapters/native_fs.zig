@@ -390,15 +390,162 @@ pub fn loadPublishReviewChangesJson(
     return try out.toOwnedSlice();
 }
 
+/// Persist or update a workspace PAT token in `~/.lebop/auth.json` (schema v2) with atomic 0600 permissions.
+pub fn saveAuthWorkspaceToken(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    workspace_slug: []const u8,
+    token: []const u8,
+    make_default: bool,
+) ![]const u8 {
+    const lh = (try resolveLebopHome(arena, env)) orelse return error.NoLebopHome;
+    const auth_path = try std.fmt.allocPrint(arena, "{s}/auth.json", .{lh});
+
+    var existing_default: ?[]const u8 = null;
+    var entries = std.StringHashMapUnmanaged([]const u8){};
+
+    if (std.Io.Dir.cwd().readFileAlloc(io, auth_path, arena, .limited(1024 * 1024))) |raw| {
+        if (std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{})) |val| {
+            if (val == .object) {
+                existing_default = getStr(val.object, "default");
+                if (val.object.get("workspaces")) |wv| {
+                    if (wv == .object) {
+                        var it = wv.object.iterator();
+                        while (it.next()) |e| {
+                            if (e.value_ptr.* == .object) {
+                                if (getStr(e.value_ptr.object, "token")) |t| {
+                                    try entries.put(arena, e.key_ptr.*, t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else |_| {}
+    } else |_| {}
+
+    try entries.put(arena, workspace_slug, token);
+    const chosen_default = if (make_default or existing_default == null) workspace_slug else existing_default.?;
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var jw: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .indent_2 } };
+    try jw.beginObject();
+    try jw.objectField("version");
+    try jw.write(@as(u8, 2));
+    try jw.objectField("default");
+    try jw.write(chosen_default);
+    try jw.objectField("workspaces");
+    try jw.beginObject();
+    var it = entries.iterator();
+    while (it.next()) |e| {
+        try jw.objectField(e.key_ptr.*);
+        try jw.beginObject();
+        try jw.objectField("token");
+        try jw.write(e.value_ptr.*);
+        try jw.endObject();
+    }
+    try jw.endObject();
+    try jw.endObject();
+    try out.writer.writeByte('\n');
+
+    try writeFileAtomicMode(io, auth_path, out.written(), true);
+    return auth_path;
+}
+
+/// Switch the default workspace in `~/.lebop/auth.json` without modifying stored tokens.
+pub fn switchAuthDefaultWorkspace(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    workspace_slug: []const u8,
+) ![]const u8 {
+    const lh = (try resolveLebopHome(arena, env)) orelse return error.NoLebopHome;
+    const auth_path = try std.fmt.allocPrint(arena, "{s}/auth.json", .{lh});
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, auth_path, arena, .limited(1024 * 1024)) catch return error.AuthFileNotFound;
+    const val = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return error.InvalidAuthFile;
+    if (val != .object) return error.InvalidAuthFile;
+    const wv = val.object.get("workspaces") orelse return error.WorkspaceNotFound;
+    if (wv != .object or wv.object.get(workspace_slug) == null) return error.WorkspaceNotFound;
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var jw: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .indent_2 } };
+    try jw.beginObject();
+    try jw.objectField("version");
+    try jw.write(@as(u8, 2));
+    try jw.objectField("default");
+    try jw.write(workspace_slug);
+    try jw.objectField("workspaces");
+    try jw.write(wv);
+    try jw.endObject();
+    try out.writer.writeByte('\n');
+
+    try writeFileAtomicMode(io, auth_path, out.written(), true);
+    return auth_path;
+}
+
+/// Surgically insert or update `linear_id: <ID>` inside a markdown plan file's YAML frontmatter.
+pub fn upsertFrontmatterLinearId(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    file_path: []const u8,
+    linear_id: []const u8,
+) !void {
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, file_path, arena, .limited(2 * 1024 * 1024));
+    const patched = try patchFrontmatterLinearIdAlloc(arena, raw, linear_id);
+    try writeFileAtomic(io, file_path, patched);
+}
+
+pub fn patchFrontmatterLinearIdAlloc(arena: std.mem.Allocator, content: []const u8, linear_id: []const u8) ![]u8 {
+    if (!std.mem.startsWith(u8, content, "---\n") and !std.mem.startsWith(u8, content, "---\r\n")) {
+        return std.fmt.allocPrint(arena, "---\nlinear_id: {s}\n---\n{s}", .{ linear_id, content });
+    }
+    const after_open = if (std.mem.startsWith(u8, content, "---\r\n")) @as(usize, 5) else @as(usize, 4);
+    const close_rel = std.mem.find(u8, content[after_open..], "\n---") orelse return arena.dupe(u8, content);
+    const fm_slice = content[after_open .. after_open + close_rel];
+    const rest = content[after_open + close_rel ..]; // starts with "\n---..."
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.writeAll("---\n");
+    var replaced = false;
+    var lines = std.mem.splitScalar(u8, fm_slice, '\n');
+    var first = true;
+    while (lines.next()) |line| {
+        if (!first) try out.writer.writeByte('\n');
+        first = false;
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, trimmed, "linear_id:")) {
+            try out.writer.print("linear_id: {s}", .{linear_id});
+            replaced = true;
+        } else {
+            try out.writer.writeAll(line);
+        }
+    }
+    if (!replaced) {
+        if (fm_slice.len > 0) try out.writer.writeByte('\n');
+        try out.writer.print("linear_id: {s}", .{linear_id});
+    }
+    try out.writer.writeAll(rest);
+    return out.toOwnedSlice();
+}
+
 /// Write a file atomically via Zig 0.17.1 `Dir.createFileAtomic` (for `--content-file`).
 pub fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8) !void {
+    return writeFileAtomicMode(io, path, data, false);
+}
+
+pub fn writeFileAtomicMode(io: std.Io, path: []const u8, data: []const u8, mode_0600: bool) !void {
     const dir = std.Io.Dir.cwd();
     if (std.fs.path.dirname(path)) |parent| {
         if (parent.len > 0) {
             dir.createDirPath(io, parent) catch {};
         }
     }
-    var atomic = try dir.createFileAtomic(io, path, .{ .replace = true });
+    const perms: std.Io.File.Permissions = if (mode_0600 and @import("builtin").os.tag != .windows)
+        .fromMode(0o600)
+    else
+        .default_file;
+    var atomic = try dir.createFileAtomic(io, path, .{ .replace = true, .permissions = perms });
     defer atomic.deinit(io);
     var buf: [4096]u8 = undefined;
     var w = atomic.file.writerStreaming(io, &buf);
@@ -423,4 +570,20 @@ test "validateCustomApiUrl enforces strict hostname parsing (no substring bypass
     try std.testing.expectError(error.CustomApiUrlNotAllowed, validateCustomApiUrl("https://localhost.evil.com/graphql", false));
     try std.testing.expectError(error.InvalidApiUrl, validateCustomApiUrl("file:///etc/passwd", true));
     try validateCustomApiUrl("https://custom.example.com/graphql", true);
+}
+
+test "patchFrontmatterLinearIdAlloc inserts and updates linear_id preserving body" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const doc1 = "---\ntitle: Epic\n# keep comment\n---\n\nBody text.\n";
+    const p1 = try patchFrontmatterLinearIdAlloc(arena, doc1, "LEB-42");
+    try std.testing.expect(std.mem.find(u8, p1, "linear_id: LEB-42\n---") != null);
+    try std.testing.expect(std.mem.find(u8, p1, "# keep comment") != null);
+    try std.testing.expect(std.mem.endsWith(u8, p1, "\n\nBody text.\n"));
+
+    const p2 = try patchFrontmatterLinearIdAlloc(arena, p1, "LEB-99");
+    try std.testing.expect(std.mem.find(u8, p2, "linear_id: LEB-99") != null);
+    try std.testing.expect(std.mem.find(u8, p2, "LEB-42") == null);
 }

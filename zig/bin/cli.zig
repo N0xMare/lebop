@@ -127,7 +127,7 @@ pub fn run(
         return .{ .exit_code = 0 };
     }
 
-    // Local-only subcommand: `lebop auth status|list` (never prints tokens)
+    // Local & auth subcommand: `lebop auth status|list|login|switch` (never prints tokens)
     if (std.mem.eql(u8, cmd, "auth")) {
         const sub_cmd = if (sub.len > 0) sub[0] else "status";
         if (std.mem.eql(u8, sub_cmd, "status") or std.mem.eql(u8, sub_cmd, "list")) {
@@ -136,10 +136,306 @@ pub fn run(
             try stdout_w.interface.flush();
             return .{ .exit_code = 0 };
         }
-        try emitError(arena, "{\"schema_version\":2,\"ok\":false,\"error\":{\"code\":\"invalid_arguments\",\"message\":\"usage: lebop auth status|list\"}}", effective_format, human, &stdout_w.interface, &stderr_w.interface);
+        if (std.mem.eql(u8, sub_cmd, "switch") and sub.len >= 2) {
+            const path = native.fs.switchAuthDefaultWorkspace(arena, io, env, sub[1]) catch |err| {
+                const ej = try std.fmt.allocPrint(arena, "{{\"schema_version\":2,\"ok\":false,\"error\":{{\"code\":\"not_found\",\"message\":\"cannot switch workspace: {s}\"}}}}", .{@errorName(err)});
+                try emitError(arena, ej, effective_format, human, &stdout_w.interface, &stderr_w.interface);
+                try stdout_w.interface.flush();
+                try stderr_w.interface.flush();
+                return .{ .exit_code = 1 };
+            };
+            const ok_json = try std.fmt.allocPrint(arena, "{{\"schema_version\":2,\"switched\":true,\"default_workspace\":{s},\"path\":{s}}}", .{ try jsonQuote(arena, sub[1]), try jsonQuote(arena, path) });
+            try emitPayload(arena, ok_json, effective_format, human, &stdout_w.interface);
+            try stdout_w.interface.flush();
+            return .{ .exit_code = 0 };
+        }
+        if (std.mem.eql(u8, sub_cmd, "login")) {
+            var tok_opt: ?[]const u8 = null;
+            var ws_opt: ?[]const u8 = workspace;
+            var make_default = true;
+            var skip_verify = false;
+            var j: usize = 1;
+            while (j < sub.len) : (j += 1) {
+                const a = sub[j];
+                if (std.mem.eql(u8, a, "--token") and j + 1 < sub.len) {
+                    j += 1;
+                    tok_opt = sub[j];
+                } else if (std.mem.eql(u8, a, "--token-env") and j + 1 < sub.len) {
+                    j += 1;
+                    tok_opt = env.get(sub[j]);
+                } else if (std.mem.eql(u8, a, "--no-default")) {
+                    make_default = false;
+                } else if (std.mem.eql(u8, a, "--no-verify")) {
+                    skip_verify = true;
+                }
+            }
+            const raw_tok = std.mem.trim(u8, tok_opt orelse env.get("LINEAR_API_KEY") orelse "", " \t\r\n");
+            if (raw_tok.len == 0) {
+                try emitError(arena, "{\"schema_version\":2,\"ok\":false,\"error\":{\"code\":\"invalid_arguments\",\"message\":\"provide --token <KEY> or --token-env <VAR>\"}}", effective_format, human, &stdout_w.interface, &stderr_w.interface);
+                try stdout_w.interface.flush();
+                try stderr_w.interface.flush();
+                return .{ .exit_code = 2 };
+            }
+
+            var viewer_email: ?[]const u8 = null;
+            if (!skip_verify) {
+                var drv = native.http.NativeDriver.init(gpa, io);
+                defer drv.deinit();
+                const req_json = try std.fmt.allocPrint(
+                    arena,
+                    "{{\"op\":\"users.viewer\",\"surface\":\"cli\",\"token\":{s},\"arguments\":{{}}}}",
+                    .{try jsonQuote(arena, raw_tok)},
+                );
+                const vres = try drv.runSession(req_json);
+                defer gpa.free(vres.payload_json);
+                if (vres.is_error) {
+                    try emitError(arena, vres.payload_json, effective_format, human, &stdout_w.interface, &stderr_w.interface);
+                    try stdout_w.interface.flush();
+                    try stderr_w.interface.flush();
+                    return .{ .exit_code = 1 };
+                }
+                const vp = std.json.parseFromSliceLeaky(std.json.Value, arena, vres.payload_json, .{}) catch null;
+                if (vp) |v| {
+                    if (v == .object) {
+                        if (v.object.get("viewer")) |vv| {
+                            if (vv == .object) {
+                                if (vv.object.get("email")) |ev| {
+                                    if (ev == .string) viewer_email = ev.string;
+                                }
+                            }
+                        }
+                        if (ws_opt == null) {
+                            if (v.object.get("organization")) |ov| {
+                                if (ov == .object) {
+                                    if (ov.object.get("urlKey")) |uk| {
+                                        if (uk == .string and uk.string.len > 0) ws_opt = uk.string;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            const final_ws = ws_opt orelse "default";
+            const saved_path = try native.fs.saveAuthWorkspaceToken(arena, io, env, final_ws, raw_tok, make_default);
+            var out: std.Io.Writer.Allocating = .init(arena);
+            var jw: std.json.Stringify = .{ .writer = &out.writer };
+            try jw.beginObject();
+            try jw.objectField("schema_version");
+            try jw.write(core.version.SCHEMA_VERSION);
+            try jw.objectField("authenticated");
+            try jw.write(true);
+            try jw.objectField("workspace");
+            try jw.write(final_ws);
+            try jw.objectField("viewer_email");
+            if (viewer_email) |em| try jw.write(em) else try jw.write(null);
+            try jw.objectField("path");
+            try jw.write(saved_path);
+            try jw.endObject();
+            try emitPayload(arena, out.written(), effective_format, human, &stdout_w.interface);
+            try stdout_w.interface.flush();
+            return .{ .exit_code = 0 };
+        }
+        try emitError(arena, "{\"schema_version\":2,\"ok\":false,\"error\":{\"code\":\"invalid_arguments\",\"message\":\"usage: lebop auth status|list|login|switch\"}}", effective_format, human, &stdout_w.interface, &stderr_w.interface);
         try stdout_w.interface.flush();
         try stderr_w.interface.flush();
         return .{ .exit_code = 2 };
+    }
+
+    // Orchestrated local command: `lebop plan apply <DIR> --yes` (validates -> creates project & topo-sorted issues -> links -> writes linear_id back to .md)
+    if (std.mem.eql(u8, cmd, "plan") and sub.len >= 2 and std.mem.eql(u8, sub[0], "apply")) {
+        const plan_dir = sub[1];
+        var confirm = false;
+        for (sub[2..]) |a| {
+            if (std.mem.eql(u8, a, "--yes") or std.mem.eql(u8, a, "--confirm")) confirm = true;
+        }
+        if (!confirm) {
+            try emitError(arena, "{\"schema_version\":2,\"ok\":false,\"error\":{\"code\":\"validation_error\",\"message\":\"plan apply requires --yes\",\"hint\":\"run `lebop plan validate <dir>` first, then `lebop plan apply <dir> --yes`\"}}", effective_format, human, &stdout_w.interface, &stderr_w.interface);
+            try stdout_w.interface.flush();
+            try stderr_w.interface.flush();
+            return .{ .exit_code = 1 };
+        }
+        const vfiles = try native.fs.readPlanDir(arena, io, plan_dir);
+        const validation = try core.plan.validatePlan(arena, vfiles);
+        if (!validation.valid) {
+            const vjson = try core.ops_workspace.formatPlanValidationJson(arena, validation);
+            try emitError(arena, vjson, effective_format, human, &stdout_w.interface, &stderr_w.interface);
+            try stdout_w.interface.flush();
+            try stderr_w.interface.flush();
+            return .{ .exit_code = 1 };
+        }
+
+        const auth = try native.fs.resolveAuth(arena, io, env, workspace);
+        var drv = native.http.NativeDriver.init(gpa, io);
+        defer drv.deinit();
+
+        const plan_team = validation.team orelse team orelse "LEB";
+        const plan_proj_name = validation.project_name orelse "Plan Project";
+
+        // 1. Create or reuse project
+        var project_id: ?[]const u8 = validation.project_linear_id;
+        if (project_id == null) {
+            var p_args: std.Io.Writer.Allocating = .init(arena);
+            var pw: std.json.Stringify = .{ .writer = &p_args.writer };
+            try pw.beginObject();
+            try pw.objectField("team");
+            try pw.write(plan_team);
+            try pw.objectField("name");
+            try pw.write(plan_proj_name);
+            try pw.endObject();
+            const pres = try runLocalOp(gpa, arena, &drv, auth, "projects.create", p_args.written());
+            defer gpa.free(pres.payload_json);
+            if (pres.is_error) {
+                try emitError(arena, pres.payload_json, effective_format, human, &stdout_w.interface, &stderr_w.interface);
+                try stdout_w.interface.flush();
+                try stderr_w.interface.flush();
+                return .{ .exit_code = 1 };
+            }
+            const pp = try std.json.parseFromSliceLeaky(std.json.Value, arena, pres.payload_json, .{});
+            if (pp == .object) {
+                if (pp.object.get("project")) |po| {
+                    if (po == .object) {
+                        if (po.object.get("id")) |idv| {
+                            if (idv == .string) project_id = try arena.dupe(u8, idv.string);
+                        }
+                    }
+                }
+            }
+            if (project_id) |pid| {
+                const pf_path = try std.fmt.allocPrint(arena, "{s}/_project.md", .{plan_dir});
+                native.fs.upsertFrontmatterLinearId(arena, io, pf_path, pid) catch {};
+            }
+        }
+
+        // 2. Create issues in Kahn topo order (parents before children)
+        var slug_to_uuid = std.StringHashMapUnmanaged([]const u8){};
+        var slug_to_ident = std.StringHashMapUnmanaged([]const u8){};
+        var created_ids: std.ArrayList([]const u8) = .empty;
+
+        for (validation.topo_order) |slug| {
+            var target_iss: ?core.plan.PlanIssue = null;
+            for (validation.issues) |iss| {
+                if (std.mem.eql(u8, iss.slug, slug)) {
+                    target_iss = iss;
+                    break;
+                }
+            }
+            const iss = target_iss orelse continue;
+            if (iss.linear_id) |lid| {
+                try slug_to_ident.put(arena, iss.slug, lid);
+                continue;
+            }
+            var i_args: std.Io.Writer.Allocating = .init(arena);
+            var iw: std.json.Stringify = .{ .writer = &i_args.writer };
+            try iw.beginObject();
+            try iw.objectField("team");
+            try iw.write(plan_team);
+            try iw.objectField("title");
+            try iw.write(iss.title);
+            if (iss.body.len > 0) {
+                try iw.objectField("description");
+                try iw.write(iss.body);
+            }
+            if (project_id) |pid| {
+                try iw.objectField("project_id");
+                try iw.write(pid);
+            }
+            if (iss.priority) |pr| {
+                try iw.objectField("priority");
+                try iw.write(pr);
+            }
+            if (iss.estimate) |es| {
+                try iw.objectField("estimate");
+                try iw.write(es);
+            }
+            if (iss.state) |st| {
+                try iw.objectField("state");
+                try iw.write(st);
+            }
+            if (iss.parent) |p_slug| {
+                if (slug_to_uuid.get(p_slug)) |puuid| {
+                    try iw.objectField("parent_id");
+                    try iw.write(puuid);
+                }
+            }
+            try iw.objectField("lint_fix");
+            try iw.write(true);
+            try iw.endObject();
+
+            const ires = try runLocalOp(gpa, arena, &drv, auth, "issues.create", i_args.written());
+            defer gpa.free(ires.payload_json);
+            if (ires.is_error) {
+                try emitError(arena, ires.payload_json, effective_format, human, &stdout_w.interface, &stderr_w.interface);
+                try stdout_w.interface.flush();
+                try stderr_w.interface.flush();
+                return .{ .exit_code = 1 };
+            }
+            const ip = try std.json.parseFromSliceLeaky(std.json.Value, arena, ires.payload_json, .{});
+            if (ip == .object) {
+                if (ip.object.get("issue")) |io_v| {
+                    if (io_v == .object) {
+                        const new_uuid = if (io_v.object.get("id")) |v| (if (v == .string) try arena.dupe(u8, v.string) else "") else "";
+                        const new_ident = if (io_v.object.get("identifier")) |v| (if (v == .string) try arena.dupe(u8, v.string) else "") else "";
+                        if (new_uuid.len > 0) try slug_to_uuid.put(arena, iss.slug, new_uuid);
+                        if (new_ident.len > 0) {
+                            try slug_to_ident.put(arena, iss.slug, new_ident);
+                            try created_ids.append(arena, new_ident);
+                            const fpath = try std.fmt.allocPrint(arena, "{s}/{s}", .{ plan_dir, iss.file_name });
+                            native.fs.upsertFrontmatterLinearId(arena, io, fpath, new_ident) catch {};
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Wire blocks / blocked_by / related links
+        var links_created: usize = 0;
+        for (validation.issues) |iss| {
+            const src_id = slug_to_uuid.get(iss.slug) orelse slug_to_ident.get(iss.slug) orelse continue;
+            const groups = [_]struct { kind: []const u8, refs: []const []const u8 }{
+                .{ .kind = "blocks", .refs = iss.blocks },
+                .{ .kind = "blocked_by", .refs = iss.blocked_by },
+                .{ .kind = "related", .refs = iss.related },
+            };
+            for (groups) |g| {
+                for (g.refs) |ref| {
+                    const dst_id = slug_to_uuid.get(ref) orelse slug_to_ident.get(ref) orelse ref;
+                    var r_args: std.Io.Writer.Allocating = .init(arena);
+                    var rw: std.json.Stringify = .{ .writer = &r_args.writer };
+                    try rw.beginObject();
+                    try rw.objectField("identifier");
+                    try rw.write(src_id);
+                    try rw.objectField("target");
+                    try rw.write(dst_id);
+                    try rw.objectField("type");
+                    try rw.write(g.kind);
+                    try rw.endObject();
+                    const rres = try runLocalOp(gpa, arena, &drv, auth, "relations.create", r_args.written());
+                    defer gpa.free(rres.payload_json);
+                    if (!rres.is_error) links_created += 1;
+                }
+            }
+        }
+
+        var out: std.Io.Writer.Allocating = .init(arena);
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("schema_version");
+        try jw.write(core.version.SCHEMA_VERSION);
+        try jw.objectField("applied");
+        try jw.write(true);
+        try jw.objectField("project_id");
+        if (project_id) |pid| try jw.write(pid) else try jw.write(null);
+        try jw.objectField("created_issues");
+        try jw.beginArray();
+        for (created_ids.items) |cid| try jw.write(cid);
+        try jw.endArray();
+        try jw.objectField("links_created");
+        try jw.write(links_created);
+        try jw.endObject();
+        try emitPayload(arena, out.written(), effective_format, human, &stdout_w.interface);
+        try stdout_w.interface.flush();
+        return .{ .exit_code = 0 };
     }
 
     // Local-only subcommand: `lebop config set-team <workspace> <team>` (comment-preserving YAML patcher)
@@ -986,9 +1282,131 @@ fn parseCommand(
         return .{ .op_name = "projects.list", .args_json = try out.toOwnedSlice() };
     }
 
-    // `lebop project view <UUID> [--full-content] [--max-bytes N]`
+    // `lebop project view <UUID> | create --team K --name N | update <UUID> ...`
     if (std.mem.eql(u8, cmd, "project")) {
         if (sub.len == 0) return error.MissingSubcommand;
+        if (std.mem.eql(u8, sub[0], "create")) {
+            var team_k = global_team;
+            var name: ?[]const u8 = null;
+            var description: ?[]const u8 = null;
+            var content: ?[]const u8 = null;
+            var state: ?[]const u8 = null;
+            var start_date: ?[]const u8 = null;
+            var target_date: ?[]const u8 = null;
+            var j: usize = 1;
+            while (j < sub.len) : (j += 1) {
+                const a = sub[j];
+                if (std.mem.eql(u8, a, "--team") and j + 1 < sub.len) {
+                    j += 1;
+                    team_k = sub[j];
+                } else if (std.mem.eql(u8, a, "--name") and j + 1 < sub.len) {
+                    j += 1;
+                    name = sub[j];
+                } else if (std.mem.eql(u8, a, "--description") and j + 1 < sub.len) {
+                    j += 1;
+                    description = sub[j];
+                } else if (std.mem.eql(u8, a, "--content") and j + 1 < sub.len) {
+                    j += 1;
+                    content = sub[j];
+                } else if (std.mem.eql(u8, a, "--state") and j + 1 < sub.len) {
+                    j += 1;
+                    state = sub[j];
+                } else if (std.mem.eql(u8, a, "--start-date") and j + 1 < sub.len) {
+                    j += 1;
+                    start_date = sub[j];
+                } else if (std.mem.eql(u8, a, "--target-date") and j + 1 < sub.len) {
+                    j += 1;
+                    target_date = sub[j];
+                } else if (!std.mem.startsWith(u8, a, "-") and name == null) {
+                    name = a;
+                } else {
+                    return error.UnknownFlag;
+                }
+            }
+            const tk = team_k orelse env.get("LEBOP_LIVE_TEAM") orelse return error.MissingTeam;
+            const nm = name orelse return error.MissingName;
+            var out: std.Io.Writer.Allocating = .init(arena);
+            var jw: std.json.Stringify = .{ .writer = &out.writer };
+            try jw.beginObject();
+            try jw.objectField("team");
+            try jw.write(tk);
+            try jw.objectField("name");
+            try jw.write(nm);
+            if (description) |v| {
+                try jw.objectField("description");
+                try jw.write(v);
+            }
+            if (content) |v| {
+                try jw.objectField("content");
+                try jw.write(v);
+            }
+            if (state) |v| {
+                try jw.objectField("state");
+                try jw.write(v);
+            }
+            if (start_date) |v| {
+                try jw.objectField("start_date");
+                try jw.write(v);
+            }
+            if (target_date) |v| {
+                try jw.objectField("target_date");
+                try jw.write(v);
+            }
+            try jw.endObject();
+            return .{ .op_name = "projects.create", .args_json = try out.toOwnedSlice() };
+        }
+        if (std.mem.eql(u8, sub[0], "update")) {
+            var id: ?[]const u8 = null;
+            var name: ?[]const u8 = null;
+            var description: ?[]const u8 = null;
+            var content: ?[]const u8 = null;
+            var state: ?[]const u8 = null;
+            var j: usize = 1;
+            while (j < sub.len) : (j += 1) {
+                const a = sub[j];
+                if (std.mem.eql(u8, a, "--name") and j + 1 < sub.len) {
+                    j += 1;
+                    name = sub[j];
+                } else if (std.mem.eql(u8, a, "--description") and j + 1 < sub.len) {
+                    j += 1;
+                    description = sub[j];
+                } else if (std.mem.eql(u8, a, "--content") and j + 1 < sub.len) {
+                    j += 1;
+                    content = sub[j];
+                } else if (std.mem.eql(u8, a, "--state") and j + 1 < sub.len) {
+                    j += 1;
+                    state = sub[j];
+                } else if (!std.mem.startsWith(u8, a, "-") and id == null) {
+                    id = a;
+                } else {
+                    return error.UnknownFlag;
+                }
+            }
+            const pid = id orelse return error.MissingIdentifier;
+            var out: std.Io.Writer.Allocating = .init(arena);
+            var jw: std.json.Stringify = .{ .writer = &out.writer };
+            try jw.beginObject();
+            try jw.objectField("id");
+            try jw.write(pid);
+            if (name) |v| {
+                try jw.objectField("name");
+                try jw.write(v);
+            }
+            if (description) |v| {
+                try jw.objectField("description");
+                try jw.write(v);
+            }
+            if (content) |v| {
+                try jw.objectField("content");
+                try jw.write(v);
+            }
+            if (state) |v| {
+                try jw.objectField("state");
+                try jw.write(v);
+            }
+            try jw.endObject();
+            return .{ .op_name = "projects.update", .args_json = try out.toOwnedSlice() };
+        }
         const rest = if (std.mem.eql(u8, sub[0], "view") or std.mem.eql(u8, sub[0], "show")) sub[1..] else sub;
         var id: ?[]const u8 = null;
         var full_content = false;
@@ -1380,6 +1798,408 @@ fn parseCommand(
         return error.UnknownSubcommand;
     }
 
+    // --- Phase 3 Extended CLI Verbs ---
+
+    if (std.mem.eql(u8, cmd, "team")) {
+        const rest = if (sub.len > 0 and (std.mem.eql(u8, sub[0], "view") or std.mem.eql(u8, sub[0], "show"))) sub[1..] else sub;
+        const tkey = if (rest.len > 0) rest[0] else (global_team orelse return error.MissingTeam);
+        return .{ .op_name = "teams.get", .args_json = try std.fmt.allocPrint(arena, "{{\"team\":{s}}}", .{try jsonQuote(arena, tkey)}) };
+    }
+
+    if (std.mem.eql(u8, cmd, "whoami")) {
+        return .{ .op_name = "users.viewer", .args_json = "{}" };
+    }
+
+    if (std.mem.eql(u8, cmd, "users")) {
+        var limit: ?i64 = null;
+        var cursor: ?[]const u8 = null;
+        var j: usize = 0;
+        while (j < sub.len) : (j += 1) {
+            if (std.mem.eql(u8, sub[j], "--limit") and j + 1 < sub.len) {
+                j += 1;
+                limit = try std.fmt.parseInt(i64, sub[j], 10);
+            } else if (std.mem.eql(u8, sub[j], "--cursor") and j + 1 < sub.len) {
+                j += 1;
+                cursor = sub[j];
+            } else return error.UnknownFlag;
+        }
+        var out: std.Io.Writer.Allocating = .init(arena);
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        if (limit) |v| {
+            try jw.objectField("limit");
+            try jw.write(v);
+        }
+        if (cursor) |v| {
+            try jw.objectField("cursor");
+            try jw.write(v);
+        }
+        try jw.endObject();
+        return .{ .op_name = "users.list", .args_json = try out.toOwnedSlice() };
+    }
+
+    if (std.mem.eql(u8, cmd, "cycles")) {
+        var team_k = global_team;
+        var active = false;
+        var limit: ?i64 = null;
+        var j: usize = 0;
+        while (j < sub.len) : (j += 1) {
+            if (std.mem.eql(u8, sub[j], "--active")) {
+                active = true;
+            } else if (std.mem.eql(u8, sub[j], "--team") and j + 1 < sub.len) {
+                j += 1;
+                team_k = sub[j];
+            } else if (std.mem.eql(u8, sub[j], "--limit") and j + 1 < sub.len) {
+                j += 1;
+                limit = try std.fmt.parseInt(i64, sub[j], 10);
+            } else return error.UnknownFlag;
+        }
+        var out: std.Io.Writer.Allocating = .init(arena);
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        if (team_k) |v| {
+            try jw.objectField("team");
+            try jw.write(v);
+        }
+        if (active) {
+            try jw.objectField("active");
+            try jw.write(true);
+        }
+        if (limit) |v| {
+            try jw.objectField("limit");
+            try jw.write(v);
+        }
+        try jw.endObject();
+        return .{ .op_name = "cycles.list", .args_json = try out.toOwnedSlice() };
+    }
+
+    if (std.mem.eql(u8, cmd, "labels")) {
+        var team_k = global_team;
+        var ws_only = false;
+        var limit: ?i64 = null;
+        var j: usize = 0;
+        while (j < sub.len) : (j += 1) {
+            if (std.mem.eql(u8, sub[j], "--workspace-only")) {
+                ws_only = true;
+            } else if (std.mem.eql(u8, sub[j], "--team") and j + 1 < sub.len) {
+                j += 1;
+                team_k = sub[j];
+            } else if (std.mem.eql(u8, sub[j], "--limit") and j + 1 < sub.len) {
+                j += 1;
+                limit = try std.fmt.parseInt(i64, sub[j], 10);
+            } else return error.UnknownFlag;
+        }
+        var out: std.Io.Writer.Allocating = .init(arena);
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        if (team_k) |v| {
+            try jw.objectField("team");
+            try jw.write(v);
+        }
+        if (ws_only) {
+            try jw.objectField("workspace_only");
+            try jw.write(true);
+        }
+        if (limit) |v| {
+            try jw.objectField("limit");
+            try jw.write(v);
+        }
+        try jw.endObject();
+        return .{ .op_name = "labels.list", .args_json = try out.toOwnedSlice() };
+    }
+
+    if (std.mem.eql(u8, cmd, "label")) {
+        if (sub.len == 0) return error.MissingSubcommand;
+        if (std.mem.eql(u8, sub[0], "create")) {
+            var name: ?[]const u8 = null;
+            var team_k = global_team;
+            var color: ?[]const u8 = null;
+            var desc: ?[]const u8 = null;
+            var j: usize = 1;
+            while (j < sub.len) : (j += 1) {
+                const a = sub[j];
+                if (std.mem.eql(u8, a, "--team") and j + 1 < sub.len) {
+                    j += 1;
+                    team_k = sub[j];
+                } else if (std.mem.eql(u8, a, "--color") and j + 1 < sub.len) {
+                    j += 1;
+                    color = sub[j];
+                } else if (std.mem.eql(u8, a, "--description") and j + 1 < sub.len) {
+                    j += 1;
+                    desc = sub[j];
+                } else if (!std.mem.startsWith(u8, a, "-") and name == null) {
+                    name = a;
+                } else return error.UnknownFlag;
+            }
+            const nm = name orelse return error.MissingName;
+            var out: std.Io.Writer.Allocating = .init(arena);
+            var jw: std.json.Stringify = .{ .writer = &out.writer };
+            try jw.beginObject();
+            try jw.objectField("name");
+            try jw.write(nm);
+            if (team_k) |v| {
+                try jw.objectField("team");
+                try jw.write(v);
+            }
+            if (color) |v| {
+                try jw.objectField("color");
+                try jw.write(v);
+            }
+            if (desc) |v| {
+                try jw.objectField("description");
+                try jw.write(v);
+            }
+            try jw.endObject();
+            return .{ .op_name = "labels.create", .args_json = try out.toOwnedSlice() };
+        }
+        if (std.mem.eql(u8, sub[0], "delete")) {
+            var id: ?[]const u8 = null;
+            var confirm = false;
+            for (sub[1..]) |a| {
+                if (std.mem.eql(u8, a, "--yes") or std.mem.eql(u8, a, "--confirm")) {
+                    confirm = true;
+                } else if (!std.mem.startsWith(u8, a, "-") and id == null) {
+                    id = a;
+                } else return error.UnknownFlag;
+            }
+            const lid = id orelse return error.MissingIdentifier;
+            return .{ .op_name = "labels.delete", .args_json = try std.fmt.allocPrint(arena, "{{\"id\":{s},\"confirm\":{s}}}", .{ try jsonQuote(arena, lid), if (confirm) "true" else "false" }) };
+        }
+        return error.UnknownSubcommand;
+    }
+
+    if (std.mem.eql(u8, cmd, "milestones")) {
+        var pid: ?[]const u8 = null;
+        var limit: ?i64 = null;
+        var j: usize = 0;
+        while (j < sub.len) : (j += 1) {
+            if (std.mem.eql(u8, sub[j], "--project-id") and j + 1 < sub.len) {
+                j += 1;
+                pid = sub[j];
+            } else if (std.mem.eql(u8, sub[j], "--limit") and j + 1 < sub.len) {
+                j += 1;
+                limit = try std.fmt.parseInt(i64, sub[j], 10);
+            } else if (!std.mem.startsWith(u8, sub[j], "-") and pid == null) {
+                pid = sub[j];
+            } else return error.UnknownFlag;
+        }
+        var out: std.Io.Writer.Allocating = .init(arena);
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        if (pid) |v| {
+            try jw.objectField("project_id");
+            try jw.write(v);
+        }
+        if (limit) |v| {
+            try jw.objectField("limit");
+            try jw.write(v);
+        }
+        try jw.endObject();
+        return .{ .op_name = "milestones.list", .args_json = try out.toOwnedSlice() };
+    }
+
+    if (std.mem.eql(u8, cmd, "milestone")) {
+        if (sub.len == 0 or !std.mem.eql(u8, sub[0], "create")) return error.UnknownSubcommand;
+        var pid: ?[]const u8 = null;
+        var name: ?[]const u8 = null;
+        var desc: ?[]const u8 = null;
+        var tdate: ?[]const u8 = null;
+        var j: usize = 1;
+        while (j < sub.len) : (j += 1) {
+            const a = sub[j];
+            if (std.mem.eql(u8, a, "--project-id") and j + 1 < sub.len) {
+                j += 1;
+                pid = sub[j];
+            } else if (std.mem.eql(u8, a, "--name") and j + 1 < sub.len) {
+                j += 1;
+                name = sub[j];
+            } else if (std.mem.eql(u8, a, "--description") and j + 1 < sub.len) {
+                j += 1;
+                desc = sub[j];
+            } else if (std.mem.eql(u8, a, "--target-date") and j + 1 < sub.len) {
+                j += 1;
+                tdate = sub[j];
+            } else return error.UnknownFlag;
+        }
+        var out: std.Io.Writer.Allocating = .init(arena);
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("project_id");
+        try jw.write(pid orelse return error.MissingIdentifier);
+        try jw.objectField("name");
+        try jw.write(name orelse return error.MissingName);
+        if (desc) |v| {
+            try jw.objectField("description");
+            try jw.write(v);
+        }
+        if (tdate) |v| {
+            try jw.objectField("target_date");
+            try jw.write(v);
+        }
+        try jw.endObject();
+        return .{ .op_name = "milestones.create", .args_json = try out.toOwnedSlice() };
+    }
+
+    if (std.mem.eql(u8, cmd, "docs")) {
+        var pid: ?[]const u8 = null;
+        var limit: ?i64 = null;
+        var j: usize = 0;
+        while (j < sub.len) : (j += 1) {
+            if (std.mem.eql(u8, sub[j], "--project-id") and j + 1 < sub.len) {
+                j += 1;
+                pid = sub[j];
+            } else if (std.mem.eql(u8, sub[j], "--limit") and j + 1 < sub.len) {
+                j += 1;
+                limit = try std.fmt.parseInt(i64, sub[j], 10);
+            } else return error.UnknownFlag;
+        }
+        var out: std.Io.Writer.Allocating = .init(arena);
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        if (pid) |v| {
+            try jw.objectField("project_id");
+            try jw.write(v);
+        }
+        if (limit) |v| {
+            try jw.objectField("limit");
+            try jw.write(v);
+        }
+        try jw.endObject();
+        return .{ .op_name = "documents.list", .args_json = try out.toOwnedSlice() };
+    }
+
+    if (std.mem.eql(u8, cmd, "doc")) {
+        if (sub.len == 0) return error.MissingSubcommand;
+        if (std.mem.eql(u8, sub[0], "view") or std.mem.eql(u8, sub[0], "show")) {
+            var id: ?[]const u8 = null;
+            var full_c = false;
+            for (sub[1..]) |a| {
+                if (std.mem.eql(u8, a, "--full-content")) full_c = true else if (!std.mem.startsWith(u8, a, "-") and id == null) id = a else return error.UnknownFlag;
+            }
+            const did = id orelse return error.MissingIdentifier;
+            return .{ .op_name = "documents.get", .args_json = try std.fmt.allocPrint(arena, "{{\"id\":{s},\"full_content\":{s}}}", .{ try jsonQuote(arena, did), if (full_c) "true" else "false" }) };
+        }
+        if (std.mem.eql(u8, sub[0], "create")) {
+            var title: ?[]const u8 = null;
+            var content: ?[]const u8 = null;
+            var pid: ?[]const u8 = null;
+            var iid: ?[]const u8 = null;
+            var lint_fix = false;
+            var j: usize = 1;
+            while (j < sub.len) : (j += 1) {
+                const a = sub[j];
+                if (std.mem.eql(u8, a, "--title") and j + 1 < sub.len) {
+                    j += 1;
+                    title = sub[j];
+                } else if (std.mem.eql(u8, a, "--content") and j + 1 < sub.len) {
+                    j += 1;
+                    content = sub[j];
+                } else if (std.mem.eql(u8, a, "--project-id") and j + 1 < sub.len) {
+                    j += 1;
+                    pid = sub[j];
+                } else if ((std.mem.eql(u8, a, "--issue") or std.mem.eql(u8, a, "--issue-id")) and j + 1 < sub.len) {
+                    j += 1;
+                    iid = sub[j];
+                } else if (std.mem.eql(u8, a, "--lint-fix")) {
+                    lint_fix = true;
+                } else return error.UnknownFlag;
+            }
+            var out: std.Io.Writer.Allocating = .init(arena);
+            var jw: std.json.Stringify = .{ .writer = &out.writer };
+            try jw.beginObject();
+            try jw.objectField("title");
+            try jw.write(title orelse return error.MissingTitle);
+            if (content) |v| {
+                try jw.objectField("content");
+                try jw.write(v);
+            }
+            if (pid) |v| {
+                try jw.objectField("project_id");
+                try jw.write(v);
+            }
+            if (iid) |v| {
+                try jw.objectField("issue_id");
+                try jw.write(v);
+            }
+            if (lint_fix) {
+                try jw.objectField("lint_fix");
+                try jw.write(true);
+            }
+            try jw.endObject();
+            return .{ .op_name = "documents.create", .args_json = try out.toOwnedSlice() };
+        }
+        return error.UnknownSubcommand;
+    }
+
+    if (std.mem.eql(u8, cmd, "initiatives")) {
+        var limit: ?i64 = null;
+        var j: usize = 0;
+        while (j < sub.len) : (j += 1) {
+            if (std.mem.eql(u8, sub[j], "--limit") and j + 1 < sub.len) {
+                j += 1;
+                limit = try std.fmt.parseInt(i64, sub[j], 10);
+            } else return error.UnknownFlag;
+        }
+        if (limit) |lm| return .{ .op_name = "initiatives.list", .args_json = try std.fmt.allocPrint(arena, "{{\"limit\":{d}}}", .{lm}) };
+        return .{ .op_name = "initiatives.list", .args_json = "{}" };
+    }
+
+    if (std.mem.eql(u8, cmd, "initiative")) {
+        const rest = if (sub.len > 0 and (std.mem.eql(u8, sub[0], "view") or std.mem.eql(u8, sub[0], "show"))) sub[1..] else sub;
+        if (rest.len == 0) return error.MissingIdentifier;
+        return .{ .op_name = "initiatives.get", .args_json = try std.fmt.allocPrint(arena, "{{\"id\":{s}}}", .{try jsonQuote(arena, rest[0])}) };
+    }
+
+    if (std.mem.eql(u8, cmd, "link")) {
+        var src: ?[]const u8 = null;
+        var dst: ?[]const u8 = null;
+        var rtype: ?[]const u8 = null;
+        var j: usize = 0;
+        while (j < sub.len) : (j += 1) {
+            const a = sub[j];
+            if (std.mem.eql(u8, a, "--blocks") and j + 1 < sub.len) {
+                j += 1;
+                rtype = "blocks";
+                dst = sub[j];
+            } else if (std.mem.eql(u8, a, "--blocked-by") and j + 1 < sub.len) {
+                j += 1;
+                rtype = "blocked_by";
+                dst = sub[j];
+            } else if (std.mem.eql(u8, a, "--related") and j + 1 < sub.len) {
+                j += 1;
+                rtype = "related";
+                dst = sub[j];
+            } else if (std.mem.eql(u8, a, "--duplicate") and j + 1 < sub.len) {
+                j += 1;
+                rtype = "duplicate";
+                dst = sub[j];
+            } else if (!std.mem.startsWith(u8, a, "-") and src == null) {
+                src = a;
+            } else return error.UnknownFlag;
+        }
+        var out: std.Io.Writer.Allocating = .init(arena);
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("identifier");
+        try jw.write(src orelse return error.MissingIdentifier);
+        try jw.objectField("target");
+        try jw.write(dst orelse return error.MissingTarget);
+        try jw.objectField("type");
+        try jw.write(rtype orelse "related");
+        try jw.endObject();
+        return .{ .op_name = "relations.create", .args_json = try out.toOwnedSlice() };
+    }
+
+    if (std.mem.eql(u8, cmd, "unlink")) {
+        var id: ?[]const u8 = null;
+        var confirm = false;
+        for (sub) |a| {
+            if (std.mem.eql(u8, a, "--yes") or std.mem.eql(u8, a, "--confirm")) confirm = true else if (!std.mem.startsWith(u8, a, "-") and id == null) id = a else return error.UnknownFlag;
+        }
+        const rid = id orelse return error.MissingIdentifier;
+        return .{ .op_name = "relations.delete", .args_json = try std.fmt.allocPrint(arena, "{{\"id\":{s},\"confirm\":{s}}}", .{ try jsonQuote(arena, rid), if (confirm) "true" else "false" }) };
+    }
+
     return error.UnknownCommand;
 }
 
@@ -1488,4 +2308,38 @@ fn extractTopStr(arena: std.mem.Allocator, payload_json: []const u8, key: []cons
     if (parsed.value != .object) return null;
     const v = parsed.value.object.get(key) orelse return null;
     return if (v == .string) v.string else null;
+}
+
+fn runLocalOp(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    driver: *native.http.NativeDriver,
+    auth: native.fs.ResolvedAuth,
+    op_name: []const u8,
+    args_json: []const u8,
+) !native.http.SessionOutcome {
+    _ = gpa;
+    var req_out: std.Io.Writer.Allocating = .init(arena);
+    var rw: std.json.Stringify = .{ .writer = &req_out.writer };
+    try rw.beginObject();
+    try rw.objectField("op");
+    try rw.write(op_name);
+    try rw.objectField("surface");
+    try rw.write("cli");
+    try rw.objectField("api_url");
+    try rw.write(auth.api_url);
+    if (auth.token.len > 0) {
+        try rw.objectField("token");
+        try rw.write(auth.token);
+    }
+    if (auth.workspace) |ws| {
+        try rw.objectField("workspace");
+        try rw.write(ws);
+    }
+    try rw.objectField("arguments");
+    try rw.beginWriteRaw();
+    try rw.writer.writeAll(args_json);
+    rw.endWriteRaw();
+    try rw.endObject();
+    return driver.runSession(req_out.written());
 }

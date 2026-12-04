@@ -18,6 +18,7 @@ pub const ops = @import("ops.zig");
 pub const ops_social = @import("ops_social.zig");
 pub const ops_projects = @import("ops_projects.zig");
 pub const ops_workspace = @import("ops_workspace.zig");
+pub const ops_extended = @import("ops_extended.zig");
 pub const session = @import("session.zig");
 pub const mcp_proto = @import("mcp_proto.zig");
 

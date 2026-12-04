@@ -13,6 +13,7 @@ const ops = @import("ops.zig");
 const ops_social = @import("ops_social.zig");
 const ops_projects = @import("ops_projects.zig");
 const ops_workspace = @import("ops_workspace.zig");
+const ops_extended = @import("ops_extended.zig");
 
 /// Per-invocation isolated Session owning its own ArenaAllocator.
 /// Safe under concurrent Durable Object `await` interleaving.
@@ -78,6 +79,10 @@ pub const Session = struct {
         await_cache_status,
         await_publish_review_preflight,
         await_publish_step,
+        await_label_team_resolve,
+        await_project_team_resolve,
+        await_relation_resolve,
+        await_doc_issue_resolve,
         finished,
     };
 
@@ -184,6 +189,9 @@ pub const Session = struct {
                 .meta_catalog => self.execMetaCatalog(arena, parsed_args.value.object),
                 .meta_schema => self.execMetaSchema(arena, parsed_args.value.object),
                 .teams_list => self.startTeamsList(arena),
+                .teams_get => self.startTeamsGet(arena, parsed_args.value.object),
+                .users_viewer => self.startUsersViewer(arena),
+                .users_list => self.startUsersList(arena, parsed_args.value.object),
                 .workspace_explore => self.startWorkspaceExplore(arena, parsed_args.value.object),
                 .workspace_fetch => self.startWorkspaceFetch(arena, parsed_args.value.object),
                 .issues_get => self.startIssuesGet(arena, parsed_args.value.object),
@@ -195,6 +203,21 @@ pub const Session = struct {
                 .comments_add => self.startCommentsAdd(arena, parsed_args.value.object),
                 .projects_list => self.startProjectsList(arena, parsed_args.value.object),
                 .projects_get => self.startProjectsGet(arena, parsed_args.value.object),
+                .projects_create => self.startProjectsCreate(arena, parsed_args.value.object),
+                .projects_update => self.startProjectsUpdate(arena, parsed_args.value.object),
+                .cycles_list => self.startCyclesList(arena, parsed_args.value.object),
+                .labels_list => self.startLabelsList(arena, parsed_args.value.object),
+                .labels_create => self.startLabelsCreate(arena, parsed_args.value.object),
+                .labels_delete => self.startLabelsDelete(arena, parsed_args.value.object),
+                .milestones_list => self.startMilestonesList(arena, parsed_args.value.object),
+                .milestones_create => self.startMilestonesCreate(arena, parsed_args.value.object),
+                .documents_list => self.startDocumentsList(arena, parsed_args.value.object),
+                .documents_get => self.startDocumentsGet(arena, parsed_args.value.object),
+                .documents_create => self.startDocumentsCreate(arena, parsed_args.value.object),
+                .initiatives_list => self.startInitiativesList(arena, parsed_args.value.object),
+                .initiatives_get => self.startInitiativesGet(arena, parsed_args.value.object),
+                .relations_create => self.startRelationsCreate(arena, parsed_args.value.object),
+                .relations_delete => self.startRelationsDelete(arena, parsed_args.value.object),
                 .search_linear => self.startSearchLinear(arena, parsed_args.value.object),
                 .history_list => self.startHistoryList(arena, parsed_args.value.object),
                 .pull_issues => self.startPullIssues(arena, parsed_args.value.object),
@@ -259,13 +282,35 @@ pub const Session = struct {
             .await_cache_status => self.finishCacheStatus(arena, args_obj, resp.body),
             .await_publish_review_preflight => self.finishPublishReview(arena, args_obj, resp.body),
             .await_publish_step => self.finishPublishStep(arena, args_obj, resp.body),
+            .await_label_team_resolve => self.finishLabelTeamResolve(arena, args_obj, resp.body),
+            .await_project_team_resolve => self.finishProjectTeamResolve(arena, args_obj, resp.body),
+            .await_relation_resolve => self.finishRelationResolve(arena, args_obj, resp.body),
+            .await_doc_issue_resolve => self.finishDocIssueResolve(arena, args_obj, resp.body),
             .await_http => switch (op.id) {
                 .teams_list => self.finishTeamsList(arena, resp.body),
+                .teams_get => self.finishTeamsGet(arena, args_obj, resp.body),
+                .users_viewer => self.finishUsersViewer(arena, resp.body),
+                .users_list => self.finishConnection(arena, resp.body, "users", "users"),
                 .issues_get => self.finishIssuesGet(arena, args_obj, resp.body),
                 .issues_list => self.finishIssuesList(arena, args_obj, resp.body),
                 .comments_list => self.finishCommentsList(arena, args_obj, resp.body),
                 .projects_list => self.finishProjectsList(arena, args_obj, resp.body),
                 .projects_get => self.finishProjectsGet(arena, args_obj, resp.body),
+                .projects_create => self.finishMutation(arena, resp.body, "projectCreate", "project", "project"),
+                .projects_update => self.finishMutation(arena, resp.body, "projectUpdate", "project", "project"),
+                .cycles_list => self.finishConnection(arena, resp.body, "cycles", "cycles"),
+                .labels_list => self.finishConnection(arena, resp.body, "issueLabels", "labels"),
+                .labels_create => self.finishMutation(arena, resp.body, "issueLabelCreate", "issueLabel", "label"),
+                .labels_delete => self.finishMutation(arena, resp.body, "issueLabelDelete", null, "deleted"),
+                .milestones_list => self.finishConnection(arena, resp.body, "projectMilestones", "milestones"),
+                .milestones_create => self.finishMutation(arena, resp.body, "projectMilestoneCreate", "projectMilestone", "milestone"),
+                .documents_list => self.finishConnection(arena, resp.body, "documents", "documents"),
+                .documents_get => self.finishDocumentsGet(arena, args_obj, resp.body),
+                .documents_create => self.finishMutation(arena, resp.body, "documentCreate", "document", "document"),
+                .initiatives_list => self.finishConnection(arena, resp.body, "initiatives", "initiatives"),
+                .initiatives_get => self.finishInitiativesGet(arena, args_obj, resp.body),
+                .relations_create => self.finishMutation(arena, resp.body, "issueRelationCreate", "issueRelation", "relation"),
+                .relations_delete => self.finishMutation(arena, resp.body, "issueRelationDelete", null, "deleted"),
                 .history_list => self.finishHistoryList(arena, args_obj, resp.body),
                 .raw_graphql => self.finishRawGraphql(arena, resp.body),
                 else => unreachable,
@@ -2501,6 +2546,605 @@ pub const Session = struct {
         return self.dispatchNextPublishStep(arena, args);
     }
 
+    // --- Phase 3 Extended Non-Core Operations ---
+
+    fn finishConnection(self: *Session, arena: std.mem.Allocator, body: []const u8, gql_field: []const u8, out_key: []const u8) ![]const u8 {
+        self.phase = .finished;
+        const json = try ops_extended.formatConnectionList(arena, body, gql_field, out_key, self.telemetry, self.workspace);
+        return ports.writeTerminalEffectJson(arena, false, json);
+    }
+
+    fn finishMutation(self: *Session, arena: std.mem.Allocator, body: []const u8, mut_field: []const u8, entity_field: ?[]const u8, out_key: []const u8) ![]const u8 {
+        self.phase = .finished;
+        const formatted = try ops_extended.formatEntityMutation(arena, body, mut_field, entity_field, out_key, self.surface == .mcp, self.telemetry, self.workspace);
+        return ports.writeTerminalEffectJson(arena, formatted.is_error, formatted.json);
+    }
+
+    fn startTeamsGet(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        const team = std.mem.trim(u8, getStr(args, "team") orelse "", " \t\r\n");
+        if (team.len == 0) {
+            self.phase = .finished;
+            return self.emitError(arena, errors.make(.validation_error, "team key is required", null));
+        }
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("key");
+        try vw.write(try toUpperAlloc(arena, team));
+        try vw.endObject();
+        return self.startGraphql(arena, ops_projects.RESOLVE_TEAM_BY_KEY_QUERY, vo.written(), true, .await_http);
+    }
+
+    fn finishTeamsGet(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, body: []const u8) ![]const u8 {
+        self.phase = .finished;
+        const formatted = try ops_extended.formatTeamGet(arena, body, getStr(args, "team") orelse "", self.surface == .mcp, self.telemetry, self.workspace);
+        return ports.writeTerminalEffectJson(arena, formatted.is_error, formatted.json);
+    }
+
+    fn startUsersViewer(self: *Session, arena: std.mem.Allocator) ![]const u8 {
+        return self.startGraphql(arena, ops_extended.VIEWER_QUERY, null, true, .await_http);
+    }
+
+    fn finishUsersViewer(self: *Session, arena: std.mem.Allocator, body: []const u8) ![]const u8 {
+        self.phase = .finished;
+        const json = try ops_extended.formatViewer(arena, body, self.telemetry, self.workspace);
+        return ports.writeTerminalEffectJson(arena, false, json);
+    }
+
+    fn startUsersList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("first");
+        try vw.write(@max(@as(i64, 1), @min(getInt(args, "limit") orelse 50, 250)));
+        if (getStr(args, "cursor")) |c| {
+            try vw.objectField("after");
+            try vw.write(c);
+        }
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.LIST_USERS_QUERY, vo.written(), true, .await_http);
+    }
+
+    fn startCyclesList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("first");
+        try vw.write(@max(@as(i64, 1), @min(getInt(args, "limit") orelse 50, 250)));
+        if (getStr(args, "cursor")) |c| {
+            try vw.objectField("after");
+            try vw.write(c);
+        }
+        if (getBool(args, "include_archived")) |ia| {
+            try vw.objectField("includeArchived");
+            try vw.write(ia);
+        }
+        try vw.objectField("filter");
+        try vw.beginObject();
+        if (getStr(args, "team")) |t| {
+            if (t.len > 0) {
+                try vw.objectField("team");
+                try vw.beginObject();
+                try vw.objectField("key");
+                try vw.beginObject();
+                try vw.objectField("eq");
+                try vw.write(try toUpperAlloc(arena, t));
+                try vw.endObject();
+                try vw.endObject();
+            }
+        }
+        if (getBool(args, "active") orelse false) {
+            try vw.objectField("isActive");
+            try vw.beginObject();
+            try vw.objectField("eq");
+            try vw.write(true);
+            try vw.endObject();
+        }
+        try vw.endObject();
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.LIST_CYCLES_QUERY, vo.written(), true, .await_http);
+    }
+
+    fn startLabelsList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("first");
+        try vw.write(@max(@as(i64, 1), @min(getInt(args, "limit") orelse 100, 250)));
+        if (getStr(args, "cursor")) |c| {
+            try vw.objectField("after");
+            try vw.write(c);
+        }
+        try vw.objectField("filter");
+        try vw.beginObject();
+        if (getBool(args, "workspace_only") orelse false) {
+            try vw.objectField("team");
+            try vw.beginObject();
+            try vw.objectField("null");
+            try vw.write(true);
+            try vw.endObject();
+        } else if (getStr(args, "team")) |t| {
+            if (t.len > 0) {
+                // Include team labels OR workspace-scoped labels (exact v0.1.1 parity).
+                try vw.objectField("or");
+                try vw.beginArray();
+                try vw.beginObject();
+                try vw.objectField("team");
+                try vw.beginObject();
+                try vw.objectField("key");
+                try vw.beginObject();
+                try vw.objectField("eq");
+                try vw.write(try toUpperAlloc(arena, t));
+                try vw.endObject();
+                try vw.endObject();
+                try vw.endObject();
+                try vw.beginObject();
+                try vw.objectField("team");
+                try vw.beginObject();
+                try vw.objectField("null");
+                try vw.write(true);
+                try vw.endObject();
+                try vw.endObject();
+                try vw.endArray();
+            }
+        }
+        try vw.endObject();
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.LIST_LABELS_QUERY, vo.written(), true, .await_http);
+    }
+
+    fn startLabelsCreate(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        const name = std.mem.trim(u8, getStr(args, "name") orelse "", " \t\r\n");
+        if (name.len == 0) {
+            self.phase = .finished;
+            return self.emitError(arena, errors.make(.validation_error, "label name cannot be empty", null));
+        }
+        if (getStr(args, "team")) |t| {
+            if (t.len > 0) {
+                var vo: std.Io.Writer.Allocating = .init(arena);
+                var vw: std.json.Stringify = .{ .writer = &vo.writer };
+                try vw.beginObject();
+                try vw.objectField("key");
+                try vw.write(try toUpperAlloc(arena, t));
+                try vw.endObject();
+                return self.startGraphql(arena, ops_projects.RESOLVE_TEAM_BY_KEY_QUERY, vo.written(), true, .await_label_team_resolve);
+            }
+        }
+        return self.dispatchCreateLabel(arena, args, null);
+    }
+
+    fn finishLabelTeamResolve(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, body: []const u8) ![]const u8 {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+        const tnodes = getNestedArray(parsed, &.{ "data", "teams", "nodes" }) orelse &.{};
+        if (tnodes.len == 0 or tnodes[0] != .object) {
+            self.phase = .finished;
+            return self.emitError(arena, errors.make(.not_found, "team not found", "run `lebop teams` to list team keys"));
+        }
+        return self.dispatchCreateLabel(arena, args, getStr(tnodes[0].object, "id"));
+    }
+
+    fn dispatchCreateLabel(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, team_id: ?[]const u8) ![]const u8 {
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("input");
+        try vw.beginObject();
+        try vw.objectField("name");
+        try vw.write(getStr(args, "name") orelse "");
+        if (team_id) |tid| {
+            try vw.objectField("teamId");
+            try vw.write(tid);
+        }
+        if (getStr(args, "color")) |c| {
+            try vw.objectField("color");
+            try vw.write(c);
+        }
+        if (getStr(args, "description")) |d| {
+            try vw.objectField("description");
+            try vw.write(d);
+        }
+        try vw.endObject();
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.CREATE_LABEL_MUTATION, vo.written(), false, .await_http);
+    }
+
+    fn startLabelsDelete(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        if (!(getBool(args, "confirm") orelse false)) {
+            self.phase = .finished;
+            return self.emitError(arena, errors.make(.validation_error, "deleting a label requires confirm=true", "pass --yes / confirm: true"));
+        }
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("id");
+        try vw.write(getStr(args, "id") orelse "");
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.DELETE_LABEL_MUTATION, vo.written(), false, .await_http);
+    }
+
+    fn startMilestonesList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("first");
+        try vw.write(@max(@as(i64, 1), @min(getInt(args, "limit") orelse 50, 250)));
+        if (getStr(args, "cursor")) |c| {
+            try vw.objectField("after");
+            try vw.write(c);
+        }
+        try vw.objectField("filter");
+        try vw.beginObject();
+        if (getStr(args, "project_id")) |pid| {
+            try vw.objectField("project");
+            try vw.beginObject();
+            try vw.objectField("id");
+            try vw.beginObject();
+            try vw.objectField("eq");
+            try vw.write(pid);
+            try vw.endObject();
+            try vw.endObject();
+        }
+        try vw.endObject();
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.LIST_MILESTONES_QUERY, vo.written(), true, .await_http);
+    }
+
+    fn startMilestonesCreate(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("input");
+        try vw.beginObject();
+        try vw.objectField("projectId");
+        try vw.write(getStr(args, "project_id") orelse "");
+        try vw.objectField("name");
+        try vw.write(getStr(args, "name") orelse "");
+        if (getStr(args, "description")) |d| {
+            try vw.objectField("description");
+            try vw.write(d);
+        }
+        if (getStr(args, "target_date")) |td| {
+            try vw.objectField("targetDate");
+            try vw.write(td);
+        }
+        try vw.endObject();
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.CREATE_MILESTONE_MUTATION, vo.written(), false, .await_http);
+    }
+
+    fn startDocumentsList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("first");
+        try vw.write(@max(@as(i64, 1), @min(getInt(args, "limit") orelse 50, 250)));
+        if (getStr(args, "cursor")) |c| {
+            try vw.objectField("after");
+            try vw.write(c);
+        }
+        if (getBool(args, "include_archived")) |ia| {
+            try vw.objectField("includeArchived");
+            try vw.write(ia);
+        }
+        try vw.objectField("filter");
+        try vw.beginObject();
+        if (getStr(args, "project_id")) |pid| {
+            try vw.objectField("project");
+            try vw.beginObject();
+            try vw.objectField("id");
+            try vw.beginObject();
+            try vw.objectField("eq");
+            try vw.write(pid);
+            try vw.endObject();
+            try vw.endObject();
+        }
+        try vw.endObject();
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.LIST_DOCUMENTS_QUERY, vo.written(), true, .await_http);
+    }
+
+    fn startDocumentsGet(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("id");
+        try vw.write(getStr(args, "id") orelse "");
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.GET_DOCUMENT_QUERY, vo.written(), true, .await_http);
+    }
+
+    fn finishDocumentsGet(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, body: []const u8) ![]const u8 {
+        self.phase = .finished;
+        const full_c = getBool(args, "full_content") orelse false;
+        const max_b: ?usize = if (getInt(args, "max_bytes")) |n| (if (n > 0) @intCast(n) else null) else null;
+        const formatted = try ops_extended.formatDocumentGet(arena, body, getStr(args, "id") orelse "", full_c, max_b, self.surface == .mcp, self.telemetry, self.workspace);
+        return ports.writeTerminalEffectJson(arena, formatted.is_error, formatted.json);
+    }
+
+    fn startDocumentsCreate(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        const proj_id = getStr(args, "project_id");
+        const issue_id = getStr(args, "issue_id");
+        if (proj_id == null and issue_id == null) {
+            self.phase = .finished;
+            return self.emitError(arena, errors.make(.validation_error, "create_document requires project_id or issue_id", "pass --project-id or --issue"));
+        }
+        if (issue_id) |iid| {
+            const norm = try normalizeId(arena, iid);
+            if (!graphql.isUuid(norm)) {
+                if (!graphql.isSafeIssueIdentifier(norm)) {
+                    self.phase = .finished;
+                    return self.emitError(arena, errors.make(.validation_error, "invalid issue_id", "expected TEAM-123 or UUID"));
+                }
+                var vo: std.Io.Writer.Allocating = .init(arena);
+                var vw: std.json.Stringify = .{ .writer = &vo.writer };
+                try vw.beginObject();
+                try vw.objectField("id");
+                try vw.write(norm);
+                try vw.endObject();
+                return self.startGraphql(arena, ops_social.RESOLVE_ISSUE_ID_QUERY, vo.written(), true, .await_doc_issue_resolve);
+            }
+        }
+        return self.dispatchCreateDocument(arena, args, issue_id);
+    }
+
+    fn finishDocIssueResolve(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, body: []const u8) ![]const u8 {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+        const iss = getNested(parsed, &.{ "data", "issue" });
+        if (iss == null or iss.? != .object) {
+            self.phase = .finished;
+            return self.emitError(arena, errors.make(.not_found, "issue not found", null));
+        }
+        return self.dispatchCreateDocument(arena, args, getStr(iss.?.object, "id"));
+    }
+
+    fn dispatchCreateDocument(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, resolved_issue_uuid: ?[]const u8) ![]const u8 {
+        var content = getStr(args, "content");
+        if (content) |c| {
+            if (getBool(args, "lint_fix") orelse false) {
+                const res = try lint.lintMarkdown(arena, c, true);
+                if (res.fixed_text) |ft| content = ft;
+            }
+        }
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("input");
+        try vw.beginObject();
+        try vw.objectField("title");
+        try vw.write(getStr(args, "title") orelse "");
+        if (content) |c| {
+            try vw.objectField("content");
+            try vw.write(c);
+        }
+        if (getStr(args, "project_id")) |pid| {
+            try vw.objectField("projectId");
+            try vw.write(pid);
+        }
+        if (resolved_issue_uuid) |iid| {
+            try vw.objectField("issueId");
+            try vw.write(iid);
+        }
+        try vw.endObject();
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.CREATE_DOCUMENT_MUTATION, vo.written(), false, .await_http);
+    }
+
+    fn startInitiativesList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("first");
+        try vw.write(@max(@as(i64, 1), @min(getInt(args, "limit") orelse 50, 250)));
+        if (getStr(args, "cursor")) |c| {
+            try vw.objectField("after");
+            try vw.write(c);
+        }
+        if (getBool(args, "include_archived")) |ia| {
+            try vw.objectField("includeArchived");
+            try vw.write(ia);
+        }
+        try vw.objectField("filter");
+        try vw.beginObject();
+        try vw.endObject();
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.LIST_INITIATIVES_QUERY, vo.written(), true, .await_http);
+    }
+
+    fn startInitiativesGet(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("id");
+        try vw.write(getStr(args, "id") orelse "");
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.GET_INITIATIVE_BY_FILTER_QUERY, vo.written(), true, .await_http);
+    }
+
+    fn finishInitiativesGet(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, body: []const u8) ![]const u8 {
+        self.phase = .finished;
+        const formatted = try ops_extended.formatInitiativeGet(arena, body, getStr(args, "id") orelse "", self.surface == .mcp, self.telemetry, self.workspace);
+        return ports.writeTerminalEffectJson(arena, formatted.is_error, formatted.json);
+    }
+
+    fn startRelationsCreate(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        const src = try normalizeId(arena, getStr(args, "identifier") orelse "");
+        const dst = try normalizeId(arena, getStr(args, "target") orelse "");
+        const rel_type = getStr(args, "type") orelse "";
+        if (!graphql.isSafeIssueIdentifier(src) or !graphql.isSafeIssueIdentifier(dst)) {
+            self.phase = .finished;
+            return self.emitError(arena, errors.make(.validation_error, "invalid source or target issue identifier", "expected TEAM-123 or UUID"));
+        }
+        if (!std.mem.eql(u8, rel_type, "blocks") and !std.mem.eql(u8, rel_type, "blocked_by") and !std.mem.eql(u8, rel_type, "related") and !std.mem.eql(u8, rel_type, "duplicate")) {
+            self.phase = .finished;
+            return self.emitError(arena, errors.make(.validation_error, "unsupported relation type", "pick one of: blocks, blocked_by, related, duplicate"));
+        }
+        if (graphql.isUuid(src) and graphql.isUuid(dst)) {
+            return self.dispatchCreateRelation(arena, src, dst, rel_type);
+        }
+        const q = try std.fmt.allocPrint(
+            arena,
+            "query ResolveRelIssues {{ src: issue(id: \"{s}\") {{ id }} dst: issue(id: \"{s}\") {{ id }} }}",
+            .{ src, dst },
+        );
+        return self.startGraphql(arena, q, null, true, .await_relation_resolve);
+    }
+
+    fn finishRelationResolve(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, body: []const u8) ![]const u8 {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+        const src_uuid = getNestedStr(parsed, &.{ "data", "src", "id" });
+        const dst_uuid = getNestedStr(parsed, &.{ "data", "dst", "id" });
+        if (src_uuid == null or dst_uuid == null) {
+            self.phase = .finished;
+            return self.emitError(arena, errors.make(.not_found, "source or target issue not found", "verify both issue identifiers exist"));
+        }
+        return self.dispatchCreateRelation(arena, src_uuid.?, dst_uuid.?, getStr(args, "type") orelse "related");
+    }
+
+    fn dispatchCreateRelation(self: *Session, arena: std.mem.Allocator, src_uuid: []const u8, dst_uuid: []const u8, rel_type: []const u8) ![]const u8 {
+        // Linear stores `blocked_by` as inverse `blocks` (dst blocks src).
+        const is_blocked_by = std.mem.eql(u8, rel_type, "blocked_by");
+        const issue_id = if (is_blocked_by) dst_uuid else src_uuid;
+        const related_id = if (is_blocked_by) src_uuid else dst_uuid;
+        const linear_type = if (is_blocked_by) "blocks" else rel_type;
+
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("input");
+        try vw.beginObject();
+        try vw.objectField("issueId");
+        try vw.write(issue_id);
+        try vw.objectField("relatedIssueId");
+        try vw.write(related_id);
+        try vw.objectField("type");
+        try vw.write(linear_type);
+        try vw.endObject();
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.CREATE_RELATION_MUTATION, vo.written(), true, .await_http);
+    }
+
+    fn startRelationsDelete(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        if (!(getBool(args, "confirm") orelse false)) {
+            self.phase = .finished;
+            return self.emitError(arena, errors.make(.validation_error, "deleting an issue relation requires confirm=true", "pass --yes / confirm: true"));
+        }
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("id");
+        try vw.write(getStr(args, "id") orelse "");
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.DELETE_RELATION_MUTATION, vo.written(), false, .await_http);
+    }
+
+    fn startProjectsCreate(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        const team = std.mem.trim(u8, getStr(args, "team") orelse "", " \t\r\n");
+        const name = std.mem.trim(u8, getStr(args, "name") orelse "", " \t\r\n");
+        if (team.len == 0 or name.len == 0) {
+            self.phase = .finished;
+            return self.emitError(arena, errors.make(.validation_error, "team and project name are required", null));
+        }
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("key");
+        try vw.write(try toUpperAlloc(arena, team));
+        try vw.endObject();
+        return self.startGraphql(arena, ops_projects.RESOLVE_TEAM_BY_KEY_QUERY, vo.written(), true, .await_project_team_resolve);
+    }
+
+    fn finishProjectTeamResolve(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, body: []const u8) ![]const u8 {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+        const tnodes = getNestedArray(parsed, &.{ "data", "teams", "nodes" }) orelse &.{};
+        if (tnodes.len == 0 or tnodes[0] != .object) {
+            self.phase = .finished;
+            return self.emitError(arena, errors.make(.not_found, "team not found", "run `lebop teams`"));
+        }
+        const team_id = getStr(tnodes[0].object, "id") orelse "";
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("input");
+        try vw.beginObject();
+        try vw.objectField("name");
+        try vw.write(getStr(args, "name") orelse "");
+        try vw.objectField("teamIds");
+        try vw.beginArray();
+        try vw.write(team_id);
+        try vw.endArray();
+        if (getStr(args, "description")) |v| {
+            try vw.objectField("description");
+            try vw.write(v);
+        }
+        if (getStr(args, "content")) |v| {
+            try vw.objectField("content");
+            try vw.write(v);
+        }
+        if (getStr(args, "state")) |v| {
+            try vw.objectField("state");
+            try vw.write(v);
+        }
+        if (getStr(args, "start_date")) |v| {
+            try vw.objectField("startDate");
+            try vw.write(v);
+        }
+        if (getStr(args, "target_date")) |v| {
+            try vw.objectField("targetDate");
+            try vw.write(v);
+        }
+        try vw.endObject();
+        try vw.endObject();
+        return self.startGraphql(arena, ops_extended.CREATE_PROJECT_MUTATION, vo.written(), false, .await_http);
+    }
+
+    fn startProjectsUpdate(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        try vw.beginObject();
+        try vw.objectField("id");
+        try vw.write(getStr(args, "id") orelse "");
+        try vw.objectField("input");
+        try vw.beginObject();
+        var n: usize = 0;
+        if (getStr(args, "name")) |v| {
+            try vw.objectField("name");
+            try vw.write(v);
+            n += 1;
+        }
+        if (getStr(args, "description")) |v| {
+            try vw.objectField("description");
+            try vw.write(v);
+            n += 1;
+        }
+        if (getStr(args, "content")) |v| {
+            try vw.objectField("content");
+            try vw.write(v);
+            n += 1;
+        }
+        if (getStr(args, "state")) |v| {
+            try vw.objectField("state");
+            try vw.write(v);
+            n += 1;
+        }
+        if (getStr(args, "start_date")) |v| {
+            try vw.objectField("startDate");
+            try vw.write(v);
+            n += 1;
+        }
+        if (getStr(args, "target_date")) |v| {
+            try vw.objectField("targetDate");
+            try vw.write(v);
+            n += 1;
+        }
+        try vw.endObject();
+        try vw.endObject();
+        if (n == 0) {
+            self.phase = .finished;
+            return self.emitError(arena, errors.make(.validation_error, "no project update fields provided", null));
+        }
+        return self.startGraphql(arena, ops_extended.UPDATE_PROJECT_MUTATION, vo.written(), true, .await_http);
+    }
+
     // --- raw.graphql ---
 
     fn startRawGraphql(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
@@ -3131,4 +3775,26 @@ test "Session Phase 2: search fallback, create non-retry, explore root, plan val
     defer spa.destroy();
     const epa = try spa.step("");
     try std.testing.expect(std.mem.find(u8, epa, "\"cas_error\"") != null);
+}
+
+test "Session Phase 3: relation blocked_by direction swap and confirm guards" {
+    const gpa = std.testing.allocator;
+
+    // 1. relations.create with blocked_by swaps issueId <-> relatedIssueId and emits type=blocks
+    const sr = try Session.create(gpa,
+        \\{"op":"relations.create","token":"lin_api_x","arguments":{"identifier":"00000000-0000-0000-0000-000000000001","target":"00000000-0000-0000-0000-000000000002","type":"blocked_by"}}
+    );
+    defer sr.destroy();
+    const er = try sr.step("");
+    try std.testing.expect(std.mem.find(u8, er, "issueRelationCreate") != null);
+    try std.testing.expect(std.mem.find(u8, er, "\\\"issueId\\\":\\\"00000000-0000-0000-0000-000000000002\\\"") != null);
+    try std.testing.expect(std.mem.find(u8, er, "\\\"type\\\":\\\"blocks\\\"") != null);
+
+    // 2. labels.delete enforces confirm=true
+    const sl = try Session.create(gpa,
+        \\{"op":"labels.delete","token":"lin_api_x","arguments":{"id":"lbl-1"}}
+    );
+    defer sl.destroy();
+    const el = try sl.step("");
+    try std.testing.expect(std.mem.find(u8, el, "\"validation_error\"") != null);
 }
