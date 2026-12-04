@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "lebop-workspace",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "rules": [
+    {
+      "type": "CompiledWasm",
+      "globs": ["**/*.wasm"],
+      "fallthrough": true
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "LEBOP_WORKSPACE",
+        "class_name": "LebopWorkspaceDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["LebopWorkspaceDO"]
+    }
+  ],
+  "vars": {
+    "LEBOP_DEFAULT_WORKSPACE": "lebop-playground"
+  }
+}

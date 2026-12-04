@@ -21,3 +21,13 @@ docs/local/
 
 # Thread-local orb portal registrations are not project configuration.
 .amp/portals/
+
+# Zig v2 build caches & outputs
+.zig-cache/
+zig-out/
+
+# Cloudflare Workers local dev secrets & wrangler state
+.dev.vars*
+.wrangler/
+bindings/cloudflare/wasm/*.wasm
+

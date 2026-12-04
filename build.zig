@@ -1,0 +1,130 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // 1. Pure Sans-IO core module (exported to Zig consumers; zero OS/network imports).
+    const core_mod = b.addModule("lebop_core", .{
+        .root_source_file = b.path("zig/core/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // 2. Native adapters module (exported to native Zig consumers).
+    const native_adapters_mod = b.addModule("lebop_native", .{
+        .root_source_file = b.path("zig/adapters/native.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "lebop_core", .module = core_mod },
+        },
+    });
+
+    // 3. Native CLI + stdio MCP executable.
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("zig/bin/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = optimize != .debug,
+        .imports = &.{
+            .{ .name = "lebop_core", .module = core_mod },
+            .{ .name = "lebop_native", .module = native_adapters_mod },
+        },
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "lebop",
+        .root_module = exe_mod,
+    });
+    b.installArtifact(exe);
+
+    // 4. Freestanding WASM library target (optimized for Cloudflare Workers / Durable Objects).
+    const wasm_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    });
+    const wasm_optimize = b.option(
+        std.builtin.OptimizeMode,
+        "wasm-optimize",
+        "Optimization mode for lebop.wasm (default: small)",
+    ) orelse .small;
+
+    const wasm_core_mod = b.createModule(.{
+        .root_source_file = b.path("zig/core/root.zig"),
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+        .strip = wasm_optimize != .debug,
+    });
+
+    const wasm_mod = b.createModule(.{
+        .root_source_file = b.path("zig/adapters/wasm_abi.zig"),
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+        .strip = wasm_optimize != .debug,
+        .imports = &.{
+            .{ .name = "lebop_core", .module = wasm_core_mod },
+        },
+    });
+    wasm_mod.export_symbol_names = &.{
+        "lebop_alloc",
+        "lebop_free",
+        "lebop_manifest",
+        "lebop_session_start",
+        "lebop_session_step",
+        "lebop_session_destroy",
+        "lebop_ingest_webhook",
+    };
+
+    const wasm = b.addExecutable(.{
+        .name = "lebop",
+        .root_module = wasm_mod,
+    });
+    wasm.entry = .disabled;
+    const install_wasm = b.addInstallArtifact(wasm, .{
+        .dest_dir = .{ .override = .{ .custom = "wasm" } },
+    });
+
+    const wasm_step = b.step("wasm", "Build lebop.wasm (wasm32-freestanding)");
+    wasm_step.dependOn(&install_wasm.step);
+    b.getInstallStep().dependOn(&install_wasm.step);
+
+    // Optional `wasm-opt -Oz` step (invoked via `zig build wasm-opt`, or `-Dwasm-opt=/path/to/wasm-opt`).
+    const wasm_opt_bin = b.option([]const u8, "wasm-opt", "Path to Binaryen wasm-opt binary") orelse "wasm-opt";
+    const wasm_opt_step = b.step("wasm-opt", "Optimize zig-out/wasm/lebop.wasm with wasm-opt -Oz");
+    const run_wasm_opt = b.addSystemCommand(&.{
+        wasm_opt_bin,
+        "-Oz",
+        "--enable-bulk-memory",
+        "--enable-sign-ext",
+        "--enable-mutable-globals",
+        "--enable-nontrapping-float-to-int",
+        "-o",
+    });
+    const opt_out = run_wasm_opt.addOutputFileArg("lebop.opt.wasm");
+    run_wasm_opt.addArtifactArg(wasm);
+    const install_opt = b.addInstallFile(opt_out, "wasm/lebop.opt.wasm");
+    wasm_opt_step.dependOn(&install_opt.step);
+
+    // 5. Run helper (`zig build run -- ...`).
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+    const run_step = b.step("run", "Run native lebop CLI");
+    run_step.dependOn(&run_cmd.step);
+
+    // 6. Unit tests (core + native adapters + CLI).
+    const test_step = b.step("test", "Run all Zig unit tests");
+
+    const core_tests = b.addTest(.{ .root_module = core_mod });
+    const run_core_tests = b.addRunArtifact(core_tests);
+    test_step.dependOn(&run_core_tests.step);
+
+    const native_tests = b.addTest(.{ .root_module = native_adapters_mod });
+    const run_native_tests = b.addRunArtifact(native_tests);
+    test_step.dependOn(&run_native_tests.step);
+
+    const bin_tests = b.addTest(.{ .root_module = exe_mod });
+    const run_bin_tests = b.addRunArtifact(bin_tests);
+    test_step.dependOn(&run_bin_tests.step);
+}

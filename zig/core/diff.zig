@@ -1,0 +1,301 @@
+const std = @import("std");
+
+pub const EditKind = enum { equal, delete, insert };
+
+pub const Edit = struct {
+    kind: EditKind,
+    line: []const u8,
+};
+
+/// Compute shortest line-level edit script using Myers O(ND) algorithm.
+/// Falls back cleanly to a simple prefix/suffix + delete-all/insert-all diff if
+/// D exceeds `max_d` (bounds worst-case CPU/RAM inside Cloudflare Workers).
+pub fn diffLines(
+    arena: std.mem.Allocator,
+    old_lines: []const []const u8,
+    new_lines: []const []const u8,
+) ![]Edit {
+    // Strip common prefix and suffix first — huge speedup on real markdown edits!
+    var prefix: usize = 0;
+    while (prefix < old_lines.len and prefix < new_lines.len and
+        std.mem.eql(u8, old_lines[prefix], new_lines[prefix])) : (prefix += 1)
+    {}
+
+    var old_end = old_lines.len;
+    var new_end = new_lines.len;
+    while (old_end > prefix and new_end > prefix and
+        std.mem.eql(u8, old_lines[old_end - 1], new_lines[new_end - 1]))
+    {
+        old_end -= 1;
+        new_end -= 1;
+    }
+
+    var edits: std.ArrayList(Edit) = .empty;
+    for (old_lines[0..prefix]) |l| try edits.append(arena, .{ .kind = .equal, .line = l });
+
+    const a = old_lines[prefix..old_end];
+    const b = new_lines[prefix..new_end];
+
+    if (a.len == 0) {
+        for (b) |l| try edits.append(arena, .{ .kind = .insert, .line = l });
+    } else if (b.len == 0) {
+        for (a) |l| try edits.append(arena, .{ .kind = .delete, .line = l });
+    } else {
+        const mid = try myersMid(arena, a, b, 2048);
+        try edits.appendSlice(arena, mid);
+    }
+
+    for (old_lines[old_end..]) |l| try edits.append(arena, .{ .kind = .equal, .line = l });
+    return edits.toOwnedSlice(arena);
+}
+
+fn myersMid(
+    arena: std.mem.Allocator,
+    a: []const []const u8,
+    b: []const []const u8,
+    max_d_cap: usize,
+) ![]Edit {
+    const n: isize = @intCast(a.len);
+    const m: isize = @intCast(b.len);
+    const max_d_u: usize = @min(a.len + b.len, max_d_cap);
+    const offset: isize = @intCast(max_d_u);
+    const v_len: usize = 2 * max_d_u + 1;
+
+    var v = try arena.alloc(isize, v_len);
+    @memset(v, 0);
+
+    var trace: std.ArrayList([]isize) = .empty;
+
+    var found_d: ?usize = null;
+    var d: usize = 0;
+    outer: while (d <= max_d_u) : (d += 1) {
+        const snap = try arena.dupe(isize, v);
+        try trace.append(arena, snap);
+
+        const di: isize = @intCast(d);
+        var k: isize = -di;
+        while (k <= di) : (k += 2) {
+            const idx_k: usize = @intCast(k + offset);
+            var x: isize = if (k == -di or (k != di and v[@intCast(k - 1 + offset)] < v[@intCast(k + 1 + offset)]))
+                v[@intCast(k + 1 + offset)]
+            else
+                v[@intCast(k - 1 + offset)] + 1;
+            var y: isize = x - k;
+
+            while (x < n and y < m and std.mem.eql(u8, a[@intCast(x)], b[@intCast(y)])) {
+                x += 1;
+                y += 1;
+            }
+            v[idx_k] = x;
+            if (x >= n and y >= m) {
+                found_d = d;
+                break :outer;
+            }
+        }
+    }
+
+    if (found_d == null) {
+        // Bounded fallback when documents diverge massively (>2048 edits).
+        var fallback: std.ArrayList(Edit) = .empty;
+        for (a) |l| try fallback.append(arena, .{ .kind = .delete, .line = l });
+        for (b) |l| try fallback.append(arena, .{ .kind = .insert, .line = l });
+        return fallback.toOwnedSlice(arena);
+    }
+
+    // Backtrack shortest edit script.
+    var rev: std.ArrayList(Edit) = .empty;
+    var x: isize = n;
+    var y: isize = m;
+    var step_d: usize = found_d.?;
+    while (step_d > 0) : (step_d -= 1) {
+        const prev_v = trace.items[step_d];
+        const k = x - y;
+        const di: isize = @intCast(step_d);
+        const prev_k: isize = if (k == -di or (k != di and prev_v[@intCast(k - 1 + offset)] < prev_v[@intCast(k + 1 + offset)]))
+            k + 1
+        else
+            k - 1;
+
+        const prev_x = prev_v[@intCast(prev_k + offset)];
+        const prev_y = prev_x - prev_k;
+
+        while (x > prev_x and y > prev_y) {
+            x -= 1;
+            y -= 1;
+            try rev.append(arena, .{ .kind = .equal, .line = a[@intCast(x)] });
+        }
+
+        if (x == prev_x) {
+            y -= 1;
+            try rev.append(arena, .{ .kind = .insert, .line = b[@intCast(y)] });
+        } else {
+            x -= 1;
+            try rev.append(arena, .{ .kind = .delete, .line = a[@intCast(x)] });
+        }
+    }
+
+    while (x > 0 and y > 0) {
+        x -= 1;
+        y -= 1;
+        try rev.append(arena, .{ .kind = .equal, .line = a[@intCast(x)] });
+    }
+
+    std.mem.reverse(Edit, rev.items);
+    return rev.toOwnedSlice(arena);
+}
+
+/// Produce a standard unified diff (`--- old_name\told_header`, `+++ new_name\tnew_header`, `@@ ... @@`).
+/// Returns `null` when `old_text` and `new_text` are identical.
+pub fn createUnifiedPatch(
+    arena: std.mem.Allocator,
+    old_name: []const u8,
+    new_name: []const u8,
+    old_text: []const u8,
+    new_text: []const u8,
+    old_header: ?[]const u8,
+    new_header: ?[]const u8,
+    context: usize,
+) !?[]u8 {
+    if (std.mem.eql(u8, old_text, new_text)) return null;
+
+    const old_lines = try splitLines(arena, old_text);
+    const new_lines = try splitLines(arena, new_text);
+    const edits = try diffLines(arena, old_lines, new_lines);
+
+    var has_change = false;
+    for (edits) |e| {
+        if (e.kind != .equal) {
+            has_change = true;
+            break;
+        }
+    }
+    if (!has_change) return null;
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.print("--- {s}", .{old_name});
+    if (old_header) |h| try out.writer.print("\t{s}", .{h});
+    try out.writer.writeByte('\n');
+    try out.writer.print("+++ {s}", .{new_name});
+    if (new_header) |h| try out.writer.print("\t{s}", .{h});
+    try out.writer.writeByte('\n');
+
+    // Group non-equal edit indices into hunks separated by > 2 * context equal lines.
+    var i: usize = 0;
+    var old_line: usize = 1;
+    var new_line: usize = 1;
+
+    // Precompute old/new 1-indexed line numbers at every edit index.
+    var old_pos = try arena.alloc(usize, edits.len + 1);
+    var new_pos = try arena.alloc(usize, edits.len + 1);
+    for (edits, 0..) |e, idx| {
+        old_pos[idx] = old_line;
+        new_pos[idx] = new_line;
+        switch (e.kind) {
+            .equal => {
+                old_line += 1;
+                new_line += 1;
+            },
+            .delete => old_line += 1,
+            .insert => new_line += 1,
+        }
+    }
+    old_pos[edits.len] = old_line;
+    new_pos[edits.len] = new_line;
+
+    while (i < edits.len) {
+        while (i < edits.len and edits[i].kind == .equal) : (i += 1) {}
+        if (i >= edits.len) break;
+
+        const hunk_start = if (i > context) i - context else 0;
+        var hunk_end = i;
+        while (hunk_end < edits.len) {
+            // Advance through changes.
+            while (hunk_end < edits.len and edits[hunk_end].kind != .equal) : (hunk_end += 1) {}
+            // Check how many equal lines follow.
+            var eq_end = hunk_end;
+            while (eq_end < edits.len and edits[eq_end].kind == .equal) : (eq_end += 1) {}
+            const eq_run = eq_end - hunk_end;
+            if (eq_end < edits.len and eq_run <= context * 2) {
+                hunk_end = eq_end;
+            } else {
+                hunk_end = @min(edits.len, hunk_end + context);
+                break;
+            }
+        }
+
+        const slice = edits[hunk_start..hunk_end];
+        var old_count: usize = 0;
+        var new_count: usize = 0;
+        for (slice) |e| {
+            switch (e.kind) {
+                .equal => {
+                    old_count += 1;
+                    new_count += 1;
+                },
+                .delete => old_count += 1,
+                .insert => new_count += 1,
+            }
+        }
+        const o_start = if (old_count == 0 and old_pos[hunk_start] > 1) old_pos[hunk_start] - 1 else old_pos[hunk_start];
+        const n_start = if (new_count == 0 and new_pos[hunk_start] > 1) new_pos[hunk_start] - 1 else new_pos[hunk_start];
+
+        try out.writer.print("@@ -{d},{d} +{d},{d} @@\n", .{ o_start, old_count, n_start, new_count });
+        for (slice) |e| {
+            const prefix: u8 = switch (e.kind) {
+                .equal => ' ',
+                .delete => '-',
+                .insert => '+',
+            };
+            try out.writer.writeByte(prefix);
+            try out.writer.writeAll(e.line);
+            try out.writer.writeByte('\n');
+        }
+
+        i = hunk_end;
+    }
+
+    return try out.toOwnedSlice();
+}
+
+fn splitLines(arena: std.mem.Allocator, text: []const u8) ![]const []const u8 {
+    if (text.len == 0) return &.{};
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        try lines.append(arena, line);
+    }
+    // Trim trailing empty element when text ends with '\n'.
+    if (lines.items.len > 0 and lines.items[lines.items.len - 1].len == 0 and text[text.len - 1] == '\n') {
+        _ = lines.pop();
+    }
+    return lines.toOwnedSlice(arena);
+}
+
+test "createUnifiedPatch produces standard unified diff hunks" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const old_md = "line1\nline2\nstatus: old\nline4\nline5\n";
+    const new_md = "line1\nline2\nstatus: new\nline4\nextra\nline5\n";
+
+    const patch = (try createUnifiedPatch(
+        arena,
+        "a/LEB-1/description.md",
+        "b/LEB-1/description.md",
+        old_md,
+        new_md,
+        "remote (live)",
+        "local (cache)",
+        3,
+    )).?;
+
+    try std.testing.expect(std.mem.find(u8, patch, "--- a/LEB-1/description.md\tremote (live)") != null);
+    try std.testing.expect(std.mem.find(u8, patch, "+++ b/LEB-1/description.md\tlocal (cache)") != null);
+    try std.testing.expect(std.mem.find(u8, patch, "-status: old") != null);
+    try std.testing.expect(std.mem.find(u8, patch, "+status: new") != null);
+    try std.testing.expect(std.mem.find(u8, patch, "+extra") != null);
+
+    // Identical inputs return null.
+    try std.testing.expect((try createUnifiedPatch(arena, "a", "b", old_md, old_md, null, null, 3)) == null);
+}
