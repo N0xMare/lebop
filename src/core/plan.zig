@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_util = @import("json_util.zig");
 const yaml = @import("yaml.zig");
 const lint = @import("lint.zig");
 const graphql = @import("graphql.zig");
@@ -58,9 +59,9 @@ pub fn validatePlan(arena: std.mem.Allocator, files: []const VirtualFile) !PlanV
     if (project_file) |pf| {
         if (yaml.splitFrontmatter(arena, pf.content)) |sp| {
             const fm = sp.frontmatter.object;
-            res.project_name = getStr(fm, "name");
-            res.team = getStr(fm, "team");
-            res.project_linear_id = getStr(fm, "linear_id");
+            res.project_name = json_util.getStr(fm, "name");
+            res.team = json_util.getStr(fm, "team");
+            res.project_linear_id = json_util.getStr(fm, "linear_id");
             if (res.project_name == null or res.project_name.?.len == 0) {
                 try errs.append(arena, "_project.md: missing required frontmatter field `name`");
             }
@@ -85,13 +86,13 @@ pub fn validatePlan(arena: std.mem.Allocator, files: []const VirtualFile) !PlanV
             continue;
         };
         const fm = sp.frontmatter.object;
-        const title = getStr(fm, "title") orelse "";
+        const title = json_util.getStr(fm, "title") orelse "";
         if (title.len == 0) {
             try errs.append(arena, try std.fmt.allocPrint(arena, "{s}: missing required frontmatter field `title`", .{f.name}));
             continue;
         }
         const default_slug = f.name[0 .. f.name.len - 3];
-        const slug = getStr(fm, "slug") orelse default_slug;
+        const slug = json_util.getStr(fm, "slug") orelse default_slug;
         if (slug_map.contains(slug)) {
             try errs.append(arena, try std.fmt.allocPrint(arena, "{s}: duplicate issue slug `{s}`", .{ f.name, slug }));
             continue;
@@ -105,11 +106,11 @@ pub fn validatePlan(arena: std.mem.Allocator, files: []const VirtualFile) !PlanV
             .slug = slug,
             .file_name = f.name,
             .title = title,
-            .linear_id = getStr(fm, "linear_id"),
-            .parent = getStr(fm, "parent"),
-            .state = getStr(fm, "state"),
-            .priority = getInt(fm, "priority"),
-            .estimate = getInt(fm, "estimate"),
+            .linear_id = json_util.getStr(fm, "linear_id"),
+            .parent = json_util.getStr(fm, "parent"),
+            .state = json_util.getStr(fm, "state"),
+            .priority = json_util.getInt(fm, "priority"),
+            .estimate = json_util.getInt(fm, "estimate"),
             .labels = try getStrArray(arena, fm, "labels"),
             .blocks = try getStrArray(arena, fm, "blocks"),
             .blocked_by = try getStrArray(arena, fm, "blocked_by"),
@@ -187,16 +188,6 @@ fn isDocSkipFile(name: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(name, s)) return true;
     }
     return false;
-}
-
-fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const v = obj.get(key) orelse return null;
-    return if (v == .string) v.string else null;
-}
-
-fn getInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
-    const v = obj.get(key) orelse return null;
-    return if (v == .integer) v.integer else null;
 }
 
 fn getStrArray(arena: std.mem.Allocator, obj: std.json.ObjectMap, key: []const u8) ![]const []const u8 {

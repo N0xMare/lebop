@@ -67,20 +67,20 @@ jobs:
           for bin in zig-out/bin/lebop dist/linux-x64/bin/lebop dist/linux-arm64/bin/lebop dist/darwin-arm64/bin/lebop dist/darwin-x64/bin/lebop; do
             sz="$(wc -c < "$bin")"
             echo "$bin: ${sz} bytes"
-            if [ "$sz" -gt 1572864 ]; then
-              echo "::error::$bin (${sz} bytes) exceeded 1.5 MiB budget"
+            if [ "$sz" -gt 1258291 ]; then
+              echo "::error::$bin (${sz} bytes) exceeded 1.2 MiB budget"
               exit 1
             fi
           done
           wasm_raw="$(wc -c < zig-out/wasm/lebop.opt.wasm)"
           wasm_gz="$(gzip -9 -c zig-out/wasm/lebop.opt.wasm | wc -c)"
           echo "lebop.opt.wasm: ${wasm_raw} raw / ${wasm_gz} gzip"
-          if [ "$wasm_raw" -gt 430080 ]; then
-            echo "::error::lebop.opt.wasm (${wasm_raw}) exceeded 420 KiB raw budget"
+          if [ "$wasm_raw" -gt 348160 ]; then
+            echo "::error::lebop.opt.wasm (${wasm_raw}) exceeded 340 KiB raw budget"
             exit 1
           fi
-          if [ "$wasm_gz" -gt 168960 ]; then
-            echo "::error::lebop.opt.wasm gzip (${wasm_gz}) exceeded 165 KiB budget"
+          if [ "$wasm_gz" -gt 133120 ]; then
+            echo "::error::lebop.opt.wasm gzip (${wasm_gz}) exceeded 130 KiB budget"
             exit 1
           fi
 

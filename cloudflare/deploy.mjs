@@ -4,30 +4,13 @@
  * non-empty secrets from `../.env.local` via stdin (`wrangler secret put`).
  * Never prints secret values.
  */
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
+import { loadDotEnv } from "./scripts_util.mjs";
 
 const rootDir = resolve(import.meta.dir, "..");
 const cfDir = import.meta.dir;
 const secretsOnly = process.argv.includes("--secrets-only");
-
-function loadDotEnv(filePath) {
-  const env = {};
-  const text = readFileSync(filePath, "utf8");
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-    const eq = line.indexOf("=");
-    if (eq <= 0) continue;
-    const k = line.slice(0, eq).trim();
-    let v = line.slice(eq + 1).trim();
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-      v = v.slice(1, -1);
-    }
-    env[k] = v;
-  }
-  return env;
-}
 
 const dotEnv = loadDotEnv(resolve(rootDir, ".env.local"));
 const accountId = process.env.CLOUDFLARE_ACCOUNT_ID || dotEnv.CLOUDFLARE_ACCOUNT_ID || "";

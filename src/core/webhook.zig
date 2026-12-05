@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_util = @import("json_util.zig");
 
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 
@@ -77,27 +78,22 @@ pub fn ingestWebhookJson(gpa: std.mem.Allocator, req: IngestRequest) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     var jw: std.json.Stringify = .{ .writer = &out.writer };
+    var ow = json_util.ObjWriter.init(&jw);
 
     if (!verifySignature(req.secret, req.raw_body, req.signature)) {
         try jw.beginObject();
-        try jw.objectField("ok");
-        try jw.write(false);
-        try jw.objectField("verified");
-        try jw.write(false);
-        try jw.objectField("error_code");
-        try jw.write("invalid_signature");
+        try ow.kvBool("ok", false);
+        try ow.kvBool("verified", false);
+        try ow.kvStr("error_code", "invalid_signature");
         try jw.endObject();
         return out.toOwnedSlice();
     }
 
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, req.raw_body, .{}) catch {
+    var parsed = json_util.parseValue(gpa, req.raw_body) catch {
         try jw.beginObject();
-        try jw.objectField("ok");
-        try jw.write(false);
-        try jw.objectField("verified");
-        try jw.write(true);
-        try jw.objectField("error_code");
-        try jw.write("invalid_json");
+        try ow.kvBool("ok", false);
+        try ow.kvBool("verified", true);
+        try ow.kvStr("error_code", "invalid_json");
         try jw.endObject();
         return out.toOwnedSlice();
     };
@@ -105,49 +101,33 @@ pub fn ingestWebhookJson(gpa: std.mem.Allocator, req: IngestRequest) ![]u8 {
 
     if (parsed.value != .object) {
         try jw.beginObject();
-        try jw.objectField("ok");
-        try jw.write(false);
-        try jw.objectField("verified");
-        try jw.write(true);
-        try jw.objectField("error_code");
-        try jw.write("invalid_payload");
+        try ow.kvBool("ok", false);
+        try ow.kvBool("verified", true);
+        try ow.kvStr("error_code", "invalid_payload");
         try jw.endObject();
         return out.toOwnedSlice();
     }
     const obj = parsed.value.object;
 
     // Replay protection against webhookTimestamp (ms) if caller supplies now_ms.
-    const webhook_ts: ?i64 = blk: {
-        if (obj.get("webhookTimestamp")) |v| {
-            break :blk switch (v) {
-                .integer => |n| n,
-                .float => |f| @intFromFloat(f),
-                else => null,
-            };
-        }
-        break :blk null;
-    };
+    const webhook_ts: ?i64 = if (obj.get("webhookTimestamp")) |v| json_util.parseEpochMs(v) else null;
     if (req.now_ms) |now_ms| {
         if (webhook_ts) |ts| {
             const diff = if (now_ms >= ts) now_ms - ts else ts - now_ms;
             if (diff > req.max_skew_ms) {
                 try jw.beginObject();
-                try jw.objectField("ok");
-                try jw.write(false);
-                try jw.objectField("verified");
-                try jw.write(true);
-                try jw.objectField("error_code");
-                try jw.write("stale_timestamp");
-                try jw.objectField("webhook_timestamp");
-                try jw.write(ts);
+                try ow.kvBool("ok", false);
+                try ow.kvBool("verified", true);
+                try ow.kvStr("error_code", "stale_timestamp");
+                try ow.kvInt("webhook_timestamp", ts);
                 try jw.endObject();
                 return out.toOwnedSlice();
             }
         }
     }
 
-    const type_str = getString(obj, "type") orelse req.event_header orelse "";
-    const action_str = getString(obj, "action") orelse "unknown";
+    const type_str = json_util.getStr(obj, "type") orelse req.event_header orelse "";
+    const action_str = json_util.getStr(obj, "action") orelse "unknown";
     const kind = WebhookEventKind.fromLinearType(type_str);
     const mirror_action: MirrorAction = if (kind == .unknown)
         .ignore
@@ -161,16 +141,12 @@ pub fn ingestWebhookJson(gpa: std.mem.Allocator, req: IngestRequest) ![]u8 {
     const data_val = obj.get("data");
     const data_obj = if (data_val != null and data_val.? == .object) data_val.?.object else null;
 
-    const entity_id = if (data_obj) |d| getString(d, "id") else null;
-    const identifier = if (data_obj) |d| getString(d, "identifier") else null;
-    const updated_at = if (data_obj) |d| getString(d, "updatedAt") else null;
+    const entity_id = if (data_obj) |d| json_util.getStr(d, "id") else null;
+    const identifier = if (data_obj) |d| json_util.getStr(d, "identifier") else null;
+    const updated_at = if (data_obj) |d| json_util.getStr(d, "updatedAt") else null;
     const team_key: ?[]const u8 = blk: {
         if (data_obj) |d| {
-            if (d.get("team")) |tv| {
-                if (tv == .object) {
-                    if (getString(tv.object, "key")) |k| break :blk k;
-                }
-            }
+            if (json_util.getNestedStr(d, "team", "key")) |k| break :blk k;
             if (identifier) |ident| {
                 if (std.mem.findScalar(u8, ident, '-')) |dash| {
                     break :blk ident[0..dash];
@@ -179,12 +155,7 @@ pub fn ingestWebhookJson(gpa: std.mem.Allocator, req: IngestRequest) ![]u8 {
         }
         break :blk null;
     };
-    const actor_id: ?[]const u8 = blk: {
-        if (obj.get("actor")) |av| {
-            if (av == .object) break :blk getString(av.object, "id");
-        }
-        break :blk null;
-    };
+    const actor_id = json_util.getNestedStr(obj, "actor", "id");
 
     // Fingerprint for DO echo suppression: sha256(kind|action|entity_id|updated_at).
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -200,61 +171,25 @@ pub fn ingestWebhookJson(gpa: std.mem.Allocator, req: IngestRequest) ![]u8 {
     const fp_hex = std.fmt.bytesToHex(digest, .lower);
 
     try jw.beginObject();
-    try jw.objectField("ok");
-    try jw.write(true);
-    try jw.objectField("verified");
-    try jw.write(true);
-    try jw.objectField("kind");
-    try jw.write(kind.asString());
-    try jw.objectField("action");
-    try jw.write(action_str);
-    try jw.objectField("mirror_action");
-    try jw.write(mirror_action.asString());
-    if (req.delivery_id) |d| {
-        try jw.objectField("delivery_id");
-        try jw.write(d);
-    }
-    if (entity_id) |id| {
-        try jw.objectField("entity_id");
-        try jw.write(id);
-    }
-    if (identifier) |ident| {
-        try jw.objectField("identifier");
-        try jw.write(ident);
-    }
-    if (team_key) |tk| {
-        try jw.objectField("team_key");
-        try jw.write(tk);
-    }
-    if (updated_at) |ua| {
-        try jw.objectField("updated_at");
-        try jw.write(ua);
-    }
-    if (actor_id) |aid| {
-        try jw.objectField("actor_id");
-        try jw.write(aid);
-    }
-    if (webhook_ts) |ts| {
-        try jw.objectField("webhook_timestamp");
-        try jw.write(ts);
-    }
-    try jw.objectField("fingerprint");
-    try jw.write(fp_hex[0..]);
+    try ow.kvBool("ok", true);
+    try ow.kvBool("verified", true);
+    try ow.kvStr("kind", kind.asString());
+    try ow.kvStr("action", action_str);
+    try ow.kvStr("mirror_action", mirror_action.asString());
+    try ow.kvOptStr("delivery_id", req.delivery_id);
+    try ow.kvOptStr("entity_id", entity_id);
+    try ow.kvOptStr("identifier", identifier);
+    try ow.kvOptStr("team_key", team_key);
+    try ow.kvOptStr("updated_at", updated_at);
+    try ow.kvOptStr("actor_id", actor_id);
+    try ow.kvOptInt("webhook_timestamp", webhook_ts);
+    try ow.kvStr("fingerprint", fp_hex[0..]);
     if (data_val) |dv| {
-        try jw.objectField("data");
-        try jw.write(dv);
+        try ow.kvVal("data", dv);
     }
     try jw.endObject();
 
     return out.toOwnedSlice();
-}
-
-fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
-        .string => |s| s,
-        else => null,
-    };
 }
 
 test "verifySignature and ingestWebhookJson validate HMAC and replay window" {

@@ -12,6 +12,7 @@ pub const NativeDriver = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     client: std.http.Client,
+    decompress_buf: []u8 = &.{},
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) NativeDriver {
         return .{
@@ -22,6 +23,10 @@ pub const NativeDriver = struct {
     }
 
     pub fn deinit(self: *NativeDriver) void {
+        if (self.decompress_buf.len > 0) {
+            self.gpa.free(self.decompress_buf);
+            self.decompress_buf = &.{};
+        }
         self.client.deinit();
     }
 
@@ -33,6 +38,9 @@ pub const NativeDriver = struct {
         var reply_buf: ?[]u8 = null;
         defer if (reply_buf) |b| self.gpa.free(b);
 
+        const done_prefix = "{\"kind\":\"done\",\"payload\":";
+        const err_prefix = "{\"kind\":\"error\",\"payload\":";
+
         while (true) {
             const effect_json = try sess.step(reply_buf orelse "");
             if (reply_buf) |b| {
@@ -40,7 +48,27 @@ pub const NativeDriver = struct {
                 reply_buf = null;
             }
 
-            var parsed = try std.json.parseFromSlice(std.json.Value, self.gpa, effect_json, .{});
+            // Fast-path terminal effects emitted by `core.ports.writeTerminalEffectJson` without JSON parse/re-stringify!
+            if (std.mem.startsWith(u8, effect_json, done_prefix) and
+                effect_json.len > done_prefix.len and
+                effect_json[effect_json.len - 1] == '}')
+            {
+                return .{
+                    .is_error = false,
+                    .payload_json = try self.gpa.dupe(u8, effect_json[done_prefix.len .. effect_json.len - 1]),
+                };
+            }
+            if (std.mem.startsWith(u8, effect_json, err_prefix) and
+                effect_json.len > err_prefix.len and
+                effect_json[effect_json.len - 1] == '}')
+            {
+                return .{
+                    .is_error = true,
+                    .payload_json = try self.gpa.dupe(u8, effect_json[err_prefix.len .. effect_json.len - 1]),
+                };
+            }
+
+            var parsed = try core.json_util.parseValue(self.gpa, effect_json);
             defer parsed.deinit();
 
             if (parsed.value != .object) {
@@ -50,30 +78,26 @@ pub const NativeDriver = struct {
                 };
             }
             const obj = parsed.value.object;
-            const kind = getStr(obj, "kind") orelse "";
+            const kind = core.json_util.getStr(obj, "kind") orelse "";
 
             if (std.mem.eql(u8, kind, "done") or std.mem.eql(u8, kind, "error")) {
                 const payload_val = obj.get("payload") orelse std.json.Value.null;
-                var out: std.Io.Writer.Allocating = .init(self.gpa);
-                errdefer out.deinit();
-                try std.json.Stringify.value(payload_val, .{}, &out.writer);
                 return .{
                     .is_error = std.mem.eql(u8, kind, "error"),
-                    .payload_json = try out.toOwnedSlice(),
+                    .payload_json = try core.json_util.writeValueAlloc(self.gpa, payload_val, .{}),
                 };
             }
 
             if (std.mem.eql(u8, kind, "sleep")) {
-                const ms = getInt(obj, "duration_ms") orelse 200;
+                const ms = core.json_util.getInt(obj, "duration_ms") orelse 200;
                 const clamped: i64 = @max(1, @min(ms, 60_000));
                 try self.io.sleep(.fromMilliseconds(clamped), .awake);
                 continue;
             }
 
             if (std.mem.eql(u8, kind, "http_batch")) {
-                const reqs_val = obj.get("requests") orelse return error.InvalidEffect;
-                if (reqs_val != .array) return error.InvalidEffect;
-                reply_buf = try self.executeHttpBatch(reqs_val.array.items);
+                const reqs = core.json_util.getArr(obj, "requests") orelse return error.InvalidEffect;
+                reply_buf = try self.executeHttpBatch(reqs);
                 continue;
             }
 
@@ -97,19 +121,7 @@ pub const NativeDriver = struct {
         hlen += 1;
         var auth_alloc: ?[]u8 = null;
         defer if (auth_alloc) |a| self.gpa.free(a);
-        if (bearer_token) |tok| {
-            if (tok.len > 0) {
-                auth_alloc = try std.fmt.allocPrint(self.gpa, "Bearer {s}", .{tok});
-                hdrs[hlen] = .{ .name = "Authorization", .value = auth_alloc.? };
-                hlen += 1;
-            }
-        }
-        if (workspace) |ws| {
-            if (ws.len > 0) {
-                hdrs[hlen] = .{ .name = "X-Lebop-Workspace", .value = ws };
-                hlen += 1;
-            }
-        }
+        try appendAuthWorkspaceHeaders(self.gpa, &hdrs, &hlen, bearer_token, workspace, &auth_alloc);
 
         const resp = self.performOneHttp(.POST, remote_url, hdrs[0..hlen], body_json) catch |err| {
             const msg = try std.fmt.allocPrint(
@@ -119,14 +131,7 @@ pub const NativeDriver = struct {
             );
             return .{ .is_error = true, .payload_json = msg };
         };
-        defer {
-            self.gpa.free(resp.body);
-            for (resp.headers) |h| {
-                self.gpa.free(h.name);
-                self.gpa.free(h.value);
-            }
-            self.gpa.free(resp.headers);
-        }
+        defer resp.deinit(self.gpa);
 
         const is_err = resp.status >= 400 or std.mem.find(u8, resp.body, "\"ok\":false") != null;
         return .{
@@ -158,21 +163,9 @@ pub const NativeDriver = struct {
             hdrs[hlen] = .{ .name = "X-Lebop-Mode", .value = "read_only" };
             hlen += 1;
         }
-        if (workspace) |ws| {
-            if (ws.len > 0) {
-                hdrs[hlen] = .{ .name = "X-Lebop-Workspace", .value = ws };
-                hlen += 1;
-            }
-        }
         var auth_alloc: ?[]u8 = null;
         defer if (auth_alloc) |a| self.gpa.free(a);
-        if (bearer_token) |tok| {
-            if (tok.len > 0) {
-                auth_alloc = try std.fmt.allocPrint(self.gpa, "Bearer {s}", .{tok});
-                hdrs[hlen] = .{ .name = "Authorization", .value = auth_alloc.? };
-                hlen += 1;
-            }
-        }
+        try appendAuthWorkspaceHeaders(self.gpa, &hdrs, &hlen, bearer_token, workspace, &auth_alloc);
 
         const resp = self.performOneHttp(.POST, mcp_url, hdrs[0..hlen], jsonrpc_line) catch |err| {
             return try std.fmt.allocPrint(
@@ -181,14 +174,7 @@ pub const NativeDriver = struct {
                 .{@errorName(err)},
             );
         };
-        defer {
-            self.gpa.free(resp.body);
-            for (resp.headers) |h| {
-                self.gpa.free(h.name);
-                self.gpa.free(h.value);
-            }
-            self.gpa.free(resp.headers);
-        }
+        defer resp.deinit(self.gpa);
 
         const trimmed = std.mem.trim(u8, resp.body, " \t\r\n");
         if (resp.status == 202 or resp.status == 204 or trimmed.len == 0) return null;
@@ -199,6 +185,7 @@ pub const NativeDriver = struct {
         var out: std.Io.Writer.Allocating = .init(self.gpa);
         errdefer out.deinit();
         var jw: std.json.Stringify = .{ .writer = &out.writer };
+        var ow = core.json_util.ObjWriter.init(&jw);
         try jw.beginObject();
         try jw.objectField("responses");
         try jw.beginArray();
@@ -206,66 +193,49 @@ pub const NativeDriver = struct {
         for (requests) |req_val| {
             if (req_val != .object) continue;
             const ro = req_val.object;
-            const id = getInt(ro, "id") orelse 1;
-            const method_str = getStr(ro, "method") orelse "POST";
-            const url = getStr(ro, "url") orelse "";
-            const body = getStr(ro, "body");
+            const id = core.json_util.getInt(ro, "id") orelse 1;
+            const method_str = core.json_util.getStr(ro, "method") orelse "POST";
+            const url = core.json_util.getStr(ro, "url") orelse "";
+            const body = core.json_util.getStr(ro, "body");
 
             var extra_hdrs: std.ArrayList(std.http.Header) = .empty;
             defer extra_hdrs.deinit(self.gpa);
-            if (ro.get("headers")) |hv| {
-                if (hv == .array) {
-                    for (hv.array.items) |he| {
-                        if (he != .object) continue;
-                        const n = getStr(he.object, "name") orelse continue;
-                        const v = getStr(he.object, "value") orelse "";
-                        try extra_hdrs.append(self.gpa, .{ .name = n, .value = v });
-                    }
+            if (core.json_util.getArr(ro, "headers")) |hitems| {
+                for (hitems) |he| {
+                    if (he != .object) continue;
+                    const n = core.json_util.getStr(he.object, "name") orelse continue;
+                    const v = core.json_util.getStr(he.object, "value") orelse "";
+                    try extra_hdrs.append(self.gpa, .{ .name = n, .value = v });
                 }
             }
 
             const method = parseMethod(method_str);
             const result = self.performOneHttp(method, url, extra_hdrs.items, body);
             try jw.beginObject();
-            try jw.objectField("id");
-            try jw.write(id);
+            try ow.kvInt("id", id);
 
             if (result) |ok| {
-                defer {
-                    self.gpa.free(ok.body);
-                    for (ok.headers) |h| {
-                        self.gpa.free(h.name);
-                        self.gpa.free(h.value);
-                    }
-                    self.gpa.free(ok.headers);
-                }
-                try jw.objectField("status");
-                try jw.write(ok.status);
+                defer ok.deinit(self.gpa);
+                try ow.kvUsize("status", ok.status);
                 try jw.objectField("headers");
                 try jw.beginArray();
                 for (ok.headers) |h| {
                     try jw.beginObject();
-                    try jw.objectField("name");
-                    try jw.write(h.name);
-                    try jw.objectField("value");
-                    try jw.write(h.value);
+                    try ow.kvStr("name", h.name);
+                    try ow.kvStr("value", h.value);
                     try jw.endObject();
                 }
                 try jw.endArray();
-                try jw.objectField("body");
-                try jw.write(ok.body);
+                try ow.kvStr("body", ok.body);
             } else |err| {
-                try jw.objectField("status");
-                try jw.write(@as(u16, 0));
+                try ow.kvUsize("status", 0);
                 try jw.objectField("headers");
                 try jw.beginArray();
                 try jw.endArray();
-                try jw.objectField("body");
-                try jw.write("");
-                try jw.objectField("network_error");
-                const net_err_msg = try std.fmt.allocPrint(self.gpa, "native HTTP/TLS error: {s}", .{@errorName(err)});
+                try ow.kvStr("body", "");
+                const net_err_msg = try core.json_util.concatSlices(self.gpa, &.{ "native HTTP/TLS error: ", @errorName(err) });
                 defer self.gpa.free(net_err_msg);
-                try jw.write(net_err_msg);
+                try ow.kvStr("network_error", net_err_msg);
             }
             try jw.endObject();
         }
@@ -279,6 +249,15 @@ pub const NativeDriver = struct {
         status: u16,
         headers: []core.ports.Header,
         body: []u8,
+
+        fn deinit(self: RawHttpResult, gpa: std.mem.Allocator) void {
+            gpa.free(self.body);
+            for (self.headers) |h| {
+                gpa.free(h.name);
+                gpa.free(h.value);
+            }
+            gpa.free(self.headers);
+        }
     };
 
     fn performOneHttp(
@@ -332,15 +311,20 @@ pub const NativeDriver = struct {
             }
         }
 
-        const decompress_buf: []u8 = switch (response.head.content_encoding) {
-            .identity => &.{},
-            .zstd => try self.gpa.alloc(u8, std.compress.zstd.default_window_len),
-            .deflate, .gzip => try self.gpa.alloc(u8, std.compress.flate.max_window_len),
+        const needed_decompress: usize = switch (response.head.content_encoding) {
+            .identity => 0,
+            .zstd => std.compress.zstd.default_window_len,
+            .deflate, .gzip => std.compress.flate.max_window_len,
             .compress => return error.UnsupportedCompressionMethod,
         };
-        defer if (decompress_buf.len > 0) self.gpa.free(decompress_buf);
+        if (needed_decompress > self.decompress_buf.len) {
+            const grown = try self.gpa.alloc(u8, needed_decompress);
+            if (self.decompress_buf.len > 0) self.gpa.free(self.decompress_buf);
+            self.decompress_buf = grown;
+        }
+        const decompress_buf: []u8 = if (needed_decompress > 0) self.decompress_buf[0..needed_decompress] else &.{};
 
-        var transfer_buf: [64]u8 = undefined;
+        var transfer_buf: [8192]u8 = undefined;
         var decompress: std.http.Decompress = undefined;
         const reader = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
 
@@ -359,6 +343,29 @@ pub const NativeDriver = struct {
     }
 };
 
+fn appendAuthWorkspaceHeaders(
+    gpa: std.mem.Allocator,
+    hdrs: []std.http.Header,
+    hlen: *usize,
+    bearer_token: ?[]const u8,
+    workspace: ?[]const u8,
+    auth_alloc: *?[]u8,
+) !void {
+    if (bearer_token) |tok| {
+        if (tok.len > 0) {
+            auth_alloc.* = try core.json_util.concatSlices(gpa, &.{ "Bearer ", tok });
+            hdrs[hlen.*] = .{ .name = "Authorization", .value = auth_alloc.*.? };
+            hlen.* += 1;
+        }
+    }
+    if (workspace) |ws| {
+        if (ws.len > 0) {
+            hdrs[hlen.*] = .{ .name = "X-Lebop-Workspace", .value = ws };
+            hlen.* += 1;
+        }
+    }
+}
+
 fn parseMethod(s: []const u8) std.http.Method {
     if (std.ascii.eqlIgnoreCase(s, "GET")) return .GET;
     if (std.ascii.eqlIgnoreCase(s, "PUT")) return .PUT;
@@ -375,18 +382,25 @@ fn isUsefulHeader(name: []const u8) bool {
         std.ascii.eqlIgnoreCase(name, "content-type");
 }
 
-fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const v = obj.get(key) orelse return null;
-    return switch (v) {
-        .string => |s| s,
-        else => null,
-    };
-}
+test "NativeDriver compiles all methods and fast-paths terminal Session effects" {
+    std.testing.refAllDecls(NativeDriver);
 
-fn getInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
-    const v = obj.get(key) orelse return null;
-    return switch (v) {
-        .integer => |n| n,
-        else => null,
-    };
+    var driver = NativeDriver.init(std.testing.allocator, std.testing.io);
+    defer driver.deinit();
+
+    // Terminal `done` fast-path (pure Sans-IO lint.text, zero HTTP)
+    const ok_res = try driver.runSession(
+        \\{"op":"lint.text","surface":"mcp","arguments":{"content":"Para\n---","fix":true}}
+    );
+    defer std.testing.allocator.free(ok_res.payload_json);
+    try std.testing.expect(!ok_res.is_error);
+    try std.testing.expect(std.mem.find(u8, ok_res.payload_json, "\"fixed\":true") != null);
+
+    // Terminal `error` fast-path (invalid arguments)
+    const err_res = try driver.runSession(
+        \\{"op":"issues.get","surface":"cli","arguments":{"bogus":true}}
+    );
+    defer std.testing.allocator.free(err_res.payload_json);
+    try std.testing.expect(err_res.is_error);
+    try std.testing.expect(std.mem.find(u8, err_res.payload_json, "\"invalid_arguments\"") != null);
 }

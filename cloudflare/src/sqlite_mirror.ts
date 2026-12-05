@@ -6,6 +6,8 @@
  * without table name collisions.
  */
 
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export interface SqlCursor {
   toArray(): Record<string, unknown>[];
 }
@@ -40,9 +42,15 @@ export interface ReviewRecord {
   applied_at: number | null;
 }
 
+const MAX_EVENTS = 5_000;
+const EVENT_PRUNE_INTERVAL = 100;
+const MUTATION_PRUNE_INTERVAL_MS = 60_000;
+
 export class LebopSqliteMirror {
   private readonly sql: SqlStorageLike;
   private readonly p: string;
+  private lastPruneMs = 0;
+  private eventInsertCount = 0;
 
   constructor(sql: SqlStorageLike, tablePrefix = "lebop_") {
     if (!/^[a-zA-Z0-9_]+$/.test(tablePrefix)) {
@@ -73,12 +81,18 @@ export class LebopSqliteMirror {
         ON ${this.t("entities")} (kind, identifier);
       CREATE INDEX IF NOT EXISTS ${this.t("entities_team_idx")}
         ON ${this.t("entities")} (kind, team_key, updated_at);
+      CREATE INDEX IF NOT EXISTS ${this.t("entities_kind_updated_idx")}
+        ON ${this.t("entities")} (kind, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS ${this.t("entities_kind_synced_idx")}
+        ON ${this.t("entities")} (kind, synced_at DESC);
 
       CREATE TABLE IF NOT EXISTS ${this.t("recent_mutations")} (
         fingerprint TEXT PRIMARY KEY,
         entity_id TEXT NOT NULL,
         expires_at INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS ${this.t("recent_mutations_exp_idx")}
+        ON ${this.t("recent_mutations")} (expires_at);
 
       CREATE TABLE IF NOT EXISTS ${this.t("leases")} (
         entity_id TEXT PRIMARY KEY,
@@ -86,6 +100,8 @@ export class LebopSqliteMirror {
         acquired_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS ${this.t("leases_exp_idx")}
+        ON ${this.t("leases")} (expires_at);
 
       CREATE TABLE IF NOT EXISTS ${this.t("rate_limits")} (
         workspace TEXT PRIMARY KEY,
@@ -110,7 +126,29 @@ export class LebopSqliteMirror {
         created_at INTEGER NOT NULL,
         applied_at INTEGER
       );
+      CREATE INDEX IF NOT EXISTS ${this.t("reviews_status_idx")}
+        ON ${this.t("reviews")} (status);
+
+      CREATE TABLE IF NOT EXISTS ${this.t("kv_cache")} (
+        cache_key TEXT PRIMARY KEY,
+        tag TEXT NOT NULL,
+        json_payload TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS ${this.t("kv_cache_tag_idx")}
+        ON ${this.t("kv_cache")} (tag);
+
+      UPDATE ${this.t("entities")}
+        SET identifier = UPPER(identifier)
+        WHERE identifier IS NOT NULL AND identifier != UPPER(identifier);
     `);
+  }
+
+  private maybePruneMutations(nowMs: number): void {
+    if (nowMs - this.lastPruneMs >= MUTATION_PRUNE_INTERVAL_MS) {
+      this.lastPruneMs = nowMs;
+      this.sql.exec(`DELETE FROM ${this.t("recent_mutations")} WHERE expires_at <= ?`, nowMs);
+    }
   }
 
   upsertEntity(row: {
@@ -134,7 +172,7 @@ export class LebopSqliteMirror {
          synced_at = excluded.synced_at`,
       row.kind,
       row.id,
-      row.identifier ?? null,
+      row.identifier ? row.identifier.toUpperCase() : null,
       row.team_key ? row.team_key.toUpperCase() : null,
       row.updated_at ?? null,
       row.json_payload,
@@ -148,26 +186,131 @@ export class LebopSqliteMirror {
 
   removeEntityByIdentifier(kind: string, identifier: string): void {
     this.sql.exec(
-      `DELETE FROM ${this.t("entities")} WHERE kind = ? AND UPPER(identifier) = ?`,
+      `DELETE FROM ${this.t("entities")} WHERE kind = ? AND identifier = ?`,
       kind,
       identifier.toUpperCase(),
     );
   }
 
   getIssue(idOrIdentifier: string): Record<string, unknown> | null {
-    const upper = idOrIdentifier.toUpperCase();
-    const rows = this.sql
-      .exec(
-        `SELECT json_payload FROM ${this.t("entities")}
-         WHERE kind = 'issue' AND (id = ? OR UPPER(identifier) = ?)
-         LIMIT 1`,
-        idOrIdentifier,
-        upper,
-      )
-      .toArray();
+    const rows = UUID_RE.test(idOrIdentifier)
+      ? this.sql
+          .exec(
+            `SELECT json_payload FROM ${this.t("entities")}
+             WHERE kind = 'issue' AND id = ?
+             LIMIT 1`,
+            idOrIdentifier,
+          )
+          .toArray()
+      : this.sql
+          .exec(
+            `SELECT json_payload FROM ${this.t("entities")}
+             WHERE kind = 'issue' AND identifier = ?
+             LIMIT 1`,
+            idOrIdentifier.toUpperCase(),
+          )
+          .toArray();
     const first = rows[0];
     if (!first || typeof first.json_payload !== "string") return null;
     return JSON.parse(first.json_payload) as Record<string, unknown>;
+  }
+
+  /** Fast indexed identifier -> UUID lookup for DO-side pre-resolution (skips 1 GraphQL RTT). */
+  resolveIssueUuid(identifier: string): string | null {
+    if (UUID_RE.test(identifier)) return identifier;
+    const row = this.sql
+      .exec(
+        `SELECT id FROM ${this.t("entities")}
+         WHERE kind = 'issue' AND identifier = ?
+         LIMIT 1`,
+        identifier.toUpperCase(),
+      )
+      .toArray()[0];
+    return row && typeof row.id === "string" && row.id.length > 0 ? row.id : null;
+  }
+
+  /** Fast multi-issue lookup returning a Map keyed by each requested input string that matched. */
+  getIssuesBatch(idOrIdentifiers: string[]): Map<string, Record<string, unknown>> {
+    const result = new Map<string, Record<string, unknown>>();
+    if (idOrIdentifiers.length === 0) return result;
+
+    const uuids: string[] = [];
+    const idents: string[] = [];
+    const uuidInputs = new Map<string, string[]>();
+    const identInputs = new Map<string, string[]>();
+
+    for (const raw of idOrIdentifiers) {
+      if (!raw) continue;
+      if (UUID_RE.test(raw)) {
+        const lower = raw.toLowerCase();
+        let list = uuidInputs.get(lower);
+        if (!list) {
+          list = [];
+          uuidInputs.set(lower, list);
+          uuids.push(raw);
+          if (lower !== raw) uuids.push(lower);
+        }
+        list.push(raw);
+      } else {
+        const upper = raw.toUpperCase();
+        let list = identInputs.get(upper);
+        if (!list) {
+          list = [];
+          identInputs.set(upper, list);
+          idents.push(upper);
+        }
+        list.push(raw);
+      }
+    }
+
+    const BATCH_MAX = 40;
+    for (let offset = 0; offset < uuids.length; offset += BATCH_MAX) {
+      const chunk = uuids.slice(offset, offset + BATCH_MAX);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.sql
+        .exec(
+          `SELECT id, json_payload FROM ${this.t("entities")}
+           WHERE kind = 'issue' AND id IN (${placeholders})`,
+          ...chunk,
+        )
+        .toArray();
+      for (const row of rows) {
+        if (typeof row.id === "string" && typeof row.json_payload === "string") {
+          const parsed = JSON.parse(row.json_payload) as Record<string, unknown>;
+          const inputs = uuidInputs.get(row.id.toLowerCase());
+          if (inputs) {
+            for (const orig of inputs) result.set(orig, parsed);
+          } else {
+            result.set(row.id, parsed);
+          }
+        }
+      }
+    }
+
+    for (let offset = 0; offset < idents.length; offset += BATCH_MAX) {
+      const chunk = idents.slice(offset, offset + BATCH_MAX);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.sql
+        .exec(
+          `SELECT identifier, json_payload FROM ${this.t("entities")}
+           WHERE kind = 'issue' AND identifier IN (${placeholders})`,
+          ...chunk,
+        )
+        .toArray();
+      for (const row of rows) {
+        if (typeof row.identifier === "string" && typeof row.json_payload === "string") {
+          const parsed = JSON.parse(row.json_payload) as Record<string, unknown>;
+          const inputs = identInputs.get(row.identifier.toUpperCase());
+          if (inputs) {
+            for (const orig of inputs) result.set(orig, parsed);
+          } else {
+            result.set(row.identifier, parsed);
+          }
+        }
+      }
+    }
+
+    return result;
   }
 
   listIssues(teamKey?: string, limit = 50): Record<string, unknown>[] {
@@ -201,7 +344,7 @@ export class LebopSqliteMirror {
     ttlMs = 120_000,
     nowMs = Date.now(),
   ): void {
-    this.sql.exec(`DELETE FROM ${this.t("recent_mutations")} WHERE expires_at <= ?`, nowMs);
+    this.maybePruneMutations(nowMs);
     this.sql.exec(
       `INSERT OR REPLACE INTO ${this.t("recent_mutations")} (fingerprint, entity_id, expires_at) VALUES (?, ?, ?)`,
       fingerprint,
@@ -212,16 +355,62 @@ export class LebopSqliteMirror {
 
   /** Returns true if this webhook fingerprint matches our own recent mutation (and consumes it). */
   consumeSelfEcho(fingerprint: string, nowMs = Date.now()): boolean {
-    this.sql.exec(`DELETE FROM ${this.t("recent_mutations")} WHERE expires_at <= ?`, nowMs);
-    const rows = this.sql
+    const row = this.sql
       .exec(
-        `SELECT fingerprint FROM ${this.t("recent_mutations")} WHERE fingerprint = ? LIMIT 1`,
+        `SELECT expires_at FROM ${this.t("recent_mutations")} WHERE fingerprint = ? LIMIT 1`,
         fingerprint,
       )
-      .toArray();
-    if (rows.length === 0) return false;
+      .toArray()[0];
+    if (!row) return false;
     this.sql.exec(`DELETE FROM ${this.t("recent_mutations")} WHERE fingerprint = ?`, fingerprint);
-    return true;
+    this.maybePruneMutations(nowMs);
+    return Number(row.expires_at ?? 0) > nowMs;
+  }
+
+  /** Metadata / TTL KV cache read (zero writes on miss/expiry). */
+  getCache(key: string, nowMs = Date.now()): Record<string, unknown> | null {
+    const row = this.sql
+      .exec(
+        `SELECT json_payload, expires_at FROM ${this.t("kv_cache")} WHERE cache_key = ? LIMIT 1`,
+        key,
+      )
+      .toArray()[0];
+    if (!row || typeof row.json_payload !== "string") return null;
+    if (Number(row.expires_at ?? 0) <= nowMs) return null;
+    try {
+      return JSON.parse(row.json_payload) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  }
+
+  setCache(
+    key: string,
+    tag: string,
+    payload: Record<string, unknown>,
+    ttlMs: number,
+    nowMs = Date.now(),
+  ): void {
+    this.sql.exec(
+      `INSERT OR REPLACE INTO ${this.t("kv_cache")} (cache_key, tag, json_payload, expires_at)
+       VALUES (?, ?, ?, ?)`,
+      key,
+      tag,
+      JSON.stringify(payload),
+      nowMs + ttlMs,
+    );
+  }
+
+  invalidateCacheTag(tag: string): void {
+    this.sql.exec(`DELETE FROM ${this.t("kv_cache")} WHERE tag = ?`, tag);
+  }
+
+  invalidateCacheKey(key: string): void {
+    this.sql.exec(`DELETE FROM ${this.t("kv_cache")} WHERE cache_key = ?`, key);
+  }
+
+  clearCache(): void {
+    this.sql.exec(`DELETE FROM ${this.t("kv_cache")}`);
   }
 
   /** Atomic single-threaded DO SQLite lease acquisition (prevents multi-session race conditions). */
@@ -299,6 +488,18 @@ export class LebopSqliteMirror {
       JSON.stringify(payload),
       nowMs,
     );
+    this.eventInsertCount += 1;
+    if (this.eventInsertCount >= EVENT_PRUNE_INTERVAL) {
+      this.eventInsertCount = 0;
+      this.sql.exec(
+        `DELETE FROM ${this.t("events")}
+         WHERE seq <= (
+           SELECT seq FROM ${this.t("events")}
+           ORDER BY seq DESC
+           LIMIT 1 OFFSET ${MAX_EVENTS}
+         )`,
+      );
+    }
   }
 
   drainEvents(sinceSeq = 0, limit = 100): MirrorEventRow[] {
@@ -375,22 +576,21 @@ export class LebopSqliteMirror {
 
   stats(): { entities: number; active_leases: number; events: number; pending_reviews: number } {
     const now = Date.now();
-    const e = Number(
-      this.sql.exec(`SELECT COUNT(*) AS c FROM ${this.t("entities")}`).toArray()[0]?.c ?? 0,
-    );
-    const l = Number(
-      this.sql
-        .exec(`SELECT COUNT(*) AS c FROM ${this.t("leases")} WHERE expires_at > ?`, now)
-        .toArray()[0]?.c ?? 0,
-    );
-    const ev = Number(
-      this.sql.exec(`SELECT COUNT(*) AS c FROM ${this.t("events")}`).toArray()[0]?.c ?? 0,
-    );
-    const rv = Number(
-      this.sql
-        .exec(`SELECT COUNT(*) AS c FROM ${this.t("reviews")} WHERE status = 'pending'`)
-        .toArray()[0]?.c ?? 0,
-    );
-    return { entities: e, active_leases: l, events: ev, pending_reviews: rv };
+    const row = this.sql
+      .exec(
+        `SELECT
+           (SELECT COUNT(*) FROM ${this.t("entities")}) AS e,
+           (SELECT COUNT(*) FROM ${this.t("leases")} WHERE expires_at > ?) AS l,
+           (SELECT COUNT(*) FROM ${this.t("events")}) AS ev,
+           (SELECT COUNT(*) FROM ${this.t("reviews")} WHERE status = 'pending') AS rv`,
+        now,
+      )
+      .toArray()[0];
+    return {
+      entities: Number(row?.e ?? 0),
+      active_leases: Number(row?.l ?? 0),
+      events: Number(row?.ev ?? 0),
+      pending_reviews: Number(row?.rv ?? 0),
+    };
   }
 }

@@ -94,16 +94,63 @@ pub const Regex = struct {
         slots: [MAX_SLOTS]?usize,
     };
 
+    const Frame = struct {
+        pc: u16,
+        slots: [MAX_SLOTS]?usize,
+    };
+
+    /// Reusable PikeVM scratch state to avoid per-byte and per-match arena allocations.
+    pub const Matcher = struct {
+        cur: std.ArrayList(Thread) = .empty,
+        next: std.ArrayList(Thread) = .empty,
+        work_stack: std.ArrayList(Frame) = .empty,
+        gen: []u32 = &.{},
+        cur_gen: u32 = 0,
+
+        fn ensureGen(self: *Matcher, arena: std.mem.Allocator, n_insts: usize) !void {
+            if (self.gen.len < n_insts) {
+                self.gen = try arena.alloc(u32, n_insts);
+                @memset(self.gen, 0);
+                self.cur_gen = 0;
+            }
+        }
+
+        fn nextGen(self: *Matcher) u32 {
+            if (self.cur_gen == std.math.maxInt(u32)) {
+                @memset(self.gen, 0);
+                self.cur_gen = 1;
+            } else {
+                self.cur_gen += 1;
+            }
+            return self.cur_gen;
+        }
+    };
+
+    pub const ReplaceResult = struct {
+        text: []const u8,
+        changed: bool,
+    };
+
     /// Find the leftmost-first match at or after `start_pos` in `text`.
     pub fn findAt(self: Regex, arena: std.mem.Allocator, text: []const u8, start_pos: usize) !?Match {
+        var matcher: Matcher = .{};
+        return self.findAtWithMatcher(arena, &matcher, text, start_pos);
+    }
+
+    /// Find the leftmost-first match at or after `start_pos` reusing `matcher` scratch buffers.
+    pub fn findAtWithMatcher(
+        self: Regex,
+        arena: std.mem.Allocator,
+        matcher: *Matcher,
+        text: []const u8,
+        start_pos: usize,
+    ) !?Match {
         if (start_pos > text.len) return null;
 
-        const n_insts = self.insts.len;
-        var cur: std.ArrayList(Thread) = .empty;
-        var next: std.ArrayList(Thread) = .empty;
-        const gen = try arena.alloc(u32, n_insts);
-        @memset(gen, 0);
-        var cur_gen: u32 = 1;
+        try matcher.ensureGen(arena, self.insts.len);
+        matcher.cur.clearRetainingCapacity();
+        matcher.next.clearRetainingCapacity();
+        var cur_gen = matcher.nextGen();
 
         var best: ?Match = null;
         var sp: usize = start_pos;
@@ -112,19 +159,19 @@ pub const Regex = struct {
             // Unanchored leftmost search: seed a fresh start thread at each byte until a match begins.
             if (best == null) {
                 var init_slots: [MAX_SLOTS]?usize = @splat(null);
-                try self.addThread(arena, &cur, gen, cur_gen, 0, &init_slots, text, sp);
+                try self.addThread(arena, matcher, &matcher.cur, cur_gen, 0, &init_slots, text, sp);
             }
 
-            if (cur.items.len == 0) {
+            if (matcher.cur.items.len == 0) {
                 if (best != null) break;
-                cur_gen += 1;
+                cur_gen = matcher.nextGen();
                 continue;
             }
 
-            cur_gen += 1;
-            next.clearRetainingCapacity();
+            cur_gen = matcher.nextGen();
+            matcher.next.clearRetainingCapacity();
 
-            for (cur.items) |th| {
+            for (matcher.cur.items) |th| {
                 const inst = self.insts[th.pc];
                 switch (inst) {
                     .match => {
@@ -145,30 +192,28 @@ pub const Regex = struct {
                     .literal => |b| {
                         if (sp < text.len and text[sp] == b) {
                             var s_copy = th.slots;
-                            try self.addThread(arena, &next, gen, cur_gen, th.pc + 1, &s_copy, text, sp + 1);
+                            try self.addThread(arena, matcher, &matcher.next, cur_gen, th.pc + 1, &s_copy, text, sp + 1);
                         }
                     },
                     .any_no_nl => {
                         if (sp < text.len and text[sp] != '\n') {
                             var s_copy = th.slots;
-                            try self.addThread(arena, &next, gen, cur_gen, th.pc + 1, &s_copy, text, sp + 1);
+                            try self.addThread(arena, matcher, &matcher.next, cur_gen, th.pc + 1, &s_copy, text, sp + 1);
                         }
                     },
                     .class => |cidx| {
                         if (sp < text.len and self.classes[cidx].matches(text[sp])) {
                             var s_copy = th.slots;
-                            try self.addThread(arena, &next, gen, cur_gen, th.pc + 1, &s_copy, text, sp + 1);
+                            try self.addThread(arena, matcher, &matcher.next, cur_gen, th.pc + 1, &s_copy, text, sp + 1);
                         }
                     },
                     else => {},
                 }
             }
 
-            const tmp = cur;
-            cur = next;
-            next = tmp;
+            std.mem.swap(std.ArrayList(Thread), &matcher.cur, &matcher.next);
 
-            if (best != null and cur.items.len == 0) break;
+            if (best != null and matcher.cur.items.len == 0) break;
         }
 
         return best;
@@ -177,51 +222,50 @@ pub const Regex = struct {
     fn addThread(
         self: Regex,
         arena: std.mem.Allocator,
+        matcher: *Matcher,
         list: *std.ArrayList(Thread),
-        gen: []u32,
         cur_gen: u32,
         start_pc: u16,
         slots: *[MAX_SLOTS]?usize,
         text: []const u8,
         sp: usize,
     ) !void {
-        // Explicit work stack prevents recursion stack overflow in WASM!
-        const Frame = struct { pc: u16, slots: [MAX_SLOTS]?usize };
-        var stack: std.ArrayList(Frame) = .empty;
-        try stack.append(arena, .{ .pc = start_pc, .slots = slots.* });
+        // Explicit reusable work stack prevents recursion stack overflow and per-byte allocations in WASM.
+        matcher.work_stack.clearRetainingCapacity();
+        try matcher.work_stack.append(arena, .{ .pc = start_pc, .slots = slots.* });
 
-        while (stack.items.len > 0) {
-            const f = stack.pop().?;
+        while (matcher.work_stack.items.len > 0) {
+            const f = matcher.work_stack.pop().?;
             if (f.pc >= self.insts.len) continue;
-            if (gen[f.pc] == cur_gen) continue;
-            gen[f.pc] = cur_gen;
+            if (matcher.gen[f.pc] == cur_gen) continue;
+            matcher.gen[f.pc] = cur_gen;
 
             switch (self.insts[f.pc]) {
                 .jmp => |target| {
-                    try stack.append(arena, .{ .pc = target, .slots = f.slots });
+                    try matcher.work_stack.append(arena, .{ .pc = target, .slots = f.slots });
                 },
                 .split => |s| {
                     // Push b first so a is popped first (leftmost-first priority).
-                    try stack.append(arena, .{ .pc = s.b, .slots = f.slots });
-                    try stack.append(arena, .{ .pc = s.a, .slots = f.slots });
+                    try matcher.work_stack.append(arena, .{ .pc = s.b, .slots = f.slots });
+                    try matcher.work_stack.append(arena, .{ .pc = s.a, .slots = f.slots });
                 },
                 .save => |slot| {
                     var ns = f.slots;
                     if (slot < MAX_SLOTS) ns[slot] = sp;
-                    try stack.append(arena, .{ .pc = f.pc + 1, .slots = ns });
+                    try matcher.work_stack.append(arena, .{ .pc = f.pc + 1, .slots = ns });
                 },
                 .assert_bol => {
-                    if (sp == 0) try stack.append(arena, .{ .pc = f.pc + 1, .slots = f.slots });
+                    if (sp == 0) try matcher.work_stack.append(arena, .{ .pc = f.pc + 1, .slots = f.slots });
                 },
                 .assert_eol => {
-                    if (sp == text.len) try stack.append(arena, .{ .pc = f.pc + 1, .slots = f.slots });
+                    if (sp == text.len) try matcher.work_stack.append(arena, .{ .pc = f.pc + 1, .slots = f.slots });
                 },
                 .assert_word_boundary => |want_boundary| {
                     const left_word = sp > 0 and isWordByte(text[sp - 1]);
                     const right_word = sp < text.len and isWordByte(text[sp]);
                     const is_boundary = left_word != right_word;
                     if (is_boundary == want_boundary) {
-                        try stack.append(arena, .{ .pc = f.pc + 1, .slots = f.slots });
+                        try matcher.work_stack.append(arena, .{ .pc = f.pc + 1, .slots = f.slots });
                     }
                 },
                 else => {
@@ -232,23 +276,35 @@ pub const Regex = struct {
     }
 
     /// Replace all non-overlapping matches in `text` expanding `$1`..`$9`, `$0`/`$&`, and `$$`.
+    /// Fast-paths non-matching inputs without allocating an output copy.
     pub fn replaceAll(
         self: Regex,
         arena: std.mem.Allocator,
         text: []const u8,
         replacement: []const u8,
-    ) !struct { text: []u8, changed: bool } {
-        var out: std.ArrayList(u8) = .empty;
-        var pos: usize = 0;
-        var changed = false;
+    ) !ReplaceResult {
+        var matcher: Matcher = .{};
+        return self.replaceAllWithMatcher(arena, &matcher, text, replacement);
+    }
 
-        while (pos <= text.len) {
-            const m_opt = try self.findAt(arena, text, pos);
-            const m = m_opt orelse {
-                try out.appendSlice(arena, text[pos..]);
-                break;
-            };
-            changed = true;
+    /// Replace all non-overlapping matches reusing `matcher` scratch buffers across calls.
+    pub fn replaceAllWithMatcher(
+        self: Regex,
+        arena: std.mem.Allocator,
+        matcher: *Matcher,
+        text: []const u8,
+        replacement: []const u8,
+    ) !ReplaceResult {
+        const first = (try self.findAtWithMatcher(arena, matcher, text, 0)) orelse {
+            return .{ .text = text, .changed = false };
+        };
+
+        var out: std.ArrayList(u8) = .empty;
+        try out.ensureTotalCapacity(arena, text.len);
+        var cur_match: ?Match = first;
+        var pos: usize = 0;
+
+        while (cur_match) |m| {
             try out.appendSlice(arena, text[pos..m.start]);
             try expandReplacement(arena, &out, text, m, replacement);
 
@@ -257,13 +313,21 @@ pub const Regex = struct {
                     try out.append(arena, text[m.end]);
                     pos = m.end + 1;
                 } else {
+                    pos = text.len;
                     break;
                 }
             } else {
                 pos = m.end;
             }
+
+            if (pos > text.len) break;
+            cur_match = try self.findAtWithMatcher(arena, matcher, text, pos);
         }
-        return .{ .text = try out.toOwnedSlice(arena), .changed = changed };
+
+        if (pos < text.len) {
+            try out.appendSlice(arena, text[pos..]);
+        }
+        return .{ .text = try out.toOwnedSlice(arena), .changed = true };
     }
 };
 
@@ -682,4 +746,32 @@ test "PikeVM regex handles R002 capture replacements, alternation, and ReDoS inp
     const redos = try Regex.compile(arena, "(a+)+b");
     const m3 = try redos.findAt(arena, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaac", 0);
     try std.testing.expect(m3 == null);
+}
+
+test "PikeVM replaceAll on 64 KiB input stays strictly bounded in arena memory" {
+    const gpa = std.testing.allocator;
+    const chunk = "Reviewed changelog entry and merged pr-42 alongside unrelated notes.\n";
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(gpa);
+    while (big.items.len < 64 * 1024) {
+        try big.appendSlice(gpa, chunk);
+    }
+
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const re = try Regex.compile(arena, "\\bpr-(\\d+)\\b");
+    const res = try re.replaceAll(arena, big.items, "[#$1]");
+    try std.testing.expect(res.changed);
+    try std.testing.expect(std.mem.find(u8, res.text, "pr-42") == null);
+    try std.testing.expect(std.mem.find(u8, res.text, "[#42]") != null);
+
+    // Non-matching pass fast-paths without allocating an output copy.
+    const unchanged = try re.replaceAll(arena, res.text, "[#$1]");
+    try std.testing.expect(!unchanged.changed);
+    try std.testing.expectEqual(res.text.ptr, unchanged.text.ptr);
+
+    // Reusable Matcher scratch keeps arena capacity well under 2 MiB (was >150 MiB before).
+    try std.testing.expect(arena_impl.queryCapacity() < 2 * 1024 * 1024);
 }

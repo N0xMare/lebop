@@ -17,10 +17,10 @@
 
 | Metric | Hard CI Budget | Measured (`v0.2.0`, 108 ops / 103-tool v0.1.1 parity) |
 | :--- | :--- | :--- |
-| Native binary (`ReleaseSmall`, stripped) | < 1.5 MiB | ~1.06 MiB (arm64 macOS) |
-| `lebop.opt.wasm` (`ReleaseSmall` + `wasm-opt -Oz`) | < 420 KiB raw / < 165 KiB gz | ~384 KiB raw / ~144 KiB gz |
-| Cold CLI startup (`lebop --version`) | < 5 ms | ~2.2–3.3 ms median |
-| Steady MCP stdio RSS | < 10 MiB | ~2.2 MiB |
+| Native binary (`ReleaseSmall`, stripped, no unwind tables) | < 1.2 MiB | ~925 KiB (darwin-arm64) / ~855–981 KiB across 4-target matrix |
+| `lebop.opt.wasm` (`ReleaseSmall` + `wasm-opt -Oz`) | < 340 KiB raw / < 130 KiB gz | ~294 KiB raw / ~111 KiB gz (4 initial pages / 256 KiB linear memory) |
+| Cold CLI startup (`lebop --version`) | < 5 ms | ~2.1 ms median |
+| Steady MCP stdio RSS | < 10 MiB | ~2.0 MiB |
 | External Zig dependencies | **0** (`std` only) | **0** (`std` only) |
 | Deprecated Linear GraphQL fields used | **0** | **0** (verified via `zig build schema-check`) |
 
@@ -29,52 +29,59 @@
 ## 2. Package & Directory Layout
 
 ```text
-build.zig                         # Root Zig 0.17.1 build: lebop_core, native lebop, lebop.wasm, test, e2e
+build.zig                         # Root Zig 0.17.1 build: lebop_core, native lebop, lebop.wasm, test, e2e, schema-check
 build.zig.zon                     # Zero-dependency Zig package manifest (v0.2.0)
 src/
 ├── core/                         # Pure Sans-IO core (0 OS/net imports — compiles native + wasm32)
 │   ├── root.zig                  # Public core barrel
 │   ├── version.zig               # Version ("0.2.0") + SCHEMA_VERSION = 2
 │   ├── errors.zig                # LebopError taxonomy (auth/config/validation/invalid_arguments/cas/network/rate_limit/not_found/permission)
+│   ├── json_util.zig             # Zero-float/zero-Dragonbox JSON parser, raw number serializer, non-generic ObjWriter & accessors
 │   ├── toon.zig                  # Agent TOON serializer + auto depth/tabular format selector
 │   ├── content_size.zig          # UTF-8 byte-cap truncation & content policy (default 64 KiB + per-call max_bytes)
 │   ├── rate_limit.zig            # Linear x-ratelimit-* header parser + exponential backoff / retry FSM
-│   ├── graphql.zig               # Linear GraphQL POST builder, response/error mapper, auth header (PAK vs Bearer)
-│   ├── lint.zig                  # Linear renderer rules L001-L006 + repo rules R001 + PikeVM R002
+│   ├── graphql.zig               # Comptime GraphQL minifier, POST builder, response/error mapper, auth header (PAK vs Bearer)
+│   ├── lint.zig                  # Linear renderer rules L001-L006 + repo rules R001 + PikeVM R002 (O(N) streaming fix pass)
 │   ├── patch.zig                 # Deterministic search/replace body patching + auto-lint option
-│   ├── diff.zig                  # Pure Myers unified diff engine
+│   ├── diff.zig                  # Pure Myers unified diff engine (windowed trace snapshots)
 │   ├── plan.zig                  # Declarative markdown plan parser, validator & topo-sort
 │   ├── yaml.zig                  # Zero-dep strict YAML subset parser & line-preserving patcher
-│   ├── regex.zig                 # Linear-time PikeVM regex engine (ReDoS-safe)
+│   ├── regex.zig                 # Linear-time PikeVM regex engine (reusable Matcher, ReDoS-safe)
 │   ├── webhook.zig               # Pure HMAC-SHA256 verification (Linear-Signature + timestamp) + mirror/event normalization
 │   ├── ports.zig                 # Step/Effect FSM contract (HttpRequest, HttpResponse, Effect, Store ops)
-│   ├── ops.zig                   # Comptime Operation registry (42 ops: compact 3 / core 17 / full 39 + JSON Schema emitter)
+│   ├── ops.zig                   # Comptime Operation registry (108 ops: compact 3 / core 17 / full 104 + CLI notifications; packed FieldSpec & StaticStringMap lookup)
+│   ├── ops_parity_specs.zig      # Comptime specs for full v0.1.1 parity domain operations
 │   ├── ops_workspace.zig         # Workspace explore/fetch & plan validation formatters
-│   ├── ops_projects.zig          # Project list/get/create/update formatters
+│   ├── ops_projects.zig          # Project list/get/create/update formatters (zero-deprecation statusId resolution)
 │   ├── ops_social.zig            # Comments, history & search formatters
-│   ├── ops_extended.zig          # Extended domain (teams, users, cycles, labels, milestones, docs, initiatives, relations)
-│   ├── session.zig               # Per-invocation Session engine (ArenaAllocator-owned FSM driving multi-step ops)
+│   ├── ops_domain.zig            # Unified declarative table-driven domain op handlers (84 ops across teams, users, cycles, labels, milestones, docs, initiatives, relations, attachments, views, sessions, lookups)
+│   ├── session.zig               # Per-invocation Session engine (ArenaAllocator-owned FSM driving multi-step & 1-RTT ops)
 │   └── mcp_proto.zig             # Transport-agnostic JSON-RPC 2.0 MCP router (compact / core / full profiles + strict validator)
 ├── adapters/
 │   ├── native.zig                # Native adapters barrel
-│   ├── native_http.zig           # std.http.Client + std.crypto.tls + remote RPC/MCP HTTP bridge
+│   ├── native_http.zig           # std.http.Client + std.crypto.tls + remote RPC/MCP HTTP bridge (reusable decompress buffer + fast terminal-effect slicing)
 │   ├── native_fs.zig             # ~/.lebop/ auth.json v2 + config + cache + publish reviews + atomic writes
 │   └── wasm_abi.zig              # 7-symbol wasm32-freestanding ABI (per-handle ArenaAllocator, DO re-entrancy safe)
 └── bin/
     ├── main.zig                  # CLI + `lebop mcp` + optional `--remote` entrypoint
-    ├── cli.zig                   # Comptime-driven arg parser, dense TOON help, per-command --help, multi-field `set`
-    └── mcp_stdio.zig             # Line-delimited stdio loop over core/mcp_proto.zig + remote HTTP proxy
+    ├── cli.zig                   # Comptime-driven CLI dispatcher, dense TOON help, per-command --help, multi-field `set`
+    ├── cli_flags.zig             # Declarative FlagParser & comptime CMD_TABLE covering all CLI verbs & subcommands
+    ├── local_ops.zig             # Native local-FS / batched `plan.*` / `cache.push` / auth / config executor shared by CLI & MCP
+    └── mcp_stdio.zig             # Single-parse stdio MCP loop (cached tools/list + auth cache) + remote HTTP proxy
 tests/
-└── e2e.zig                       # Pure-Zig black-box E2E harness (offline CLI/MCP/size/perf + --live sandbox)
+├── test_util.zig                 # Shared `.env.local` loader for pure-Zig integration suites
+├── e2e.zig                       # Pure-Zig black-box E2E harness (offline CLI/MCP/size/perf + --live sandbox)
+└── schema_check.zig              # Pure-Zig Linear GraphQL introspection & @linear/sdk SDL deprecation auditor
 cloudflare/
 ├── wrangler.jsonc                # Single Worker exporting LebopWorkspaceDO (SQLite migrations)
 ├── package.json                  # Wrangler + deploy/test scripts (isolated from Zig root)
+├── scripts_util.mjs              # Shared `.env.local` loader for deploy & test scripts
 ├── deploy.mjs                    # Automated deploy + secret sync helper
 ├── sync-agy-mcp.mjs              # Local Antigravity MCP config helper
 ├── src/
-│   ├── wasm_host.ts              # Instantiates lebop.wasm, drives Step/Effect loop via fetch() + setTimeout()
-│   ├── sqlite_mirror.ts          # DO SQLite tables (`lebop_*`), mirror queries, echo dedupe, atomic leases
-│   ├── durable_object.ts         # Composable `createLebopRuntime` + `LebopWorkspaceDO` (Workers RPC, MCP HTTP, Webhooks)
+│   ├── wasm_host.ts              # Instantiates lebop.wasm, drives Step/Effect loop via fetch() + setTimeout(), handles trap/memory recycling
+│   ├── sqlite_mirror.ts          # DO SQLite tables (`lebop_*`, incl. `lebop_kv_cache`), indexed mirror queries, echo dedupe, atomic leases
+│   ├── durable_object.ts         # Composable `createLebopRuntime` + `LebopWorkspaceDO` (Workers RPC, MCP HTTP, Webhooks, parallel read-only batches)
 │   └── index.ts                  # Worker router (`/webhooks/linear`, `/mcp`, `/rpc`, `/health`)
 └── tests/
     ├── wasm.mjs                  # Raw Wasm ABI + concurrent re-entrancy test
@@ -171,7 +178,8 @@ Bundled as a composable runtime (`createLebopRuntime(sql, env, { tablePrefix: "l
 - `lebop_leases(entity_id, holder_id, acquired_at, expires_at)` — atomic single-threaded SQLite work leases
 - `lebop_rate_limits(workspace, json_state, updated_at)` — global per-workspace API budget governor
 - `lebop_reviews(review_id, status, json_payload, created_at)` — reviewed publish store
-- `lebop_events(seq, event_type, entity_id, payload_json, created_at)` — normalized webhook event log for Root Agent wakeups
+- `lebop_kv_cache(cache_key, tag, json_payload, expires_at)` — 5-minute TTL cache for slow-changing workspace metadata (`teams`, `projects`, `labels`, `workflow_states`, `documents`), invalidated on local mutations & webhooks
+- `lebop_events(seq, event_type, entity_id, payload_json, created_at)` — normalized webhook event log for Root Agent wakeups (bounded to 5,000 rows)
 
 ### RPC & HTTP Endpoints
 - **Workers RPC:** `listTools(profile, policy)`, `invoke(op, args, policy)`, `claimLease(...)` (re-entrant renewal for same holder), `releaseLease(...)`, `drainEvents(sinceSeq)`

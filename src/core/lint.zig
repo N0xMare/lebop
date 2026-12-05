@@ -68,17 +68,19 @@ pub fn lintMarkdownWithContext(
     ctx: RepoLintContext,
     apply_fix: bool,
 ) !LintResult {
-    const initial = try scanAllRules(arena, content, ctx);
+    const lines = try splitContentLines(arena, content);
+    const initial = try scanAllRules(arena, lines, ctx);
     if (!apply_fix) {
         return .{ .warnings = initial, .fixed_text = null, .fixed_count = 0 };
     }
 
-    const applied = try applyLineFixes(arena, content, initial);
+    const applied = try applyLineFixes(arena, content, lines, initial);
     if (applied.applied_count == 0) {
         return .{ .warnings = initial, .fixed_text = try arena.dupe(u8, content), .fixed_count = 0 };
     }
 
-    const remaining = try scanAllRules(arena, applied.text, ctx);
+    const fixed_lines = try splitContentLines(arena, applied.text);
+    const remaining = try scanAllRules(arena, fixed_lines, ctx);
     return .{
         .warnings = remaining,
         .fixed_text = applied.text,
@@ -86,22 +88,24 @@ pub fn lintMarkdownWithContext(
     };
 }
 
-fn scanAllRules(arena: std.mem.Allocator, content: []const u8, ctx: RepoLintContext) ![]Warning {
-    const universal = try scanUniversalRules(arena, content);
-    if (!ctx.bracket_issue_refs and ctx.path_rewrites.len == 0 and ctx.required_formats.len == 0) {
-        return universal;
-    }
-
-    var all: std.ArrayList(Warning) = .empty;
-    try all.appendSlice(arena, universal);
-
+fn splitContentLines(arena: std.mem.Allocator, content: []const u8) ![]const []const u8 {
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, content, '\n');
     while (it.next()) |line| try lines.append(arena, line);
+    return lines.toOwnedSlice(arena);
+}
+
+fn scanAllRules(arena: std.mem.Allocator, lines: []const []const u8, ctx: RepoLintContext) ![]Warning {
+    var all: std.ArrayList(Warning) = .empty;
+    try scanUniversalRules(arena, lines, &all);
+
+    if (!ctx.bracket_issue_refs and ctx.path_rewrites.len == 0 and ctx.required_formats.len == 0) {
+        return all.toOwnedSlice(arena);
+    }
 
     // R001: path_rewrites (plain prefix scan — zero regex lookbehind needed!)
     if (ctx.path_rewrites.len > 0) {
-        for (lines.items, 0..) |line, idx| {
+        for (lines, 0..) |line, idx| {
             var cur = line;
             var any = false;
             for (ctx.path_rewrites) |rw| {
@@ -145,12 +149,13 @@ fn scanAllRules(arena: std.mem.Allocator, content: []const u8, ctx: RepoLintCont
             }
         }
         if (compiled.items.len > 0) {
-            for (lines.items, 0..) |line, idx| {
+            var matcher: regex.Regex.Matcher = .{};
+            for (lines, 0..) |line, idx| {
                 var cur = line;
                 var any = false;
                 var msg: []const u8 = "identifier pattern rewrite";
                 for (compiled.items) |c| {
-                    const r = try c.re.replaceAll(arena, cur, c.fmt.suggest);
+                    const r = try c.re.replaceAllWithMatcher(arena, &matcher, cur, c.fmt.suggest);
                     if (r.changed) {
                         cur = r.text;
                         any = true;
@@ -181,10 +186,23 @@ fn replacePrefixMissing(
     from: []const u8,
     to: []const u8,
     prefix_extra: []const u8,
-) !struct { text: []u8, changed: bool } {
+) !struct { text: []const u8, changed: bool } {
+    var scan_pos: usize = 0;
+    const first_idx = while (std.mem.findPos(u8, line, scan_pos, from)) |idx| {
+        const already_prefixed = idx >= prefix_extra.len and
+            std.mem.eql(u8, line[idx - prefix_extra.len .. idx], prefix_extra);
+        if (!already_prefixed) break idx;
+        scan_pos = idx + from.len;
+    } else {
+        return .{ .text = line, .changed = false };
+    };
+
     var out: std.ArrayList(u8) = .empty;
-    var pos: usize = 0;
-    var changed = false;
+    try out.ensureTotalCapacity(arena, line.len + prefix_extra.len);
+    try out.appendSlice(arena, line[0..first_idx]);
+    try out.appendSlice(arena, to);
+    var pos = first_idx + from.len;
+
     while (std.mem.findPos(u8, line, pos, from)) |idx| {
         const already_prefixed = idx >= prefix_extra.len and
             std.mem.eql(u8, line[idx - prefix_extra.len .. idx], prefix_extra);
@@ -193,35 +211,24 @@ fn replacePrefixMissing(
         } else {
             try out.appendSlice(arena, line[pos..idx]);
             try out.appendSlice(arena, to);
-            changed = true;
         }
         pos = idx + from.len;
     }
     try out.appendSlice(arena, line[pos..]);
-    return .{ .text = try out.toOwnedSlice(arena), .changed = changed };
+    return .{ .text = try out.toOwnedSlice(arena), .changed = true };
 }
 
-fn scanUniversalRules(arena: std.mem.Allocator, content: []const u8) ![]Warning {
-    var lines: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.splitScalar(u8, content, '\n');
-    while (it.next()) |line| {
-        try lines.append(arena, line);
-    }
-
-    var warnings: std.ArrayList(Warning) = .empty;
-
-    for (lines.items, 0..) |line, idx| {
+fn scanUniversalRules(
+    arena: std.mem.Allocator,
+    lines: []const []const u8,
+    warnings: *std.ArrayList(Warning),
+) !void {
+    for (lines, 0..) |line, idx| {
         const line_no = idx + 1;
 
-        // L001: table cell starts with `N. `
-        if (isLikelyTableRow(line, lines.items, idx)) {
-            if (try checkTableOrderedList(arena, line, line_no)) |w| {
-                try warnings.append(arena, w);
-            }
-            // L002: table cell starts with `- ` or `* `
-            if (try checkTableBulletList(arena, line, line_no)) |w| {
-                try warnings.append(arena, w);
-            }
+        // L001 & L002: single zero-alloc read-only check per table row; rebuild only on violation.
+        if (isLikelyTableRow(line, lines, idx)) {
+            try checkTableRow(arena, line, line_no, warnings);
         }
 
         // L003: code fence with 4+ leading spaces
@@ -247,8 +254,8 @@ fn scanUniversalRules(arena: std.mem.Allocator, content: []const u8) ![]Warning 
         }
 
         // L006: `text\n---` becomes setext H2
-        if (idx + 1 < lines.items.len) {
-            const next = lines.items[idx + 1];
+        if (idx + 1 < lines.len) {
+            const next = lines[idx + 1];
             const cur_trimmed = std.mem.trim(u8, line, " \t\r");
             const next_trimmed = std.mem.trim(u8, next, " \t\r");
             if (cur_trimmed.len > 0 and std.mem.eql(u8, next_trimmed, "---") and !isHeadingOrRule(cur_trimmed)) {
@@ -269,54 +276,75 @@ fn scanUniversalRules(arena: std.mem.Allocator, content: []const u8) ![]Warning 
             }
         }
     }
-
-    return warnings.toOwnedSlice(arena);
 }
 
 fn applyLineFixes(
     arena: std.mem.Allocator,
     content: []const u8,
+    lines: []const []const u8,
     warnings: []const Warning,
 ) !struct { text: []u8, applied_count: usize } {
-    var lines: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.splitScalar(u8, content, '\n');
-    while (it.next()) |line| {
-        try lines.append(arena, line);
-    }
+    const IndexedFix = struct {
+        fix: Fix,
+        order: usize,
+    };
 
-    // Collect fixable single-line ranges and apply in descending line order (skipping overlaps).
-    var fixes: std.ArrayList(Fix) = .empty;
-    for (warnings) |w| {
-        if (w.fix) |f| try fixes.append(arena, f);
+    var fixes: std.ArrayList(IndexedFix) = .empty;
+    for (warnings, 0..) |w, order| {
+        if (w.fix) |f| try fixes.append(arena, .{ .fix = f, .order = order });
     }
     if (fixes.items.len == 0) {
         return .{ .text = try arena.dupe(u8, content), .applied_count = 0 };
     }
 
-    // Sort descending by start_line
-    std.mem.sort(Fix, fixes.items, {}, struct {
-        fn cmp(_: void, a: Fix, b: Fix) bool {
-            return a.start_line > b.start_line;
+    // Sort ascending by start_line with deterministic tie-breaking by warning order.
+    std.mem.sort(IndexedFix, fixes.items, {}, struct {
+        fn cmp(_: void, a: IndexedFix, b: IndexedFix) bool {
+            if (a.fix.start_line != b.fix.start_line) return a.fix.start_line < b.fix.start_line;
+            return a.order < b.order;
         }
     }.cmp);
 
+    // Single O(N) forward stream over original lines + non-overlapping fixes.
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(arena, content.len);
+
+    var cursor: usize = 0; // 0-indexed next original line to emit
+    var emitted_any = false;
     var applied: usize = 0;
-    var lowest_touched: usize = std.math.maxInt(usize);
-    for (fixes.items) |f| {
-        if (f.start_line == 0 or f.end_line < f.start_line or f.end_line > lines.items.len) continue;
-        if (f.end_line >= lowest_touched) continue; // overlap guard
+
+    for (fixes.items) |entry| {
+        const f = entry.fix;
+        if (f.start_line == 0 or f.end_line < f.start_line or f.end_line > lines.len) continue;
         const start_idx = f.start_line - 1;
-        const remove_len = f.end_line - f.start_line + 1;
-        try lines.replaceRange(arena, start_idx, remove_len, f.replacement);
-        lowest_touched = f.start_line;
+        const end_excl = f.end_line;
+        if (start_idx < cursor) continue; // overlap guard
+
+        for (lines[cursor..start_idx]) |l| {
+            if (emitted_any) try out.append(arena, '\n');
+            emitted_any = true;
+            try out.appendSlice(arena, l);
+        }
+        for (f.replacement) |rline| {
+            if (emitted_any) try out.append(arena, '\n');
+            emitted_any = true;
+            try out.appendSlice(arena, rline);
+        }
+
+        cursor = end_excl;
         applied += 1;
     }
 
-    var out: std.ArrayList(u8) = .empty;
-    for (lines.items, 0..) |l, i| {
-        if (i > 0) try out.append(arena, '\n');
+    if (applied == 0) {
+        return .{ .text = try arena.dupe(u8, content), .applied_count = 0 };
+    }
+
+    for (lines[cursor..]) |l| {
+        if (emitted_any) try out.append(arena, '\n');
+        emitted_any = true;
         try out.appendSlice(arena, l);
     }
+
     return .{ .text = try out.toOwnedSlice(arena), .applied_count = applied };
 }
 
@@ -360,14 +388,36 @@ fn isTableDivider(line: []const u8) bool {
     return count > 0;
 }
 
-fn checkTableOrderedList(arena: std.mem.Allocator, line: []const u8, line_no: usize) !?Warning {
+fn checkTableRow(
+    arena: std.mem.Allocator,
+    line: []const u8,
+    line_no: usize,
+    warnings: *std.ArrayList(Warning),
+) !void {
     const trimmed = std.mem.trim(u8, line, " \t\r");
     var inner = trimmed;
     if (std.mem.startsWith(u8, inner, "|")) inner = inner[1..];
     if (std.mem.endsWith(u8, inner, "|")) inner = inner[0 .. inner.len - 1];
 
-    var offending = false;
+    // Zero-allocation read-only scan first so clean table rows allocate 0 bytes.
+    var has_l001 = false;
+    var has_l002 = false;
+    {
+        var it = std.mem.splitScalar(u8, inner, '|');
+        while (it.next()) |raw| {
+            const cell = std.mem.trim(u8, raw, " \t");
+            if (!has_l001 and matchOrderedPrefix(cell) != null) {
+                has_l001 = true;
+            } else if (!has_l002 and isBulletPrefix(cell)) {
+                has_l002 = true;
+            }
+            if (has_l001 and has_l002) break;
+        }
+    }
+    if (!has_l001 and !has_l002) return;
+
     var rebuilt: std.ArrayList(u8) = .empty;
+    try rebuilt.ensureTotalCapacity(arena, line.len + 16);
     try rebuilt.appendSlice(arena, "| ");
 
     var it = std.mem.splitScalar(u8, inner, '|');
@@ -376,28 +426,48 @@ fn checkTableOrderedList(arena: std.mem.Allocator, line: []const u8, line_no: us
         if (!first) try rebuilt.appendSlice(arena, " | ");
         first = false;
         const cell = std.mem.trim(u8, raw, " \t");
-        if (matchOrderedPrefix(cell)) |m| {
-            offending = true;
-            try rebuilt.appendSlice(arena, "Row ");
-            try rebuilt.appendSlice(arena, m.num);
-            try rebuilt.appendSlice(arena, " — ");
-            try rebuilt.appendSlice(arena, m.rest);
-        } else {
-            try rebuilt.appendSlice(arena, cell);
+        if (has_l001) {
+            if (matchOrderedPrefix(cell)) |m| {
+                try rebuilt.appendSlice(arena, "Row ");
+                try rebuilt.appendSlice(arena, m.num);
+                try rebuilt.appendSlice(arena, " — ");
+                try rebuilt.appendSlice(arena, m.rest);
+                continue;
+            }
         }
+        if (has_l002 and isBulletPrefix(cell)) {
+            var j: usize = 1;
+            while (j < cell.len and std.ascii.isWhitespace(cell[j])) : (j += 1) {}
+            try rebuilt.appendSlice(arena, "• ");
+            try rebuilt.appendSlice(arena, cell[j..]);
+            continue;
+        }
+        try rebuilt.appendSlice(arena, cell);
     }
     try rebuilt.appendSlice(arena, " |");
-    if (!offending) return null;
 
     const repl = try arena.alloc([]const u8, 1);
     repl[0] = try rebuilt.toOwnedSlice(arena);
-    return .{
-        .rule = "L001",
-        .severity = .warn,
-        .message = "Table cell starts with \"N.\" — rewrite as \"Row N — …\" (Linear breaks the row).",
-        .line = line_no,
-        .fix = .{ .start_line = line_no, .end_line = line_no, .replacement = repl },
-    };
+    const fix: Fix = .{ .start_line = line_no, .end_line = line_no, .replacement = repl };
+
+    if (has_l001) {
+        try warnings.append(arena, .{
+            .rule = "L001",
+            .severity = .warn,
+            .message = "Table cell starts with \"N.\" — rewrite as \"Row N — …\" (Linear breaks the row).",
+            .line = line_no,
+            .fix = fix,
+        });
+    }
+    if (has_l002) {
+        try warnings.append(arena, .{
+            .rule = "L002",
+            .severity = .warn,
+            .message = "Table cell starts with \"- \" or \"* \" — rewrite as \"• …\".",
+            .line = line_no,
+            .fix = fix,
+        });
+    }
 }
 
 fn matchOrderedPrefix(cell: []const u8) ?struct { num: []const u8, rest: []const u8 } {
@@ -410,44 +480,8 @@ fn matchOrderedPrefix(cell: []const u8) ?struct { num: []const u8, rest: []const
     return .{ .num = cell[0..i], .rest = cell[j..] };
 }
 
-fn checkTableBulletList(arena: std.mem.Allocator, line: []const u8, line_no: usize) !?Warning {
-    const trimmed = std.mem.trim(u8, line, " \t\r");
-    var inner = trimmed;
-    if (std.mem.startsWith(u8, inner, "|")) inner = inner[1..];
-    if (std.mem.endsWith(u8, inner, "|")) inner = inner[0 .. inner.len - 1];
-
-    var offending = false;
-    var rebuilt: std.ArrayList(u8) = .empty;
-    try rebuilt.appendSlice(arena, "| ");
-
-    var it = std.mem.splitScalar(u8, inner, '|');
-    var first = true;
-    while (it.next()) |raw| {
-        if (!first) try rebuilt.appendSlice(arena, " | ");
-        first = false;
-        const cell = std.mem.trim(u8, raw, " \t");
-        if (cell.len >= 2 and (cell[0] == '-' or cell[0] == '*') and std.ascii.isWhitespace(cell[1])) {
-            offending = true;
-            var j: usize = 1;
-            while (j < cell.len and std.ascii.isWhitespace(cell[j])) : (j += 1) {}
-            try rebuilt.appendSlice(arena, "• ");
-            try rebuilt.appendSlice(arena, cell[j..]);
-        } else {
-            try rebuilt.appendSlice(arena, cell);
-        }
-    }
-    try rebuilt.appendSlice(arena, " |");
-    if (!offending) return null;
-
-    const repl = try arena.alloc([]const u8, 1);
-    repl[0] = try rebuilt.toOwnedSlice(arena);
-    return .{
-        .rule = "L002",
-        .severity = .warn,
-        .message = "Table cell starts with \"- \" or \"* \" — rewrite as \"• …\".",
-        .line = line_no,
-        .fix = .{ .start_line = line_no, .end_line = line_no, .replacement = repl },
-    };
+fn isBulletPrefix(cell: []const u8) bool {
+    return cell.len >= 2 and (cell[0] == '-' or cell[0] == '*') and std.ascii.isWhitespace(cell[1]);
 }
 
 fn hasFourSpaceFence(line: []const u8) bool {
@@ -522,4 +556,30 @@ test "lintMarkdown catches L001 L002 L003 L005 L006 and applies fixes cleanly" {
     try std.testing.expect(repo_res.fixed_text != null);
     try std.testing.expect(std.mem.find(u8, repo_res.fixed_text.?, "services/api/v1") != null or
         std.mem.find(u8, repo_res.fixed_text.?, "[#42]") != null);
+}
+
+test "lintMarkdown applies 500 fixes across 64 KiB document in linear time" {
+    const gpa = std.testing.allocator;
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(gpa);
+
+    // 250 table blocks with L001/L002 fixes + 250 L006 setext-rule fixes = 500 fixes (~64+ KiB).
+    for (0..250) |_| {
+        try doc.appendSlice(gpa, "| Col A | Col B |\n| --- | --- |\n| 1. Step | - detail |\n| Clean cell | Clean cell |\nParagraph text padding to push document past 64 KiB cleanly.\n---\n\n");
+    }
+    while (doc.items.len < 64 * 1024) {
+        try doc.appendSlice(gpa, "Clean filler paragraph line without any markdown issues at all.\n");
+    }
+
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const res = try lintMarkdown(arena, doc.items, true);
+    try std.testing.expectEqual(@as(usize, 500), res.fixed_count);
+    try std.testing.expectEqual(@as(usize, 0), res.warnings.len);
+    try std.testing.expect(res.fixed_text != null);
+    try std.testing.expect(std.mem.find(u8, res.fixed_text.?, "| Row 1 — Step | • detail |") != null);
+    try std.testing.expect(std.mem.find(u8, res.fixed_text.?, "cleanly.\n\n---") != null);
+    try std.testing.expect(std.mem.find(u8, res.fixed_text.?, "| 1. Step |") == null);
 }

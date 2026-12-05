@@ -9,8 +9,8 @@
 
 One `std`-only Zig Sans-IO core compiles to:
 
-1. **`lebop`** — a single **~1.06 MiB** static native binary (~3 ms cold start, ~2.2 MiB RSS) serving both the agent-first CLI and stdio MCP server (`compact` 3 / `core` 17 / `full` 104 tools — **100% drop-in `v0.1.1` 103-tool parity** + `list_users`), with optional `--remote <url>` routing to Cloudflare.
-2. **`lebop.wasm`** — a **~384 KiB** raw / **~144 KiB** gzip (`wasm-opt -Oz`) `wasm32-freestanding` module embedded in [`cloudflare/`](cloudflare/) (`LebopWorkspaceDO`) for Streamable HTTP MCP, Linear webhooks, hot DO SQLite mirror, atomic issue leases, and global rate-limit governance.
+1. **`lebop`** — a single **~925 KiB** static native binary (~2.1 ms cold start, ~2.0 MiB RSS) serving both the agent-first CLI and stdio MCP server (`compact` 3 / `core` 17 / `full` 104 tools — **100% drop-in `v0.1.1` 103-tool parity** + `list_users`), with optional `--remote <url>` routing to Cloudflare.
+2. **`lebop.wasm`** — a **~294 KiB** raw / **~111 KiB** gzip (`wasm-opt -Oz`, 256 KiB initial linear memory) `wasm32-freestanding` module embedded in [`cloudflare/`](cloudflare/) (`LebopWorkspaceDO`) for Streamable HTTP MCP, Linear webhooks, hot DO SQLite mirror, atomic issue leases, and global rate-limit governance.
 
 Auth uses a Linear **Personal API Key** (Settings → API in Linear). Machine output (`schema_version: 2`, TOON default for tabular payloads / compact JSON for flat payloads) is the default for agents.
 

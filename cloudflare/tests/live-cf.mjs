@@ -11,31 +11,14 @@
  *  7. Native Zig CLI `--remote https://<worker>/rpc` round-trip!
  */
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { loadDotEnv } from "../scripts_util.mjs";
 
 const rootDir = resolve(import.meta.dir, "../..");
 const binPath = resolve(rootDir, "zig-out/bin/lebop");
 
 function assert(cond, msg) {
   if (!cond) throw new Error(`Live CF E2E failed: ${msg}`);
-}
-
-function loadDotEnv(filePath) {
-  const env = {};
-  for (const raw of readFileSync(filePath, "utf8").split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-    const eq = line.indexOf("=");
-    if (eq <= 0) continue;
-    const k = line.slice(0, eq).trim();
-    let v = line.slice(eq + 1).trim();
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-      v = v.slice(1, -1);
-    }
-    env[k] = v;
-  }
-  return env;
 }
 
 const dotEnv = loadDotEnv(resolve(rootDir, ".env.local"));

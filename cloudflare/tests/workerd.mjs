@@ -1,14 +1,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { loadDotEnv } from "../scripts_util.mjs";
+import { LebopSqliteMirror } from "../src/sqlite_mirror.ts";
 
 const cfDir = resolve(import.meta.dir, "..");
 const rootDir = resolve(cfDir, "..");
@@ -22,17 +18,69 @@ function assert(cond, msg) {
   if (!cond) throw new Error(`workerd E2E assertion failed: ${msg}`);
 }
 
-function readEnvLocal() {
-  const p = resolve(rootDir, ".env.local");
-  if (!existsSync(p)) return {};
-  const map = {};
-  for (const raw of readFileSync(p, "utf8").split("\n")) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-    const eq = line.indexOf("=");
-    if (eq !== -1) map[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
-  }
-  return map;
+// 0. Fast SQLite unit assertions for LebopSqliteMirror (indexed getIssue, consumeSelfEcho, kv_cache, single-query stats)
+{
+  const { Database } = await import("bun:sqlite");
+  const db = new Database(":memory:");
+  let writeCount = 0;
+  const sqlAdapter = {
+    exec(query, ...bindings) {
+      if (bindings.length === 0 && query.includes("CREATE TABLE")) {
+        db.exec(query);
+        return { toArray: () => [] };
+      }
+      if (query.trim().toUpperCase().startsWith("SELECT")) {
+        return { toArray: () => db.query(query).all(...bindings) };
+      }
+      writeCount += 1;
+      db.query(query).run(...bindings);
+      return { toArray: () => [] };
+    },
+  };
+  const mirror = new LebopSqliteMirror(sqlAdapter, "lebop_");
+  const uuid1 = "11111111-1111-1111-1111-111111111111";
+  mirror.upsertEntity({
+    kind: "issue",
+    id: uuid1,
+    identifier: "leb-1",
+    team_key: "leb",
+    updated_at: "2026-12-04T12:00:00Z",
+    json_payload: JSON.stringify({
+      metadata: { identifier: "LEB-1", title: "Case-insensitive index test" },
+      description: "Body",
+    }),
+  });
+  const byLower = mirror.getIssue("leb-1");
+  assert(byLower?.metadata?.identifier === "LEB-1", "leb-1 must resolve LEB-1 via indexed lookup");
+  assert(mirror.getIssue(uuid1)?.metadata?.identifier === "LEB-1", "UUID PK lookup must resolve LEB-1");
+  assert(mirror.resolveIssueUuid("leb-1") === uuid1, "resolveIssueUuid must find UUID for leb-1");
+
+  const writesBeforeMiss = writeCount;
+  assert(mirror.consumeSelfEcho("missing-fingerprint", 5_000) === false, "consumeSelfEcho miss must return false");
+  assert(writeCount === writesBeforeMiss, "consumeSelfEcho miss must perform zero write queries");
+
+  mirror.recordMutationFingerprint(uuid1, "matched-fp", 60_000, 5_000);
+  assert(mirror.consumeSelfEcho("matched-fp", 6_000) === true, "consumeSelfEcho must suppress matching fingerprint");
+  assert(mirror.consumeSelfEcho("matched-fp", 6_000) === false, "consumeSelfEcho must consume fingerprint once");
+
+  mirror.setCache("ws:projects.list:{}", "projects", { projects: [] }, 300_000, 10_000);
+  assert(mirror.getCache("ws:projects.list:{}", 20_000) !== null, "metadata cache must hit before expiry");
+  mirror.invalidateCacheTag("projects");
+  assert(mirror.getCache("ws:projects.list:{}", 20_000) === null, "invalidateCacheTag must evict tagged cache");
+
+  const st = mirror.stats();
+  assert(
+    typeof st.entities === "number" &&
+      st.entities === 1 &&
+      typeof st.active_leases === "number" &&
+      st.active_leases === 0 &&
+      typeof st.events === "number" &&
+      st.events === 0 &&
+      typeof st.pending_reviews === "number" &&
+      st.pending_reviews === 0,
+    `stats() shape mismatch: ${JSON.stringify(st)}`,
+  );
+  db.close();
 }
 
 // 1. Copy compiled WASM into cloudflare/wasm/lebop.wasm for Wrangler bundling.
@@ -40,7 +88,7 @@ mkdirSync(wasmDestDir, { recursive: true });
 copyFileSync(existsSync(optWasmSrc) ? optWasmSrc : rawWasmSrc, wasmDest);
 
 // 2. Write ephemeral gitignored .dev.vars with sandbox Linear token + local random test secrets.
-const envLocal = readEnvLocal();
+const envLocal = loadDotEnv(resolve(rootDir, ".env.local"));
 const linearKey =
   process.env.LINEAR_API_KEY ||
   process.env.LEBOP_SANDBOX_TOKEN ||
@@ -60,10 +108,20 @@ writeFileSync(
 
 const port = 8791;
 const baseUrl = `http://127.0.0.1:${port}`;
+const persistDir = resolve(tmpdir(), `lebop-workerd-test-${randomBytes(6).toString("hex")}`);
 const wranglerBin = resolve(cfDir, "node_modules/.bin/wrangler");
 const child = spawn(
   wranglerBin,
-  ["dev", "--port", String(port), "--ip", "127.0.0.1", "--show-interactive-dev-session=false"],
+  [
+    "dev",
+    "--port",
+    String(port),
+    "--ip",
+    "127.0.0.1",
+    "--persist-to",
+    persistDir,
+    "--show-interactive-dev-session=false",
+  ],
   {
     cwd: cfDir,
     stdio: ["ignore", "pipe", "pipe"],
@@ -96,6 +154,44 @@ async function waitForHealth(timeoutMs = 25_000) {
   throw new Error(`wrangler dev did not become healthy within ${timeoutMs}ms:\n${logs}`);
 }
 
+async function sendSignedWebhook(payloadObj, eventHeader, deliveryId) {
+  const raw = JSON.stringify(payloadObj);
+  const sig = createHmac("sha256", localWebhookSecret).update(raw).digest("hex");
+  const res = await fetch(`${baseUrl}/webhooks/linear`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Linear-Signature": sig,
+      "Linear-Event": eventHeader,
+      "Linear-Delivery": deliveryId,
+    },
+    body: raw,
+  });
+  return { status: res.status, json: await res.json() };
+}
+
+async function rpcCall(op, args = {}) {
+  const res = await fetch(`${baseUrl}/rpc`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${localRemoteToken}` },
+    body: JSON.stringify({ op, arguments: args }),
+  });
+  return { status: res.status, json: await res.json() };
+}
+
+async function mcpCall(payload, extraHeaders = {}) {
+  const res = await fetch(`${baseUrl}/mcp`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${localRemoteToken}`,
+      ...extraHeaders,
+    },
+    body: JSON.stringify(payload),
+  });
+  return { status: res.status, json: await res.json() };
+}
+
 try {
   const health = await waitForHealth();
   assert(
@@ -112,16 +208,22 @@ try {
   assert(unauthMcp.status === 401, `expected 401 on unauth /mcp, got ${unauthMcp.status}`);
 
   // B. Webhook HMAC-SHA256 verification (invalid -> 401, valid -> 200 + updates DO SQLite mirror!)
+  const longDesc =
+    "Synced directly into Durable Object SQLite via HMAC-verified Zig WASM.\n" +
+    "Line 2 with extra details for max_bytes truncation testing.\n" +
+    "Line 3 padding to ensure length exceeds 64 bytes cleanly.";
   const webhookPayload = JSON.stringify({
     action: "update",
     type: "Issue",
     webhookTimestamp: Date.now(),
     actor: { id: "human-1" },
     data: {
-      id: "wh-uuid-1",
+      id: "99999999-9999-4999-8999-999999999999",
       identifier: "LEB-9999",
       title: "Webhook-synced DO Mirror Issue",
-      description: "Synced directly into Durable Object SQLite via HMAC-verified Zig WASM",
+      description: longDesc,
+      priority: 2,
+      state: { id: "st-1", name: "Todo", type: "unstarted" },
       updatedAt: new Date().toISOString(),
       team: { key: team },
     },
@@ -150,77 +252,268 @@ try {
   assert(okHookResp.status === 200, `expected 200 on valid webhook, got ${okHookResp.status}`);
   const okHookJson = await okHookResp.json();
   assert(
-    okHookJson.ok === true && okHookJson.verified === true && okHookJson.identifier === "LEB-9999",
+    okHookJson.ok === true &&
+      okHookJson.verified === true &&
+      okHookJson.identifier === "LEB-9999" &&
+      !okHookJson.suppressed_echo,
     `unexpected webhook result: ${JSON.stringify(okHookJson)}`,
   );
 
-  // C. Verify hot DO SQLite mirror read (<5ms, zero Linear network call!) for LEB-9999
+  // Populate a second mirrored issue (LEB-9998) for batched mirror lookup tests
+  const hook2 = await sendSignedWebhook(
+    {
+      action: "update",
+      type: "Issue",
+      webhookTimestamp: Date.now(),
+      actor: { id: "human-1" },
+      data: {
+        id: "88888888-8888-4888-8888-888888888888",
+        identifier: "LEB-9998",
+        title: "Second Webhook-synced DO Mirror Issue",
+        description: "Short body for batch test",
+        priority: 3,
+        state: { id: "st-2", name: "In Progress", type: "started" },
+        updatedAt: new Date().toISOString(),
+        team: { key: team },
+      },
+    },
+    "Issue",
+    "deliv-workerd-2",
+  );
+  assert(hook2.status === 200 && hook2.json.verified === true, "second webhook failed");
+
+  // C. Verify hot DO SQLite mirror reads (<5ms, zero Linear network call!):
+  //    - standard lookup, case-insensitive lookup (`leb-9999`), fields projection, max_bytes cap,
+  //      full_content override, batched `identifiers[]`, and `workspace.fetch /issues/leb-9999`!
   const tMirror0 = performance.now();
-  const mirrorResp = await fetch(`${baseUrl}/rpc`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${localRemoteToken}` },
-    body: JSON.stringify({ op: "issues.get", arguments: { identifier: "LEB-9999" } }),
-  });
+  const mirrorResp = await rpcCall("issues.get", { identifier: "LEB-9999" });
   const mirrorMs = Number((performance.now() - tMirror0).toFixed(2));
   assert(mirrorResp.status === 200, `mirror read failed: ${mirrorResp.status}`);
-  const mirrorJson = await mirrorResp.json();
   assert(
-    mirrorJson.source === "do_sqlite_mirror" &&
-      mirrorJson.issue?.metadata?.identifier === "LEB-9999",
-    `expected do_sqlite_mirror hit, got ${JSON.stringify(mirrorJson)}`,
+    mirrorResp.json.source === "do_sqlite_mirror" &&
+      mirrorResp.json.issue?.metadata?.identifier === "LEB-9999",
+    `expected do_sqlite_mirror hit, got ${JSON.stringify(mirrorResp.json)}`,
   );
 
-  // D. Live Streamable HTTP MCP through workerd -> lebop.wasm -> Linear API!
-  const mcpInit = await fetch(`${baseUrl}/mcp`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${localRemoteToken}` },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { protocolVersion: "2024-11-05" },
-    }),
+  // C1. Case-insensitive indexed lookup (`leb-9999` -> `LEB-9999`)
+  const lowerResp = await rpcCall("issues.get", { identifier: "leb-9999" });
+  assert(
+    lowerResp.status === 200 &&
+      lowerResp.json.source === "do_sqlite_mirror" &&
+      lowerResp.json.issue?.metadata?.identifier === "LEB-9999",
+    `case-insensitive mirror hit failed: ${JSON.stringify(lowerResp.json)}`,
+  );
+
+  // C2. `fields` projection from DO SQLite mirror
+  const projResp = await rpcCall("issues.get", {
+    identifier: "leb-9999",
+    fields: "identifier,title,state,priority",
+  });
+  assert(
+    projResp.status === 200 &&
+      projResp.json.source === "do_sqlite_mirror" &&
+      projResp.json.issue?.identifier === "LEB-9999" &&
+      projResp.json.issue?.priority === 2 &&
+      projResp.json.issue?.state === "Todo" &&
+      projResp.json.issue?.metadata === undefined &&
+      projResp.json.issue?.description === undefined,
+    `mirror fields projection mismatch: ${JSON.stringify(projResp.json)}`,
+  );
+
+  // C3. `max_bytes` truncation cap & `full_content: true` override on mirror hit (plus `lebop_call` compact unwrap!)
+  const truncResp = await rpcCall("issues.get", { identifier: "LEB-9999", max_bytes: 40 });
+  assert(
+    truncResp.status === 200 &&
+      truncResp.json.source === "do_sqlite_mirror" &&
+      truncResp.json.content?.description_truncated === true &&
+      truncResp.json.content?.description_original_bytes === Buffer.byteLength(longDesc, "utf8") &&
+      Buffer.byteLength(truncResp.json.issue?.description ?? "", "utf8") <= 40,
+    `mirror max_bytes truncation failed: ${JSON.stringify(truncResp.json)}`,
+  );
+
+  const fullResp = await rpcCall("issues.get", {
+    identifier: "LEB-9999",
+    max_bytes: 40,
+    full_content: true,
+  });
+  assert(
+    fullResp.status === 200 &&
+      fullResp.json.source === "do_sqlite_mirror" &&
+      fullResp.json.content?.description_truncated === false &&
+      fullResp.json.issue?.description === longDesc,
+    `mirror full_content override failed: ${JSON.stringify(fullResp.json)}`,
+  );
+
+  // C3b. Compact `lebop_call` unwraps cleanly into DO SQLite mirror hot path
+  const compactMirrorResp = await rpcCall("lebop_call", {
+    op: "issues.get",
+    arguments: { identifier: "LEB-9999" },
+  });
+  assert(
+    compactMirrorResp.status === 200 &&
+      compactMirrorResp.json.source === "do_sqlite_mirror" &&
+      compactMirrorResp.json.issue?.metadata?.identifier === "LEB-9999",
+    `compact lebop_call mirror unwrap failed: ${JSON.stringify(compactMirrorResp.json)}`,
+  );
+
+  // C4. Batched `identifiers[]` mirror hit
+  const batchMirrorResp = await rpcCall("issues.get", {
+    identifiers: ["leb-9999", "leb-9998"],
+    fields: "identifier,title,state,priority",
+  });
+  assert(
+    batchMirrorResp.status === 200 &&
+      batchMirrorResp.json.source === "do_sqlite_mirror" &&
+      batchMirrorResp.json.count === 2 &&
+      batchMirrorResp.json.issues?.[0]?.identifier === "LEB-9999" &&
+      batchMirrorResp.json.issues?.[1]?.identifier === "LEB-9998",
+    `batched mirror hit failed: ${JSON.stringify(batchMirrorResp.json)}`,
+  );
+
+  // C5. `workspace.fetch` mirror hit for `/issues/leb-9999`
+  const fetchMirrorResp = await rpcCall("workspace.fetch", { path: "/issues/leb-9999" });
+  assert(
+    fetchMirrorResp.status === 200 &&
+      fetchMirrorResp.json.source === "do_sqlite_mirror" &&
+      fetchMirrorResp.json.kind === "issue" &&
+      fetchMirrorResp.json.identifier === "LEB-9999",
+    `workspace.fetch mirror hit failed: ${JSON.stringify(fetchMirrorResp.json)}`,
+  );
+
+  // C6. `fresh: true` bypasses DO SQLite mirror (LEB-9999 is synthetic -> hits Linear -> not_found)
+  const freshBypassResp = await rpcCall("issues.get", {
+    identifier: "LEB-9999",
+    fresh: true,
+  });
+  assert(
+    freshBypassResp.json.source !== "do_sqlite_mirror" &&
+      freshBypassResp.json.error?.code === "not_found",
+    `expected fresh:true to bypass mirror and hit live Linear, got ${JSON.stringify(freshBypassResp.json)}`,
+  );
+
+  // D. Live Streamable HTTP MCP through workerd -> lebop.wasm -> Linear API + Metadata TTL cache!
+  const mcpInit = await mcpCall({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2024-11-05" },
   });
   assert(mcpInit.status === 200, "MCP init failed");
-  const mcpInitJson = await mcpInit.json();
-  assert(mcpInitJson.result.serverInfo.name === "lebop", "MCP serverInfo mismatch");
-
-  const mcpTeams = await fetch(`${baseUrl}/mcp`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${localRemoteToken}` },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/call",
-      params: { name: "list_teams", arguments: {} },
-    }),
-  });
-  const mcpTeamsJson = await mcpTeams.json();
-  const teamsPayload = JSON.parse(mcpTeamsJson.result.content[0].text);
   assert(
-    !mcpTeamsJson.result.isError && teamsPayload.teams.length > 0,
-    `workerd live MCP list_teams failed: ${JSON.stringify(mcpTeamsJson)}`,
+    mcpInit.json.result.serverInfo.name === "lebop" &&
+      typeof mcpInit.json.result.serverInfo.version === "string" &&
+      mcpInit.json.result.serverInfo.version.length > 0,
+    `MCP serverInfo mismatch: ${JSON.stringify(mcpInit.json)}`,
+  );
+
+  // D1. Metadata TTL cache: 1st list_teams is live, 2nd is do_sqlite_cache, fresh:true bypasses cache!
+  const mcpTeams1 = await mcpCall({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "list_teams", arguments: {} },
+  });
+  const teamsPayload1 = JSON.parse(mcpTeams1.json.result.content[0].text);
+  assert(
+    !mcpTeams1.json.result.isError &&
+      teamsPayload1.teams.length > 0 &&
+      teamsPayload1.source !== "do_sqlite_cache",
+    `workerd live MCP list_teams failed: ${JSON.stringify(mcpTeams1.json)}`,
+  );
+
+  const mcpTeams2 = await mcpCall({
+    jsonrpc: "2.0",
+    id: 20,
+    method: "tools/call",
+    params: { name: "list_teams", arguments: {} },
+  });
+  const teamsPayload2 = JSON.parse(mcpTeams2.json.result.content[0].text);
+  assert(
+    !mcpTeams2.json.result.isError &&
+      teamsPayload2.source === "do_sqlite_cache" &&
+      teamsPayload2.teams.length === teamsPayload1.teams.length,
+    `expected list_teams metadata cache hit, got ${JSON.stringify(teamsPayload2)}`,
+  );
+
+  const mcpTeamsFresh = await rpcCall("teams.list", { fresh: true });
+  assert(
+    mcpTeamsFresh.status === 200 &&
+      mcpTeamsFresh.json.source !== "do_sqlite_cache" &&
+      Array.isArray(mcpTeamsFresh.json.teams) &&
+      mcpTeamsFresh.json.teams.length > 0,
+    `expected fresh:true on teams.list to bypass metadata cache, got ${JSON.stringify(mcpTeamsFresh.json)}`,
+  );
+
+  // D2. Metadata TTL cache webhook invalidation (`list_projects` -> cache hit -> Project webhook -> live miss!)
+  const proj1 = await rpcCall("projects.list", { team });
+  assert(
+    proj1.status === 200 && proj1.json.source !== "do_sqlite_cache",
+    `1st projects.list failed: ${JSON.stringify(proj1.json)}`,
+  );
+  const proj2 = await rpcCall("projects.list", { team });
+  assert(
+    proj2.status === 200 && proj2.json.source === "do_sqlite_cache",
+    `2nd projects.list expected cache hit, got ${JSON.stringify(proj2.json)}`,
+  );
+  const projWebhook = await sendSignedWebhook(
+    {
+      action: "update",
+      type: "Project",
+      webhookTimestamp: Date.now(),
+      actor: { id: "human-1" },
+      data: {
+        id: "77777777-7777-4777-8777-777777777777",
+        name: "Webhook Invalidated Project",
+        updatedAt: new Date().toISOString(),
+      },
+    },
+    "Project",
+    "deliv-workerd-proj-1",
+  );
+  assert(projWebhook.status === 200 && projWebhook.json.verified === true, "project webhook failed");
+
+  const proj3 = await rpcCall("projects.list", { team });
+  assert(
+    proj3.status === 200 && proj3.json.source !== "do_sqlite_cache",
+    `expected Project webhook to invalidate projects metadata cache, got ${JSON.stringify(proj3.json)}`,
+  );
+
+  // D3. Parallel read-only JSON-RPC batch (preserves exact order)
+  const batchRpc = await mcpCall([
+    { jsonrpc: "2.0", id: 30, method: "ping" },
+    { jsonrpc: "2.0", id: 31, method: "tools/list", params: { profile: "compact" } },
+    {
+      jsonrpc: "2.0",
+      id: 32,
+      method: "tools/call",
+      params: { name: "get_issue", arguments: { identifier: "leb-9999" } },
+    },
+  ]);
+  assert(
+    batchRpc.status === 200 &&
+      Array.isArray(batchRpc.json) &&
+      batchRpc.json.length === 3 &&
+      batchRpc.json[0].id === 30 &&
+      batchRpc.json[1].id === 31 &&
+      batchRpc.json[1].result.tools.length === 3 &&
+      batchRpc.json[2].id === 32 &&
+      JSON.parse(batchRpc.json[2].result.content[0].text).source === "do_sqlite_mirror",
+    `parallel read-only batch failed: ${JSON.stringify(batchRpc.json)}`,
   );
 
   // E. Enforce X-Lebop-Mode: read_only header on Streamable HTTP MCP
-  const mcpRo = await fetch(`${baseUrl}/mcp`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${localRemoteToken}`,
-      "X-Lebop-Mode": "read_only",
-    },
-    body: JSON.stringify({
+  const mcpRo = await mcpCall(
+    {
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
       params: { name: "update_issue", arguments: { identifier: "LEB-1", title: "blocked" } },
-    }),
-  });
-  const mcpRoJson = await mcpRo.json();
-  const mcpRoPayload = JSON.parse(mcpRoJson.result.content[0].text);
+    },
+    { "X-Lebop-Mode": "read_only" },
+  );
+  const mcpRoPayload = JSON.parse(mcpRo.json.result.content[0].text);
   assert(
-    mcpRoJson.result.isError === true && mcpRoPayload.error.code === "permission_error",
+    mcpRo.json.result.isError === true && mcpRoPayload.error.code === "permission_error",
     "read_only MCP guard failed",
   );
 
@@ -265,7 +558,17 @@ try {
     `expected mirror hit from native --remote CLI, got ${remoteCliMirror.stdout}`,
   );
 
+  // G. Single-query DO stats() shape verification
   const finalHealth = await (await fetch(`${baseUrl}/health`)).json();
+  assert(
+    typeof finalHealth.stats?.entities === "number" &&
+      finalHealth.stats.entities >= 2 &&
+      typeof finalHealth.stats?.active_leases === "number" &&
+      typeof finalHealth.stats?.events === "number" &&
+      finalHealth.stats.events >= 3 &&
+      typeof finalHealth.stats?.pending_reviews === "number",
+    `unexpected finalHealth.stats shape: ${JSON.stringify(finalHealth.stats)}`,
+  );
 
   console.log(
     JSON.stringify(
@@ -274,7 +577,13 @@ try {
         workerd_do_healthy: true,
         webhook_hmac_verified: true,
         do_sqlite_mirror_read_ms: mirrorMs,
-        workerd_live_mcp_teams: teamsPayload.teams.length,
+        case_insensitive_mirror_verified: true,
+        mirror_fields_and_max_bytes_verified: true,
+        mirror_batch_and_workspace_fetch_verified: true,
+        fresh_bypass_verified: true,
+        metadata_cache_and_webhook_invalidation_verified: true,
+        parallel_readonly_batch_verified: true,
+        workerd_live_mcp_teams: teamsPayload1.teams.length,
         read_only_policy_enforced: true,
         native_cli_remote_roundtrip_passed: true,
         do_stats: finalHealth.stats,
@@ -287,6 +596,11 @@ try {
   child.kill("SIGTERM");
   try {
     unlinkSync(devVarsPath);
+  } catch {
+    // ignore
+  }
+  try {
+    rmSync(persistDir, { recursive: true, force: true });
   } catch {
     // ignore
   }

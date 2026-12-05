@@ -69,7 +69,11 @@ fn myersMid(
     var found_d: ?usize = null;
     var d: usize = 0;
     outer: while (d <= max_d_u) : (d += 1) {
-        const snap = try arena.dupe(isize, v);
+        // Snapshot only the active diagonal window [-d..d] instead of the entire v buffer.
+        const snap: []isize = if (d == 0)
+            &.{}
+        else
+            try arena.dupe(isize, v[max_d_u - d .. max_d_u + d + 1]);
         try trace.append(arena, snap);
 
         const di: isize = @intCast(d);
@@ -102,7 +106,7 @@ fn myersMid(
         return fallback.toOwnedSlice(arena);
     }
 
-    // Backtrack shortest edit script.
+    // Backtrack shortest edit script using windowed trace snapshots (index diag -> diag + di).
     var rev: std.ArrayList(Edit) = .empty;
     var x: isize = n;
     var y: isize = m;
@@ -111,12 +115,12 @@ fn myersMid(
         const prev_v = trace.items[step_d];
         const k = x - y;
         const di: isize = @intCast(step_d);
-        const prev_k: isize = if (k == -di or (k != di and prev_v[@intCast(k - 1 + offset)] < prev_v[@intCast(k + 1 + offset)]))
+        const prev_k: isize = if (k == -di or (k != di and prev_v[@intCast(k - 1 + di)] < prev_v[@intCast(k + 1 + di)]))
             k + 1
         else
             k - 1;
 
-        const prev_x = prev_v[@intCast(prev_k + offset)];
+        const prev_x = prev_v[@intCast(prev_k + di)];
         const prev_y = prev_x - prev_k;
 
         while (x > prev_x and y > prev_y) {
@@ -298,4 +302,71 @@ test "createUnifiedPatch produces standard unified diff hunks" {
 
     // Identical inputs return null.
     try std.testing.expect((try createUnifiedPatch(arena, "a", "b", old_md, old_md, null, null, 3)) == null);
+}
+
+test "diffLines and createUnifiedPatch handle 500-line document with 100 edits accurately" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    var old_buf: std.ArrayList(u8) = .empty;
+    var new_buf: std.ArrayList(u8) = .empty;
+    for (0..500) |i| {
+        const orig = try std.fmt.allocPrint(arena, "line-{d:0>3}\n", .{i});
+        try old_buf.appendSlice(arena, orig);
+        if (i % 5 == 0) {
+            if (i % 15 == 0) {
+                // Delete every 15th line.
+                continue;
+            } else if (i % 15 == 5) {
+                // Replace line.
+                const repl = try std.fmt.allocPrint(arena, "line-{d:0>3}-edited\n", .{i});
+                try new_buf.appendSlice(arena, repl);
+            } else {
+                // Keep and insert an extra line after.
+                try new_buf.appendSlice(arena, orig);
+                const ins = try std.fmt.allocPrint(arena, "inserted-after-{d:0>3}\n", .{i});
+                try new_buf.appendSlice(arena, ins);
+            }
+        } else {
+            try new_buf.appendSlice(arena, orig);
+        }
+    }
+
+    const old_lines = try splitLines(arena, old_buf.items);
+    const new_lines = try splitLines(arena, new_buf.items);
+    const edits = try diffLines(arena, old_lines, new_lines);
+
+    // Reconstruct both old and new sequences from the edit script to prove exactness.
+    var recon_old: std.ArrayList([]const u8) = .empty;
+    var recon_new: std.ArrayList([]const u8) = .empty;
+    var non_equal: usize = 0;
+    for (edits) |e| {
+        switch (e.kind) {
+            .equal => {
+                try recon_old.append(arena, e.line);
+                try recon_new.append(arena, e.line);
+            },
+            .delete => {
+                try recon_old.append(arena, e.line);
+                non_equal += 1;
+            },
+            .insert => {
+                try recon_new.append(arena, e.line);
+                non_equal += 1;
+            },
+        }
+    }
+    try std.testing.expectEqual(old_lines.len, recon_old.items.len);
+    for (old_lines, recon_old.items) |a, b| try std.testing.expectEqualStrings(a, b);
+    try std.testing.expectEqual(new_lines.len, recon_new.items.len);
+    for (new_lines, recon_new.items) |a, b| try std.testing.expectEqualStrings(a, b);
+    // 34 deletes + 33 replacements (66 ops) + 33 inserts = 133 edit ops.
+    try std.testing.expectEqual(@as(usize, 133), non_equal);
+
+    const patch = (try createUnifiedPatch(arena, "a/doc.md", "b/doc.md", old_buf.items, new_buf.items, null, null, 2)).?;
+    try std.testing.expect(std.mem.find(u8, patch, "-line-000\n") != null);
+    try std.testing.expect(std.mem.find(u8, patch, "+line-005-edited\n") != null);
+    try std.testing.expect(std.mem.find(u8, patch, "+inserted-after-010\n") != null);
+    try std.testing.expect(std.mem.find(u8, patch, "@@ ") != null);
 }

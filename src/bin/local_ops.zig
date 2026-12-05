@@ -2,6 +2,30 @@ const std = @import("std");
 const core = @import("lebop_core");
 const native = @import("lebop_native");
 
+const ju = core.json_util;
+
+/// Fast O(1) predicate identifying operations handled locally on native hosts by `tryHandleLocalOp`.
+pub fn isLocalOp(id: core.ops.OpId) bool {
+    return switch (id) {
+        .auth_list_workspaces,
+        .auth_set_default_workspace,
+        .config_set_workspace_default_team,
+        .lint_files,
+        .plan_validate,
+        .plan_lint,
+        .plan_diff,
+        .plan_pull,
+        .plan_apply,
+        .pull_project,
+        .cache_diff_issue,
+        .cache_diff_project,
+        .cache_gc,
+        .cache_push,
+        => true,
+        else => false,
+    };
+}
+
 /// Shared native host executor for local-FS, auth, config, plan, cache, diff, and lint ops.
 /// Used identically by both `cli.zig` and `mcp_stdio.zig` so all 104 MCP tools and CLI verbs
 /// have 100% parity on native hosts while `lebop_core` remains pure Sans-IO for Wasm.
@@ -20,7 +44,7 @@ pub fn tryHandleLocalOp(
     if (read_only and !op_spec.safety.read_only) {
         return .{
             .is_error = true,
-            .payload_json = try gpa.dupe(u8, try errJson(arena, !is_mcp, .permission_error, "operation blocked by read_only policy", null)),
+            .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .permission_error, "operation blocked by read_only policy", null)),
         };
     }
 
@@ -30,52 +54,43 @@ pub fn tryHandleLocalOp(
             return .{ .is_error = false, .payload_json = try gpa.dupe(u8, j) };
         },
         .auth_set_default_workspace => {
-            const slug = getStr(args, "slug") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try errJson(arena, !is_mcp, .invalid_arguments, "slug is required", null)) };
+            const slug = ju.getStr(args, "slug") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .invalid_arguments, "slug is required", null)) };
             const path = native.fs.switchAuthDefaultWorkspace(arena, io, env, slug) catch |err| {
-                return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try errJson(arena, !is_mcp, .not_found, try std.fmt.allocPrint(arena, "cannot switch workspace: {s}", .{@errorName(err)}), null)) };
+                return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .not_found, try ju.concatSlices(arena, &.{ "cannot switch workspace: ", @errorName(err) }), null)) };
             };
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
+            var ow = ju.ObjWriter.init(&jw);
             try jw.beginObject();
-            try jw.objectField("schema_version");
-            try jw.write(core.version.SCHEMA_VERSION);
-            try jw.objectField("switched");
-            try jw.write(true);
-            try jw.objectField("default_workspace");
-            try jw.write(slug);
-            try jw.objectField("path");
-            try jw.write(path);
+            try ow.kvUsize("schema_version", core.version.SCHEMA_VERSION);
+            try ow.kvBool("switched", true);
+            try ow.kvStr("default_workspace", slug);
+            try ow.kvStr("path", path);
             try jw.endObject();
             return .{ .is_error = false, .payload_json = try gpa.dupe(u8, out.written()) };
         },
         .config_set_workspace_default_team => {
-            const ws = getStr(args, "workspace_slug") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try errJson(arena, !is_mcp, .invalid_arguments, "workspace_slug is required", null)) };
-            const tk = getStr(args, "team") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try errJson(arena, !is_mcp, .invalid_arguments, "team is required", null)) };
+            const ws = ju.getStr(args, "workspace_slug") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .invalid_arguments, "workspace_slug is required", null)) };
+            const tk = ju.getStr(args, "team") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .invalid_arguments, "team is required", null)) };
             const cfg_path = try native.fs.patchConfigDefaultTeam(arena, io, env, ws, tk);
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
+            var ow = ju.ObjWriter.init(&jw);
             try jw.beginObject();
-            try jw.objectField("schema_version");
-            try jw.write(core.version.SCHEMA_VERSION);
-            try jw.objectField("updated");
-            try jw.write(true);
-            try jw.objectField("workspace");
-            try jw.write(ws);
-            try jw.objectField("default_team");
-            try jw.write(tk);
-            try jw.objectField("path");
-            try jw.write(cfg_path);
+            try ow.kvUsize("schema_version", core.version.SCHEMA_VERSION);
+            try ow.kvBool("updated", true);
+            try ow.kvStr("workspace", ws);
+            try ow.kvStr("default_team", tk);
+            try ow.kvStr("path", cfg_path);
             try jw.endObject();
             return .{ .is_error = false, .payload_json = try gpa.dupe(u8, out.written()) };
         },
         .lint_files => {
-            const do_fix = getBool(args, "fix") orelse false;
+            const do_fix = ju.getBool(args, "fix") orelse false;
             var paths: std.ArrayList([]const u8) = .empty;
-            if (args.get("paths")) |pv| {
-                if (pv == .array) {
-                    for (pv.array.items) |elem| {
-                        if (elem == .string) try paths.append(arena, elem.string);
-                    }
+            if (ju.getArr(args, "paths")) |items| {
+                for (items) |elem| {
+                    if (elem == .string) try paths.append(arena, elem.string);
                 }
             }
             if (paths.items.len == 0) {
@@ -86,9 +101,9 @@ pub fn tryHandleLocalOp(
             var total_fixed: usize = 0;
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
+            var ow = ju.ObjWriter.init(&jw);
             try jw.beginObject();
-            try jw.objectField("schema_version");
-            try jw.write(core.version.SCHEMA_VERSION);
+            try ow.kvUsize("schema_version", core.version.SCHEMA_VERSION);
             try jw.objectField("files");
             try jw.beginArray();
             for (paths.items) |p| {
@@ -100,110 +115,95 @@ pub fn tryHandleLocalOp(
                 total_warns += lr.warnings.len;
                 total_fixed += lr.fixed_count;
                 try jw.beginObject();
-                try jw.objectField("path");
-                try jw.write(p);
-                try jw.objectField("warning_count");
-                try jw.write(lr.warnings.len);
-                try jw.objectField("fixed_count");
-                try jw.write(lr.fixed_count);
+                try ow.kvStr("path", p);
+                try ow.kvUsize("warning_count", lr.warnings.len);
+                try ow.kvUsize("fixed_count", lr.fixed_count);
                 try jw.endObject();
             }
             try jw.endArray();
-            try jw.objectField("total_warnings");
-            try jw.write(total_warns);
-            try jw.objectField("total_fixed");
-            try jw.write(total_fixed);
+            try ow.kvUsize("total_warnings", total_warns);
+            try ow.kvUsize("total_fixed", total_fixed);
             try jw.endObject();
             return .{ .is_error = false, .payload_json = try gpa.dupe(u8, out.written()) };
         },
         .plan_validate => {
-            const dir = getStr(args, "dir") orelse return null;
+            const dir = ju.getStr(args, "dir") orelse return null;
             const vfiles = native.fs.readPlanDir(arena, io, dir) catch |err| {
-                return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try errJson(arena, !is_mcp, .not_found, try std.fmt.allocPrint(arena, "cannot read plan dir {s}: {s}", .{ dir, @errorName(err) }), null)) };
+                return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .not_found, try ju.concatSlices(arena, &.{ "cannot read plan dir ", dir, ": ", @errorName(err) }), null)) };
             };
             const pv = try core.plan.validatePlan(arena, vfiles);
             const j = try core.ops_workspace.formatPlanValidationJson(arena, pv);
             return .{ .is_error = !pv.valid, .payload_json = try gpa.dupe(u8, j) };
         },
         .plan_lint => {
-            const dir = getStr(args, "dir") orelse return null;
-            const do_fix = getBool(args, "fix") orelse false;
+            const dir = ju.getStr(args, "dir") orelse return null;
+            const do_fix = ju.getBool(args, "fix") orelse false;
             const vfiles = native.fs.readPlanDir(arena, io, dir) catch |err| {
-                return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try errJson(arena, !is_mcp, .not_found, try std.fmt.allocPrint(arena, "cannot read plan dir {s}: {s}", .{ dir, @errorName(err) }), null)) };
+                return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .not_found, try ju.concatSlices(arena, &.{ "cannot read plan dir ", dir, ": ", @errorName(err) }), null)) };
             };
             var total_warns: usize = 0;
             var total_fixed: usize = 0;
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
+            var ow = ju.ObjWriter.init(&jw);
             try jw.beginObject();
-            try jw.objectField("schema_version");
-            try jw.write(core.version.SCHEMA_VERSION);
-            try jw.objectField("dir");
-            try jw.write(dir);
+            try ow.kvUsize("schema_version", core.version.SCHEMA_VERSION);
+            try ow.kvStr("dir", dir);
             try jw.objectField("results");
             try jw.beginArray();
             for (vfiles) |vf| {
                 const lr = try core.lint.lintMarkdown(arena, vf.content, do_fix);
                 if (do_fix and lr.fixed_text != null and lr.fixed_count > 0) {
-                    const fp = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, vf.name });
+                    const fp = try ju.concatSlices(arena, &.{ dir, "/", vf.name });
                     try native.fs.writeFileAtomic(io, fp, lr.fixed_text.?);
                 }
                 total_warns += lr.warnings.len;
                 total_fixed += lr.fixed_count;
                 try jw.beginObject();
-                try jw.objectField("name");
-                try jw.write(vf.name);
-                try jw.objectField("warning_count");
-                try jw.write(lr.warnings.len);
-                try jw.objectField("fixed_count");
-                try jw.write(lr.fixed_count);
+                try ow.kvStr("name", vf.name);
+                try ow.kvUsize("warning_count", lr.warnings.len);
+                try ow.kvUsize("fixed_count", lr.fixed_count);
                 try jw.endObject();
             }
             try jw.endArray();
-            try jw.objectField("total_warnings");
-            try jw.write(total_warns);
-            try jw.objectField("total_fixed");
-            try jw.write(total_fixed);
+            try ow.kvUsize("total_warnings", total_warns);
+            try ow.kvUsize("total_fixed", total_fixed);
             try jw.endObject();
             return .{ .is_error = false, .payload_json = try gpa.dupe(u8, out.written()) };
         },
         .plan_diff => {
-            const dir = getStr(args, "dir") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try errJson(arena, !is_mcp, .invalid_arguments, "dir is required", null)) };
+            const dir = ju.getStr(args, "dir") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .invalid_arguments, "dir is required", null)) };
             const vfiles = try native.fs.readPlanDir(arena, io, dir);
             const pv = try core.plan.validatePlan(arena, vfiles);
+            const desc_map = switch (try fetchRemoteDescriptionsByIds(gpa, arena, driver, auth, pv.issues, is_mcp)) {
+                .ok => |m| m,
+                .err => |e| return e,
+            };
+
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
+            var ow = ju.ObjWriter.init(&jw);
             try jw.beginObject();
-            try jw.objectField("schema_version");
-            try jw.write(core.version.SCHEMA_VERSION);
-            try jw.objectField("dir");
-            try jw.write(dir);
+            try ow.kvUsize("schema_version", core.version.SCHEMA_VERSION);
+            try ow.kvStr("dir", dir);
             try jw.objectField("diffs");
             try jw.beginArray();
             for (pv.issues) |iss| {
                 const lid = iss.linear_id orelse {
                     try jw.beginObject();
-                    try jw.objectField("slug");
-                    try jw.write(iss.slug);
-                    try jw.objectField("status");
-                    try jw.write("uncreated");
+                    try ow.kvStr("slug", iss.slug);
+                    try ow.kvStr("status", "uncreated");
                     try jw.endObject();
                     continue;
                 };
-                const get_args = try std.fmt.allocPrint(arena, "{{\"identifier\":{s},\"full_content\":true,\"include_comments\":false,\"include_relations\":false}}", .{try jsonQuote(arena, lid)});
-                const gr = try runOp(arena, driver, auth, "issues.get", get_args, is_mcp);
-                defer gpa.free(gr.payload_json);
-                const remote_desc = extractIssueDesc(arena, gr.payload_json) orelse "";
+                const key = try normalizeIssueRef(arena, lid);
+                const remote_desc = desc_map.get(key) orelse "";
                 const patch_opt = try core.diff.createUnifiedPatch(arena, "remote", iss.file_name, remote_desc, iss.body, null, null, 3);
                 try jw.beginObject();
-                try jw.objectField("slug");
-                try jw.write(iss.slug);
-                try jw.objectField("linear_id");
-                try jw.write(lid);
-                try jw.objectField("changed");
-                try jw.write(patch_opt != null);
-                try jw.objectField("diff");
-                try jw.write(patch_opt orelse "");
+                try ow.kvStr("slug", iss.slug);
+                try ow.kvStr("linear_id", lid);
+                try ow.kvBool("changed", patch_opt != null);
+                try ow.kvStr("diff", patch_opt orelse "");
                 try jw.endObject();
             }
             try jw.endArray();
@@ -211,44 +211,48 @@ pub fn tryHandleLocalOp(
             return .{ .is_error = false, .payload_json = try gpa.dupe(u8, out.written()) };
         },
         .plan_pull => {
-            const dir = getStr(args, "dir") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try errJson(arena, !is_mcp, .invalid_arguments, "dir is required", null)) };
-            if (!(getBool(args, "confirm") orelse false)) {
-                return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try errJson(arena, !is_mcp, .validation_error, "plan_pull overwrites local files and requires confirm=true", "pass --yes / confirm=true")) };
+            const dir = ju.getStr(args, "dir") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .invalid_arguments, "dir is required", null)) };
+            if (!(ju.getBool(args, "confirm") orelse false)) {
+                return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .validation_error, "plan_pull overwrites local files and requires confirm=true", "pass --yes / confirm=true")) };
             }
             const vfiles = try native.fs.readPlanDir(arena, io, dir);
             const pv = try core.plan.validatePlan(arena, vfiles);
+            const desc_map = switch (try fetchRemoteDescriptionsByIds(gpa, arena, driver, auth, pv.issues, is_mcp)) {
+                .ok => |m| m,
+                .err => |e| return e,
+            };
+
+            // Reuse original contents already loaded in `vfiles` (zero redundant disk reads).
+            var file_contents = std.StringHashMapUnmanaged([]const u8){};
+            for (vfiles) |vf| try file_contents.put(arena, vf.name, vf.content);
+
             var updated: usize = 0;
             for (pv.issues) |iss| {
                 const lid = iss.linear_id orelse continue;
-                const get_args = try std.fmt.allocPrint(arena, "{{\"identifier\":{s},\"full_content\":true,\"include_comments\":false,\"include_relations\":false}}", .{try jsonQuote(arena, lid)});
-                const gr = try runOp(arena, driver, auth, "issues.get", get_args, is_mcp);
-                defer gpa.free(gr.payload_json);
-                if (gr.is_error) continue;
-                const remote_desc = extractIssueDesc(arena, gr.payload_json) orelse "";
-                const fp = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, iss.file_name });
-                const orig = std.Io.Dir.cwd().readFileAlloc(io, fp, arena, .limited(2 * 1024 * 1024)) catch continue;
+                const key = try normalizeIssueRef(arena, lid);
+                const remote_desc = desc_map.get(key) orelse continue;
+                const orig = file_contents.get(iss.file_name) orelse continue;
                 const next = try native.fs.replaceMarkdownBodyPreservingFrontmatter(arena, orig, remote_desc);
+                const fp = try ju.concatSlices(arena, &.{ dir, "/", iss.file_name });
                 try native.fs.writeFileAtomic(io, fp, next);
                 updated += 1;
             }
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
+            var ow = ju.ObjWriter.init(&jw);
             try jw.beginObject();
-            try jw.objectField("schema_version");
-            try jw.write(core.version.SCHEMA_VERSION);
-            try jw.objectField("dir");
-            try jw.write(dir);
-            try jw.objectField("updated_files");
-            try jw.write(updated);
+            try ow.kvUsize("schema_version", core.version.SCHEMA_VERSION);
+            try ow.kvStr("dir", dir);
+            try ow.kvUsize("updated_files", updated);
             try jw.endObject();
             return .{ .is_error = false, .payload_json = try gpa.dupe(u8, out.written()) };
         },
         .plan_apply => {
-            const dir = getStr(args, "dir") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try errJson(arena, !is_mcp, .invalid_arguments, "dir is required", null)) };
-            const dry_run = getBool(args, "dry_run") orelse false;
-            const confirm = getBool(args, "confirm") orelse false;
+            const dir = ju.getStr(args, "dir") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .invalid_arguments, "dir is required", null)) };
+            const dry_run = ju.getBool(args, "dry_run") orelse false;
+            const confirm = ju.getBool(args, "confirm") orelse false;
             if (!dry_run and !confirm) {
-                return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try errJson(arena, !is_mcp, .validation_error, "plan_apply requires confirm=true (or dry_run=true)", "pass --yes / confirm=true or --dry-run")) };
+                return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .validation_error, "plan_apply requires confirm=true (or dry_run=true)", "pass --yes / confirm=true or --dry-run")) };
             }
             const vfiles = try native.fs.readPlanDir(arena, io, dir);
             const validation = try core.plan.validatePlan(arena, vfiles);
@@ -259,33 +263,27 @@ pub fn tryHandleLocalOp(
             if (dry_run) {
                 var out: std.Io.Writer.Allocating = .init(arena);
                 var jw: std.json.Stringify = .{ .writer = &out.writer };
+                var ow = ju.ObjWriter.init(&jw);
                 try jw.beginObject();
-                try jw.objectField("schema_version");
-                try jw.write(core.version.SCHEMA_VERSION);
-                try jw.objectField("dry_run");
-                try jw.write(true);
-                try jw.objectField("project_action");
-                try jw.write(if (validation.project_linear_id == null) "create" else "reuse");
-                try jw.objectField("topo_order");
-                try jw.beginArray();
-                for (validation.topo_order) |s| try jw.write(s);
-                try jw.endArray();
+                try ow.kvUsize("schema_version", core.version.SCHEMA_VERSION);
+                try ow.kvBool("dry_run", true);
+                try ow.kvStr("project_action", if (validation.project_linear_id == null) "create" else "reuse");
+                try ow.kvStrArr("topo_order", validation.topo_order);
                 try jw.endObject();
                 return .{ .is_error = false, .payload_json = try gpa.dupe(u8, out.written()) };
             }
             return try executePlanApply(gpa, arena, io, driver, auth, dir, validation, is_mcp);
         },
         .pull_project => {
-            var aout: std.Io.Writer.Allocating = .init(arena);
-            try std.json.Stringify.value(std.json.Value{ .object = args }, .{}, &aout.writer);
-            const res = try runOp(arena, driver, auth, "pull.project", aout.written(), is_mcp);
+            const args_json = try ju.writeValueAlloc(arena, .{ .object = args }, .{});
+            const res = try runOp(arena, driver, auth, "pull.project", args_json, is_mcp);
             if (!res.is_error) {
                 _ = native.fs.writePullProjectCache(arena, io, env, auth.workspace, res.payload_json) catch 0;
             }
             return res;
         },
         .cache_diff_issue => {
-            const id = getStr(args, "identifier") orelse return null;
+            const id = ju.getStr(args, "identifier") orelse return null;
             var merged: std.json.ObjectMap = .empty;
             var it = args.iterator();
             while (it.next()) |e| try merged.put(arena, e.key_ptr.*, e.value_ptr.*);
@@ -294,12 +292,11 @@ pub fn tryHandleLocalOp(
                     try merged.put(arena, "local_description", .{ .string = ld });
                 }
             }
-            var aout: std.Io.Writer.Allocating = .init(arena);
-            try std.json.Stringify.value(std.json.Value{ .object = merged }, .{}, &aout.writer);
-            return try runOp(arena, driver, auth, "cache.diff_issue", aout.written(), is_mcp);
+            const args_json = try ju.writeValueAlloc(arena, .{ .object = merged }, .{});
+            return try runOp(arena, driver, auth, "cache.diff_issue", args_json, is_mcp);
         },
         .cache_diff_project => {
-            const pid = getStr(args, "project_id") orelse return null;
+            const pid = ju.getStr(args, "project_id") orelse return null;
             var merged: std.json.ObjectMap = .empty;
             var it = args.iterator();
             while (it.next()) |e| try merged.put(arena, e.key_ptr.*, e.value_ptr.*);
@@ -308,26 +305,20 @@ pub fn tryHandleLocalOp(
                     try merged.put(arena, "local_content", .{ .string = lc });
                 }
             }
-            var aout: std.Io.Writer.Allocating = .init(arena);
-            try std.json.Stringify.value(std.json.Value{ .object = merged }, .{}, &aout.writer);
-            return try runOp(arena, driver, auth, "cache.diff_project", aout.written(), is_mcp);
+            const args_json = try ju.writeValueAlloc(arena, .{ .object = merged }, .{});
+            return try runOp(arena, driver, auth, "cache.diff_project", args_json, is_mcp);
         },
         .cache_gc => {
-            const dry_run = getBool(args, "dry_run") orelse false;
+            const dry_run = ju.getBool(args, "dry_run") orelse false;
             const pruned = try native.fs.deleteCleanCacheEntries(arena, io, env, auth.workspace, dry_run);
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
+            var ow = ju.ObjWriter.init(&jw);
             try jw.beginObject();
-            try jw.objectField("schema_version");
-            try jw.write(core.version.SCHEMA_VERSION);
-            try jw.objectField("dry_run");
-            try jw.write(dry_run);
-            try jw.objectField("pruned_count");
-            try jw.write(pruned.len);
-            try jw.objectField("pruned");
-            try jw.beginArray();
-            for (pruned) |p| try jw.write(p);
-            try jw.endArray();
+            try ow.kvUsize("schema_version", core.version.SCHEMA_VERSION);
+            try ow.kvBool("dry_run", dry_run);
+            try ow.kvUsize("pruned_count", pruned.len);
+            try ow.kvStrArr("pruned", pruned);
             try jw.endObject();
             return .{ .is_error = false, .payload_json = try gpa.dupe(u8, out.written()) };
         },
@@ -335,6 +326,123 @@ pub fn tryHandleLocalOp(
             return try executeCachePush(gpa, arena, io, env, driver, auth, args, is_mcp);
         },
         else => return null,
+    }
+}
+
+const RemoteDescFetch = union(enum) {
+    ok: std.StringHashMapUnmanaged([]const u8),
+    err: native.http.SessionOutcome,
+};
+
+/// Batch-fetch remote issue descriptions for all non-null `iss.linear_id` entries in chunks of 50
+/// using `pull.issues` (N RTTs -> ceil(N/50) RTTs). Maps BOTH uppercased identifier and `_server.id` UUID -> description.
+fn fetchRemoteDescriptionsByIds(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    driver: *native.http.NativeDriver,
+    auth: native.fs.ResolvedAuth,
+    issues: []const core.plan.PlanIssue,
+    is_mcp: bool,
+) !RemoteDescFetch {
+    var desc_map = std.StringHashMapUnmanaged([]const u8){};
+    var seen = std.StringHashMapUnmanaged(void){};
+    var ids: std.ArrayList([]const u8) = .empty;
+
+    for (issues) |iss| {
+        const lid = iss.linear_id orelse continue;
+        const norm = try normalizeIssueRef(arena, lid);
+        if (!core.graphql.isSafeIssueIdentifier(norm)) continue;
+        if (seen.contains(norm)) continue;
+        try seen.put(arena, norm, {});
+        try ids.append(arena, norm);
+    }
+
+    var start: usize = 0;
+    while (start < ids.items.len) : (start += 50) {
+        const chunk = ids.items[start..@min(start + 50, ids.items.len)];
+        var aout: std.Io.Writer.Allocating = .init(arena);
+        var aw: std.json.Stringify = .{ .writer = &aout.writer };
+        var aow = ju.ObjWriter.init(&aw);
+        try aw.beginObject();
+        try aow.kvStrArr("identifiers", chunk);
+        try aow.kvBool("include_comments", false);
+        try aow.kvBool("include_relations", false);
+        try aow.kvBool("full_content", true);
+        try aw.endObject();
+
+        const pr = try runOp(arena, driver, auth, "pull.issues", aout.written(), is_mcp);
+        if (pr.is_error) return .{ .err = pr };
+        defer gpa.free(pr.payload_json);
+
+        const parsed = ju.parseValueLeaky(arena, pr.payload_json) catch continue;
+        if (parsed != .object) continue;
+        const pulled_issues = ju.getArr(parsed.object, "issues") orelse continue;
+        for (pulled_issues) |iss_val| {
+            if (iss_val != .object) continue;
+            const desc_owned = try arena.dupe(u8, ju.getStr(iss_val.object, "description") orelse "");
+            if (ju.getPathStr(iss_val, &.{ "metadata", "identifier" })) |ident| {
+                if (ident.len > 0) {
+                    const ident_up = try ju.toUpper(arena, ident);
+                    try desc_map.put(arena, ident_up, desc_owned);
+                }
+            }
+            if (ju.getPathStr(iss_val, &.{ "metadata", "_server", "id" })) |uuid| {
+                if (uuid.len > 0) {
+                    try desc_map.put(arena, try arena.dupe(u8, uuid), desc_owned);
+                }
+            }
+        }
+    }
+
+    return .{ .ok = desc_map };
+}
+
+fn resolveIssueUuidsBatch(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    driver: *native.http.NativeDriver,
+    auth: native.fs.ResolvedAuth,
+    raw_refs: []const []const u8,
+    out_map: *std.StringHashMapUnmanaged([]const u8),
+    is_mcp: bool,
+) !void {
+    var pending: std.ArrayList([]const u8) = .empty;
+    var queued = std.StringHashMapUnmanaged(void){};
+
+    for (raw_refs) |raw| {
+        const norm = try normalizeIssueRef(arena, raw);
+        if (core.graphql.isUuid(norm)) continue;
+        if (!core.graphql.isSafeIssueIdentifier(norm)) continue;
+        if (out_map.contains(norm) or queued.contains(norm)) continue;
+        try queued.put(arena, norm, {});
+        try pending.append(arena, norm);
+    }
+
+    var start: usize = 0;
+    while (start < pending.items.len) : (start += 50) {
+        const chunk = pending.items[start..@min(start + 50, pending.items.len)];
+        var qb: std.Io.Writer.Allocating = .init(arena);
+        try qb.writer.writeAll("query ResolveRefs{");
+        for (chunk, 0..) |ref, j| {
+            try qb.writer.print(" r{d}:issue(id:\"{s}\"){{id}}", .{ j, ref });
+        }
+        try qb.writer.writeByte('}');
+
+        const rres = try runRawGraphqlPartial(arena, driver, auth, qb.written(), null, false, is_mcp);
+        defer gpa.free(rres.payload_json);
+        if (rres.is_error) continue;
+
+        const parsed = ju.parseValueLeaky(arena, rres.payload_json) catch continue;
+        const data_obj = ju.getPathObj(parsed, &.{"data"}) orelse continue;
+        var alias_buf: [16]u8 = undefined;
+        for (chunk, 0..) |ref, j| {
+            const alias = std.fmt.bufPrint(&alias_buf, "r{d}", .{j}) catch continue;
+            if (ju.getObj(data_obj, alias)) |node| {
+                if (ju.getStr(node, "id")) |uid| {
+                    if (uid.len > 0) try out_map.put(arena, ref, try arena.dupe(u8, uid));
+                }
+            }
+        }
     }
 }
 
@@ -355,113 +463,259 @@ fn executePlanApply(
         if (validation.project_name) |proj_name| {
             var p_args: std.Io.Writer.Allocating = .init(arena);
             var pw: std.json.Stringify = .{ .writer = &p_args.writer };
+            var pow = ju.ObjWriter.init(&pw);
             try pw.beginObject();
-            try pw.objectField("team");
-            try pw.write(plan_team);
-            try pw.objectField("name");
-            try pw.write(proj_name);
+            try pow.kvStr("team", plan_team);
+            try pow.kvStr("name", proj_name);
             try pw.endObject();
             const pres = try runOp(arena, driver, auth, "projects.create", p_args.written(), is_mcp);
             defer gpa.free(pres.payload_json);
             if (pres.is_error) return .{ .is_error = true, .payload_json = try gpa.dupe(u8, pres.payload_json) };
-            const pp = try std.json.parseFromSliceLeaky(std.json.Value, arena, pres.payload_json, .{});
-            if (pp == .object) {
-                if (pp.object.get("project")) |pv| {
-                    if (pv == .object) {
-                        if (getStr(pv.object, "id")) |id_s| {
-                            project_id = try arena.dupe(u8, id_s);
-                            const ppath = try std.fmt.allocPrint(arena, "{s}/_project.md", .{plan_dir});
-                            native.fs.upsertFrontmatterLinearId(arena, io, ppath, project_id.?) catch {};
-                        }
-                    }
-                }
+            const pp = try ju.parseValueLeaky(arena, pres.payload_json);
+            if (ju.getPathStr(pp, &.{ "project", "id" })) |id_s| {
+                project_id = try arena.dupe(u8, id_s);
+                const ppath = try ju.concatSlices(arena, &.{ plan_dir, "/_project.md" });
+                native.fs.upsertFrontmatterLinearId(arena, io, ppath, project_id.?) catch {};
             }
         }
     }
 
+    var slug_to_idx = std.StringHashMapUnmanaged(usize){};
+    for (validation.issues, 0..) |iss, idx| {
+        try slug_to_idx.put(arena, iss.slug, idx);
+    }
+
     var slug_to_uuid = std.StringHashMapUnmanaged([]const u8){};
     var slug_to_ident = std.StringHashMapUnmanaged([]const u8){};
+    var slug_to_depth = std.StringHashMapUnmanaged(usize){};
     var created_ids: std.ArrayList([]const u8) = .empty;
+    var ref_to_uuid = std.StringHashMapUnmanaged([]const u8){};
 
+    var max_depth: usize = 0;
+    var uncreated_count: usize = 0;
+    var pre_parent_refs: std.ArrayList([]const u8) = .empty;
+
+    // `validation.topo_order` guarantees every local parent appears before its sub-issues,
+    // so depth levels can be assigned in a single linear pass.
     for (validation.topo_order) |slug| {
-        var target_iss: ?core.plan.PlanIssue = null;
-        for (validation.issues) |iss| {
-            if (std.mem.eql(u8, iss.slug, slug)) {
-                target_iss = iss;
-                break;
-            }
-        }
-        const iss = target_iss orelse continue;
+        const idx = slug_to_idx.get(slug) orelse continue;
+        const iss = validation.issues[idx];
         if (iss.linear_id) |lid| {
             try slug_to_ident.put(arena, iss.slug, lid);
+            if (core.graphql.isUuid(lid)) try slug_to_uuid.put(arena, iss.slug, lid);
             continue;
         }
-        var i_args: std.Io.Writer.Allocating = .init(arena);
-        var iw: std.json.Stringify = .{ .writer = &i_args.writer };
-        try iw.beginObject();
-        try iw.objectField("team");
-        try iw.write(plan_team);
-        try iw.objectField("title");
-        try iw.write(iss.title);
-        if (iss.body.len > 0) {
-            try iw.objectField("description");
-            try iw.write(iss.body);
-        }
-        if (project_id) |pid| {
-            try iw.objectField("project_id");
-            try iw.write(pid);
-        }
-        if (iss.priority) |pr| {
-            try iw.objectField("priority");
-            try iw.write(pr);
-        }
-        if (iss.estimate) |es| {
-            try iw.objectField("estimate");
-            try iw.write(es);
-        }
-        if (iss.state) |st| {
-            try iw.objectField("state");
-            try iw.write(st);
-        }
+        uncreated_count += 1;
+        var depth: usize = 0;
         if (iss.parent) |p_slug| {
-            if (slug_to_uuid.get(p_slug)) |puuid| {
-                try iw.objectField("parent_id");
-                try iw.write(puuid);
+            if (slug_to_depth.get(p_slug)) |pd| {
+                depth = pd + 1;
+            } else if (slug_to_ident.get(p_slug)) |plid| {
+                if (!core.graphql.isUuid(plid)) try pre_parent_refs.append(arena, plid);
+            } else if (!core.graphql.isUuid(p_slug)) {
+                try pre_parent_refs.append(arena, p_slug);
             }
         }
-        if (iss.labels.len > 0) {
-            try iw.objectField("labels");
-            try iw.beginArray();
-            for (iss.labels) |lbl| try iw.write(lbl);
-            try iw.endArray();
-        }
-        try iw.objectField("lint_fix");
-        try iw.write(true);
-        try iw.endObject();
+        try slug_to_depth.put(arena, iss.slug, depth);
+        if (depth > max_depth) max_depth = depth;
+    }
 
-        const ires = try runOp(arena, driver, auth, "issues.create", i_args.written(), is_mcp);
-        defer gpa.free(ires.payload_json);
-        if (ires.is_error) return .{ .is_error = true, .payload_json = try gpa.dupe(u8, ires.payload_json) };
-        const ip = try std.json.parseFromSliceLeaky(std.json.Value, arena, ires.payload_json, .{});
-        if (ip == .object) {
-            if (ip.object.get("issue")) |io_v| {
-                if (io_v == .object) {
-                    const new_uuid = getStr(io_v.object, "id") orelse "";
-                    const new_ident = getStr(io_v.object, "identifier") orelse "";
+    if (uncreated_count > 0) {
+        // Resolve team ID + workflow states + labels ONCE via `teams.get`.
+        var t_args: std.Io.Writer.Allocating = .init(arena);
+        var tw: std.json.Stringify = .{ .writer = &t_args.writer };
+        var tow = ju.ObjWriter.init(&tw);
+        try tw.beginObject();
+        try tow.kvStr("team", plan_team);
+        try tw.endObject();
+
+        const tres = try runOp(arena, driver, auth, "teams.get", t_args.written(), is_mcp);
+        defer gpa.free(tres.payload_json);
+        if (tres.is_error) return .{ .is_error = true, .payload_json = try gpa.dupe(u8, tres.payload_json) };
+
+        const tp = try ju.parseValueLeaky(arena, tres.payload_json);
+        const team_obj = ju.getPathObj(tp, &.{"team"}) orelse {
+            return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .not_found, try ju.concatSlices(arena, &.{ "team not found: ", plan_team }), "run `lebop teams` to list available team keys")) };
+        };
+        const raw_team_id = ju.getStr(team_obj, "id") orelse "";
+        if (raw_team_id.len == 0) {
+            return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .not_found, try ju.concatSlices(arena, &.{ "team not found: ", plan_team }), "run `lebop teams` to list available team keys")) };
+        }
+        const team_id = try arena.dupe(u8, raw_team_id);
+
+        var state_map = std.StringHashMapUnmanaged([]const u8){};
+        if (ju.getArr(team_obj, "states")) |snodes| {
+            for (snodes) |sn| {
+                if (sn != .object) continue;
+                const sid = ju.getStr(sn.object, "id") orelse continue;
+                const sname = ju.getStr(sn.object, "name") orelse continue;
+                try state_map.put(arena, try toLowerAlloc(arena, sname), try arena.dupe(u8, sid));
+            }
+        }
+
+        var label_map = std.StringHashMapUnmanaged([]const u8){};
+        if (ju.getArr(team_obj, "labels")) |lnodes| {
+            for (lnodes) |ln| {
+                if (ln != .object) continue;
+                const lid = ju.getStr(ln.object, "id") orelse continue;
+                const lname = ju.getStr(ln.object, "name") orelse continue;
+                try label_map.put(arena, try toLowerAlloc(arena, lname), try arena.dupe(u8, lid));
+            }
+        }
+
+        // Pre-validate state and label names for all uncreated issues before mutating Linear.
+        for (validation.topo_order) |slug| {
+            if (!slug_to_depth.contains(slug)) continue;
+            const idx = slug_to_idx.get(slug) orelse continue;
+            const iss = validation.issues[idx];
+            if (iss.state) |st| {
+                if (st.len > 0 and !core.graphql.isUuid(st)) {
+                    const lower = try toLowerAlloc(arena, st);
+                    if (!state_map.contains(lower)) {
+                        return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .validation_error, try ju.concatSlices(arena, &.{ "unknown workflow state: ", st }), "check state names on this team")) };
+                    }
+                }
+            }
+            for (iss.labels) |lbl| {
+                if (lbl.len == 0 or core.graphql.isUuid(lbl)) continue;
+                const lower = try toLowerAlloc(arena, lbl);
+                if (!label_map.contains(lower)) {
+                    return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .validation_error, try ju.concatSlices(arena, &.{ "unknown label on team: ", lbl }), null)) };
+                }
+            }
+        }
+
+        if (pre_parent_refs.items.len > 0) {
+            try resolveIssueUuidsBatch(gpa, arena, driver, auth, pre_parent_refs.items, &ref_to_uuid, is_mcp);
+        }
+
+        // Execute batched aliased `issueCreate` mutations level-by-level in chunks of up to 20.
+        var depth: usize = 0;
+        while (depth <= max_depth) : (depth += 1) {
+            var level_issues: std.ArrayList(core.plan.PlanIssue) = .empty;
+            for (validation.topo_order) |slug| {
+                if ((slug_to_depth.get(slug) orelse continue) != depth) continue;
+                const idx = slug_to_idx.get(slug) orelse continue;
+                try level_issues.append(arena, validation.issues[idx]);
+            }
+
+            var start: usize = 0;
+            while (start < level_issues.items.len) : (start += 20) {
+                const chunk = level_issues.items[start..@min(start + 20, level_issues.items.len)];
+                var decls: std.Io.Writer.Allocating = .init(arena);
+                var body_q: std.Io.Writer.Allocating = .init(arena);
+                var vo: std.Io.Writer.Allocating = .init(arena);
+                var vw: std.json.Stringify = .{ .writer = &vo.writer };
+                var vow = ju.ObjWriter.init(&vw);
+                try vw.beginObject();
+
+                var key_buf: [16]u8 = undefined;
+                for (chunk, 0..) |iss, j| {
+                    if (j > 0) try decls.writer.writeByte(',');
+                    try decls.writer.print("$in{d}:IssueCreateInput!", .{j});
+                    try body_q.writer.print(" c{d}:issueCreate(input:$in{d}){{success issue{{id identifier}}}}", .{ j, j });
+
+                    const k = try std.fmt.bufPrint(&key_buf, "in{d}", .{j});
+                    try vw.objectField(k);
+                    try vw.beginObject();
+                    try vow.kvStr("teamId", team_id);
+                    try vow.kvStr("title", iss.title);
+                    if (iss.body.len > 0) {
+                        const lr = try core.lint.lintMarkdown(arena, iss.body, true);
+                        try vow.kvStr("description", lr.fixed_text orelse iss.body);
+                    }
+                    try vow.kvOptStr("projectId", project_id);
+                    try vow.kvOptInt("priority", iss.priority);
+                    try vow.kvOptInt("estimate", iss.estimate);
+                    if (iss.state) |st| {
+                        if (st.len > 0) {
+                            const sid = if (core.graphql.isUuid(st)) st else state_map.get(try toLowerAlloc(arena, st));
+                            try vow.kvOptStr("stateId", sid);
+                        }
+                    }
+                    if (iss.parent) |p_slug| {
+                        const parent_uuid: ?[]const u8 = slug_to_uuid.get(p_slug) orelse blk: {
+                            const raw_parent = slug_to_ident.get(p_slug) orelse p_slug;
+                            if (core.graphql.isUuid(raw_parent)) break :blk raw_parent;
+                            break :blk ref_to_uuid.get(try normalizeIssueRef(arena, raw_parent));
+                        };
+                        try vow.kvOptStr("parentId", parent_uuid);
+                    }
+                    if (iss.labels.len > 0) {
+                        var resolved_labels: std.ArrayList([]const u8) = .empty;
+                        for (iss.labels) |lbl| {
+                            if (lbl.len == 0) continue;
+                            if (core.graphql.isUuid(lbl)) {
+                                try resolved_labels.append(arena, lbl);
+                            } else if (label_map.get(try toLowerAlloc(arena, lbl))) |lid| {
+                                try resolved_labels.append(arena, lid);
+                            }
+                        }
+                        if (resolved_labels.items.len > 0) {
+                            try vow.kvStrArr("labelIds", resolved_labels.items);
+                        }
+                    }
+                    try vw.endObject();
+                }
+                try vw.endObject();
+
+                const query = try ju.concatSlices(arena, &.{ "mutation BatchCreate(", decls.written(), "){", body_q.written(), "}" });
+                const bres = try runRawGraphqlPartial(arena, driver, auth, query, vo.written(), true, is_mcp);
+                defer gpa.free(bres.payload_json);
+                if (bres.is_error) return .{ .is_error = true, .payload_json = try gpa.dupe(u8, bres.payload_json) };
+
+                const bp = try ju.parseValueLeaky(arena, bres.payload_json);
+                const data_obj = ju.getPathObj(bp, &.{"data"}) orelse {
+                    return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .validation_error, "BatchCreate returned empty data payload", null)) };
+                };
+
+                // Persist EVERY succeeded alias's `linear_id` to frontmatter BEFORE reporting any partial alias failure
+                // so retrying `plan apply` never creates duplicate issues for items that already succeeded in Linear!
+                var first_fail_slug: ?[]const u8 = null;
+                var alias_buf: [16]u8 = undefined;
+                for (chunk, 0..) |iss, j| {
+                    const alias = try std.fmt.bufPrint(&alias_buf, "c{d}", .{j});
+                    const c_obj = ju.getObj(data_obj, alias) orelse {
+                        if (first_fail_slug == null) first_fail_slug = iss.slug;
+                        continue;
+                    };
+                    const ok = ju.getBool(c_obj, "success") orelse false;
+                    const io_obj = ju.getObj(c_obj, "issue") orelse {
+                        if (first_fail_slug == null) first_fail_slug = iss.slug;
+                        continue;
+                    };
+                    if (!ok) {
+                        if (first_fail_slug == null) first_fail_slug = iss.slug;
+                        continue;
+                    }
+                    const new_uuid = ju.getStr(io_obj, "id") orelse "";
+                    const new_ident = ju.getStr(io_obj, "identifier") orelse "";
                     if (new_uuid.len > 0) try slug_to_uuid.put(arena, iss.slug, try arena.dupe(u8, new_uuid));
                     if (new_ident.len > 0) {
                         const nid = try arena.dupe(u8, new_ident);
                         try slug_to_ident.put(arena, iss.slug, nid);
                         try created_ids.append(arena, nid);
-                        const fpath = try std.fmt.allocPrint(arena, "{s}/{s}", .{ plan_dir, iss.file_name });
+                        const fpath = try ju.concatSlices(arena, &.{ plan_dir, "/", iss.file_name });
                         native.fs.upsertFrontmatterLinearId(arena, io, fpath, nid) catch {};
                     }
+                }
+                if (first_fail_slug) |bad_slug| {
+                    const msg = try ju.concatSlices(arena, &.{ "Linear failed to create issue for plan slug ", bad_slug });
+                    return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .validation_error, msg, "previously created issues in this batch were saved to frontmatter; re-run plan apply after fixing the failing issue")) };
                 }
             }
         }
     }
 
-    var links_created: usize = 0;
+    // Collect all relation edges, batch-resolve any non-UUID external refs in 1 RTT, then batch-create relations in chunks of 25.
+    const RelEdge = struct {
+        src_ref: []const u8,
+        dst_ref: []const u8,
+        kind: []const u8,
+    };
+    var edges: std.ArrayList(RelEdge) = .empty;
+    var ext_refs: std.ArrayList([]const u8) = .empty;
+
     for (validation.issues) |iss| {
         const src_id = slug_to_uuid.get(iss.slug) orelse slug_to_ident.get(iss.slug) orelse continue;
         const groups = [_]struct { kind: []const u8, refs: []const []const u8 }{
@@ -472,38 +726,93 @@ fn executePlanApply(
         for (groups) |g| {
             for (g.refs) |ref| {
                 const dst_id = slug_to_uuid.get(ref) orelse slug_to_ident.get(ref) orelse ref;
-                var r_args: std.Io.Writer.Allocating = .init(arena);
-                var rw: std.json.Stringify = .{ .writer = &r_args.writer };
-                try rw.beginObject();
-                try rw.objectField("identifier");
-                try rw.write(src_id);
-                try rw.objectField("target");
-                try rw.write(dst_id);
-                try rw.objectField("type");
-                try rw.write(g.kind);
-                try rw.endObject();
-                const rres = try runOp(arena, driver, auth, "relations.create", r_args.written(), is_mcp);
-                defer gpa.free(rres.payload_json);
-                if (!rres.is_error) links_created += 1;
+                try edges.append(arena, .{ .src_ref = src_id, .dst_ref = dst_id, .kind = g.kind });
+                if (!core.graphql.isUuid(src_id)) try ext_refs.append(arena, src_id);
+                if (!core.graphql.isUuid(dst_id)) try ext_refs.append(arena, dst_id);
+            }
+        }
+    }
+
+    if (ext_refs.items.len > 0) {
+        try resolveIssueUuidsBatch(gpa, arena, driver, auth, ext_refs.items, &ref_to_uuid, is_mcp);
+    }
+
+    const ResolvedRel = struct {
+        issue_id: []const u8,
+        related_issue_id: []const u8,
+        rel_type: []const u8,
+    };
+    var resolved_rels: std.ArrayList(ResolvedRel) = .empty;
+    for (edges.items) |edge| {
+        const src_uuid = if (core.graphql.isUuid(edge.src_ref))
+            edge.src_ref
+        else
+            (ref_to_uuid.get(try normalizeIssueRef(arena, edge.src_ref)) orelse continue);
+        const dst_uuid = if (core.graphql.isUuid(edge.dst_ref))
+            edge.dst_ref
+        else
+            (ref_to_uuid.get(try normalizeIssueRef(arena, edge.dst_ref)) orelse continue);
+
+        const is_blocked_by = std.mem.eql(u8, edge.kind, "blocked_by");
+        try resolved_rels.append(arena, .{
+            .issue_id = if (is_blocked_by) dst_uuid else src_uuid,
+            .related_issue_id = if (is_blocked_by) src_uuid else dst_uuid,
+            .rel_type = if (is_blocked_by) "blocks" else edge.kind,
+        });
+    }
+
+    var links_created: usize = 0;
+    var rel_start: usize = 0;
+    while (rel_start < resolved_rels.items.len) : (rel_start += 25) {
+        const chunk = resolved_rels.items[rel_start..@min(rel_start + 25, resolved_rels.items.len)];
+        var decls: std.Io.Writer.Allocating = .init(arena);
+        var body_q: std.Io.Writer.Allocating = .init(arena);
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        var vow = ju.ObjWriter.init(&vw);
+        try vw.beginObject();
+
+        var key_buf: [16]u8 = undefined;
+        for (chunk, 0..) |rel, j| {
+            if (j > 0) try decls.writer.writeByte(',');
+            try decls.writer.print("$in{d}:IssueRelationCreateInput!", .{j});
+            try body_q.writer.print(" r{d}:issueRelationCreate(input:$in{d}){{success}}", .{ j, j });
+
+            const k = try std.fmt.bufPrint(&key_buf, "in{d}", .{j});
+            try vw.objectField(k);
+            try vw.beginObject();
+            try vow.kvStr("issueId", rel.issue_id);
+            try vow.kvStr("relatedIssueId", rel.related_issue_id);
+            try vow.kvStr("type", rel.rel_type);
+            try vw.endObject();
+        }
+        try vw.endObject();
+
+        const query = try ju.concatSlices(arena, &.{ "mutation BatchRel(", decls.written(), "){", body_q.written(), "}" });
+        const rres = try runRawGraphqlPartial(arena, driver, auth, query, vo.written(), true, is_mcp);
+        defer gpa.free(rres.payload_json);
+        if (rres.is_error) continue;
+
+        const rp = ju.parseValueLeaky(arena, rres.payload_json) catch continue;
+        const data_obj = ju.getPathObj(rp, &.{"data"}) orelse continue;
+        var alias_buf: [16]u8 = undefined;
+        for (0..chunk.len) |j| {
+            const alias = std.fmt.bufPrint(&alias_buf, "r{d}", .{j}) catch continue;
+            if (ju.getObj(data_obj, alias)) |ro| {
+                if (ju.getBool(ro, "success") orelse false) links_created += 1;
             }
         }
     }
 
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
+    var ow = ju.ObjWriter.init(&jw);
     try jw.beginObject();
-    try jw.objectField("schema_version");
-    try jw.write(core.version.SCHEMA_VERSION);
-    try jw.objectField("applied");
-    try jw.write(true);
-    try jw.objectField("project_id");
-    if (project_id) |pid| try jw.write(pid) else try jw.write(null);
-    try jw.objectField("created_issues");
-    try jw.beginArray();
-    for (created_ids.items) |cid| try jw.write(cid);
-    try jw.endArray();
-    try jw.objectField("links_created");
-    try jw.write(links_created);
+    try ow.kvUsize("schema_version", core.version.SCHEMA_VERSION);
+    try ow.kvBool("applied", true);
+    try ow.kvNullStr("project_id", project_id);
+    try ow.kvStrArr("created_issues", created_ids.items);
+    try ow.kvUsize("links_created", links_created);
     try jw.endObject();
     return .{ .is_error = false, .payload_json = try gpa.dupe(u8, out.written()) };
 }
@@ -518,94 +827,241 @@ fn executeCachePush(
     args: std.json.ObjectMap,
     is_mcp: bool,
 ) !native.http.SessionOutcome {
-    const dry_run = getBool(args, "dry_run") orelse false;
-    const force = getBool(args, "force") orelse false;
-    const confirm = getBool(args, "confirm") orelse false;
-    const lint_fix = getBool(args, "lint_fix") orelse false;
+    const dry_run = ju.getBool(args, "dry_run") orelse false;
+    const force = ju.getBool(args, "force") orelse false;
+    const confirm = ju.getBool(args, "confirm") orelse false;
+    const lint_fix = ju.getBool(args, "lint_fix") orelse false;
     if (force and !confirm) {
-        return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try errJson(arena, !is_mcp, .validation_error, "push --force requires --yes / confirm=true", null)) };
+        return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .validation_error, "push --force requires --yes / confirm=true", null)) };
     }
 
     var filter_ids: std.ArrayList([]const u8) = .empty;
-    if (args.get("identifiers")) |iv| {
-        if (iv == .array) {
-            for (iv.array.items) |el| if (el == .string) try filter_ids.append(arena, el.string);
-        }
+    if (ju.getArr(args, "identifiers")) |items| {
+        for (items) |el| if (el == .string) try filter_ids.append(arena, el.string);
     }
 
-    const snap_json = try native.fs.scanCacheSnapshotsJson(arena, io, env, auth.workspace);
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, snap_json, .{});
-    if (parsed != .array) return .{ .is_error = false, .payload_json = try gpa.dupe(u8, "{\"schema_version\":2,\"pushed\":0,\"items\":[]}") };
+    const snaps = try native.fs.scanCacheSnapshots(arena, io, env, auth.workspace);
 
-    var pushed: usize = 0;
-    var out: std.Io.Writer.Allocating = .init(arena);
-    var jw: std.json.Stringify = .{ .writer = &out.writer };
-    try jw.beginObject();
-    try jw.objectField("schema_version");
-    try jw.write(core.version.SCHEMA_VERSION);
-    try jw.objectField("dry_run");
-    try jw.write(dry_run);
-    try jw.objectField("items");
-    try jw.beginArray();
+    const PushCandidate = struct {
+        identifier: []const u8,
+        expected_updated_at: []const u8,
+        description: []const u8,
+    };
+    var candidates: std.ArrayList(PushCandidate) = .empty;
 
-    for (parsed.array.items) |item| {
-        if (item != .object) continue;
-        const mod = if (item.object.get("local_modified")) |v| (v == .bool and v.bool) else false;
-        if (!mod) continue;
-        const ident = getStr(item.object, "identifier") orelse continue;
+    for (snaps) |snap| {
+        if (!snap.local_modified) continue;
         if (filter_ids.items.len > 0) {
             var matched = false;
             for (filter_ids.items) |fid| {
-                if (std.ascii.eqlIgnoreCase(fid, ident)) {
+                if (std.ascii.eqlIgnoreCase(fid, snap.identifier)) {
                     matched = true;
                     break;
                 }
             }
             if (!matched) continue;
         }
-        const desc = (try native.fs.readCachedDescription(arena, io, env, auth.workspace, ident)) orelse continue;
-        const exp_upd = getStr(item.object, "updated_at") orelse "";
+        const desc = (try native.fs.readCachedDescription(arena, io, env, auth.workspace, snap.identifier)) orelse continue;
+        try candidates.append(arena, .{
+            .identifier = snap.identifier,
+            .expected_updated_at = snap.updated_at,
+            .description = desc,
+        });
+    }
+
+    if (candidates.items.len == 0 or dry_run) {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        var ow = ju.ObjWriter.init(&jw);
+        try jw.beginObject();
+        try ow.kvUsize("schema_version", core.version.SCHEMA_VERSION);
+        try ow.kvBool("dry_run", dry_run);
+        try jw.objectField("items");
+        try jw.beginArray();
         if (dry_run) {
-            try jw.beginObject();
-            try jw.objectField("identifier");
-            try jw.write(ident);
-            try jw.objectField("action");
-            try jw.write("update");
-            try jw.endObject();
-            continue;
+            for (candidates.items) |cand| {
+                try jw.beginObject();
+                try ow.kvStr("identifier", cand.identifier);
+                try ow.kvStr("action", "update");
+                try jw.endObject();
+            }
         }
-        var uo: std.Io.Writer.Allocating = .init(arena);
-        var uw: std.json.Stringify = .{ .writer = &uo.writer };
-        try uw.beginObject();
-        try uw.objectField("identifier");
-        try uw.write(ident);
-        try uw.objectField("description");
-        try uw.write(desc);
-        if (!force and exp_upd.len > 0) {
-            try uw.objectField("expected_updated_at");
-            try uw.write(exp_upd);
+        try jw.endArray();
+        try ow.kvUsize("pushed", 0);
+        try jw.endObject();
+        return .{ .is_error = false, .payload_json = try gpa.dupe(u8, out.written()) };
+    }
+
+    // Batched CAS preflight in 1 RTT per 50 candidates when `!force`.
+    if (!force) {
+        var cas_targets: std.ArrayList(PushCandidate) = .empty;
+        for (candidates.items) |cand| {
+            if (cand.expected_updated_at.len > 0 and core.graphql.isSafeIssueIdentifier(cand.identifier)) {
+                try cas_targets.append(arena, cand);
+            }
         }
-        if (lint_fix) {
-            try uw.objectField("lint_fix");
-            try uw.write(true);
+        var c_start: usize = 0;
+        while (c_start < cas_targets.items.len) : (c_start += 50) {
+            const chunk = cas_targets.items[c_start..@min(c_start + 50, cas_targets.items.len)];
+            var qb: std.Io.Writer.Allocating = .init(arena);
+            try qb.writer.writeAll("query CasPush{");
+            for (chunk, 0..) |cand, j| {
+                try qb.writer.print(" a{d}:issue(id:\"{s}\"){{id identifier updatedAt}}", .{ j, cand.identifier });
+            }
+            try qb.writer.writeByte('}');
+
+            const cas_res = try runRawGraphql(arena, driver, auth, qb.written(), null, false, is_mcp);
+            defer gpa.free(cas_res.payload_json);
+            if (cas_res.is_error) return .{ .is_error = true, .payload_json = try gpa.dupe(u8, cas_res.payload_json) };
+
+            const cp = try ju.parseValueLeaky(arena, cas_res.payload_json);
+            const data_obj = ju.getPathObj(cp, &.{"data"}) orelse {
+                return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .network_error, "missing data object in CAS preflight response", null)) };
+            };
+
+            var alias_buf: [16]u8 = undefined;
+            for (chunk, 0..) |cand, j| {
+                const alias = try std.fmt.bufPrint(&alias_buf, "a{d}", .{j});
+                const node = ju.getObj(data_obj, alias) orelse {
+                    return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .not_found, try ju.concatSlices(arena, &.{ "issue not found: ", cand.identifier }), "verify the issue still exists in Linear")) };
+                };
+                const remote_upd = ju.getStr(node, "updatedAt") orelse "";
+                if (!std.mem.eql(u8, remote_upd, cand.expected_updated_at)) {
+                    const msg = try ju.concatSlices(arena, &.{
+                        "stale issue ",
+                        cand.identifier,
+                        ": expected updatedAt=",
+                        cand.expected_updated_at,
+                        ", remote has ",
+                        remote_upd,
+                    });
+                    return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .cas_error, msg, "re-pull the issue before pushing, or pass --force --yes")) };
+                }
+            }
         }
-        try uw.endObject();
-        const ures = try runOp(arena, driver, auth, "issues.update", uo.written(), is_mcp);
+    }
+
+    // Batched aliased `issueUpdate` mutations in chunks of up to 25.
+    var pushed: usize = 0;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    var ow = ju.ObjWriter.init(&jw);
+    try jw.beginObject();
+    try ow.kvUsize("schema_version", core.version.SCHEMA_VERSION);
+    try ow.kvBool("dry_run", false);
+    try jw.objectField("items");
+    try jw.beginArray();
+
+    var p_start: usize = 0;
+    while (p_start < candidates.items.len) : (p_start += 25) {
+        const chunk = candidates.items[p_start..@min(p_start + 25, candidates.items.len)];
+        var decls: std.Io.Writer.Allocating = .init(arena);
+        var body_q: std.Io.Writer.Allocating = .init(arena);
+        var vo: std.Io.Writer.Allocating = .init(arena);
+        var vw: std.json.Stringify = .{ .writer = &vo.writer };
+        var vow = ju.ObjWriter.init(&vw);
+        try vw.beginObject();
+
+        var key_buf: [16]u8 = undefined;
+        for (chunk, 0..) |cand, j| {
+            var final_desc = cand.description;
+            if (lint_fix) {
+                const lr = try core.lint.lintMarkdown(arena, final_desc, true);
+                if (lr.fixed_text) |ft| final_desc = ft;
+            }
+            if (j > 0) try decls.writer.writeByte(',');
+            try decls.writer.print("$id{d}:String!,$in{d}:IssueUpdateInput!", .{ j, j });
+            try body_q.writer.print(" u{d}:issueUpdate(id:$id{d},input:$in{d}){{success issue{{id identifier updatedAt}}}}", .{ j, j, j });
+
+            const idk = try std.fmt.bufPrint(&key_buf, "id{d}", .{j});
+            try vow.kvStr(idk, cand.identifier);
+            const ink = try std.fmt.bufPrint(&key_buf, "in{d}", .{j});
+            try vw.objectField(ink);
+            try vw.beginObject();
+            try vow.kvStr("description", final_desc);
+            try vw.endObject();
+        }
+        try vw.endObject();
+
+        const query = try ju.concatSlices(arena, &.{ "mutation BatchPush(", decls.written(), "){", body_q.written(), "}" });
+        const ures = try runRawGraphql(arena, driver, auth, query, vo.written(), true, is_mcp);
         defer gpa.free(ures.payload_json);
         if (ures.is_error) return .{ .is_error = true, .payload_json = try gpa.dupe(u8, ures.payload_json) };
-        pushed += 1;
-        try jw.beginObject();
-        try jw.objectField("identifier");
-        try jw.write(ident);
-        try jw.objectField("status");
-        try jw.write("pushed");
-        try jw.endObject();
+
+        const up = try ju.parseValueLeaky(arena, ures.payload_json);
+        const data_obj = ju.getPathObj(up, &.{"data"}) orelse {
+            return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .network_error, "missing data object in push batch response", null)) };
+        };
+
+        var alias_buf: [16]u8 = undefined;
+        for (chunk, 0..) |cand, j| {
+            const alias = try std.fmt.bufPrint(&alias_buf, "u{d}", .{j});
+            const uo = ju.getObj(data_obj, alias) orelse {
+                return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .validation_error, try ju.concatSlices(arena, &.{ "Linear failed to update issue ", cand.identifier }), null)) };
+            };
+            if (!(ju.getBool(uo, "success") orelse false)) {
+                return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .validation_error, try ju.concatSlices(arena, &.{ "Linear failed to update issue ", cand.identifier }), null)) };
+            }
+            pushed += 1;
+            try jw.beginObject();
+            try ow.kvStr("identifier", cand.identifier);
+            try ow.kvStr("status", "pushed");
+            try jw.endObject();
+        }
     }
+
     try jw.endArray();
-    try jw.objectField("pushed");
-    try jw.write(pushed);
+    try ow.kvUsize("pushed", pushed);
     try jw.endObject();
     return .{ .is_error = false, .payload_json = try gpa.dupe(u8, out.written()) };
+}
+
+fn runRawGraphql(
+    arena: std.mem.Allocator,
+    driver: *native.http.NativeDriver,
+    auth: native.fs.ResolvedAuth,
+    query: []const u8,
+    variables_raw_json: ?[]const u8,
+    is_mutation: bool,
+    is_mcp: bool,
+) !native.http.SessionOutcome {
+    return runRawGraphqlEx(arena, driver, auth, query, variables_raw_json, is_mutation, is_mcp, false);
+}
+
+fn runRawGraphqlPartial(
+    arena: std.mem.Allocator,
+    driver: *native.http.NativeDriver,
+    auth: native.fs.ResolvedAuth,
+    query: []const u8,
+    variables_raw_json: ?[]const u8,
+    is_mutation: bool,
+    is_mcp: bool,
+) !native.http.SessionOutcome {
+    return runRawGraphqlEx(arena, driver, auth, query, variables_raw_json, is_mutation, is_mcp, true);
+}
+
+fn runRawGraphqlEx(
+    arena: std.mem.Allocator,
+    driver: *native.http.NativeDriver,
+    auth: native.fs.ResolvedAuth,
+    query: []const u8,
+    variables_raw_json: ?[]const u8,
+    is_mutation: bool,
+    is_mcp: bool,
+    allow_partial_errors: bool,
+) !native.http.SessionOutcome {
+    var aout: std.Io.Writer.Allocating = .init(arena);
+    var aw: std.json.Stringify = .{ .writer = &aout.writer };
+    var ow = ju.ObjWriter.init(&aw);
+    try aw.beginObject();
+    try ow.kvStr("query", query);
+    if (variables_raw_json) |vars| try ow.kvRaw("variables", vars);
+    if (is_mutation) {
+        try ow.kvBool("allow_mutation", true);
+        try ow.kvBool("confirm", true);
+    }
+    try aw.endObject();
+    return runOpEx(arena, driver, auth, "raw.graphql", aout.written(), is_mcp, allow_partial_errors);
 }
 
 fn runOp(
@@ -616,67 +1072,96 @@ fn runOp(
     args_json: []const u8,
     is_mcp: bool,
 ) !native.http.SessionOutcome {
+    return runOpEx(arena, driver, auth, op_name, args_json, is_mcp, false);
+}
+
+fn runOpEx(
+    arena: std.mem.Allocator,
+    driver: *native.http.NativeDriver,
+    auth: native.fs.ResolvedAuth,
+    op_name: []const u8,
+    args_json: []const u8,
+    is_mcp: bool,
+    allow_partial_errors: bool,
+) !native.http.SessionOutcome {
     var req_out: std.Io.Writer.Allocating = .init(arena);
     var rw: std.json.Stringify = .{ .writer = &req_out.writer };
+    var ow = ju.ObjWriter.init(&rw);
     try rw.beginObject();
-    try rw.objectField("op");
-    try rw.write(op_name);
-    try rw.objectField("surface");
-    try rw.write(if (is_mcp) "mcp" else "cli");
-    try rw.objectField("api_url");
-    try rw.write(auth.api_url);
-    if (auth.token.len > 0) {
-        try rw.objectField("token");
-        try rw.write(auth.token);
-    }
-    if (auth.workspace) |ws| {
-        try rw.objectField("workspace");
-        try rw.write(ws);
-    }
-    try rw.objectField("arguments");
-    try rw.beginWriteRaw();
-    try rw.writer.writeAll(args_json);
-    rw.endWriteRaw();
+    try ow.kvStr("op", op_name);
+    try ow.kvStr("surface", if (is_mcp) "mcp" else "cli");
+    try ow.kvStr("api_url", auth.api_url);
+    if (auth.token.len > 0) try ow.kvStr("token", auth.token);
+    try ow.kvOptStr("workspace", auth.workspace);
+    if (allow_partial_errors) try ow.kvBool("allow_partial_errors", true);
+    try ow.kvRaw("arguments", args_json);
     try rw.endObject();
     return driver.runSession(req_out.written());
 }
 
-fn errJson(arena: std.mem.Allocator, include_ok: bool, code: core.errors.Code, msg: []const u8, hint: ?[]const u8) ![]const u8 {
+fn makeErrJson(arena: std.mem.Allocator, include_ok: bool, code: core.errors.Code, msg: []const u8, hint: ?[]const u8) ![]const u8 {
+    if (include_ok) return ju.errJson(arena, code, msg, hint);
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
+    var ow = ju.ObjWriter.init(&jw);
     try jw.beginObject();
-    try jw.objectField("schema_version");
-    try jw.write(core.version.SCHEMA_VERSION);
-    if (include_ok) {
-        try jw.objectField("ok");
-        try jw.write(false);
-    }
+    try ow.kvUsize("schema_version", core.version.SCHEMA_VERSION);
     try jw.objectField("error");
     try core.errors.writeErrorObjectJson(core.errors.make(code, msg, hint), &jw);
     try jw.endObject();
     return out.written();
 }
 
-fn extractIssueDesc(arena: std.mem.Allocator, payload_json: []const u8) ?[]const u8 {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, payload_json, .{}) catch return null;
-    if (parsed != .object) return null;
-    const iss = parsed.object.get("issue") orelse return null;
-    if (iss != .object) return null;
-    return getStr(iss.object, "description");
+fn normalizeIssueRef(arena: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (core.graphql.isUuid(trimmed)) return arena.dupe(u8, trimmed);
+    return ju.toUpper(arena, trimmed);
 }
 
-fn jsonQuote(arena: std.mem.Allocator, s: []const u8) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.encodeJsonString(s, .{}, &out.writer);
-    return out.toOwnedSlice();
+fn toLowerAlloc(arena: std.mem.Allocator, s: []const u8) ![]u8 {
+    const buf = try arena.alloc(u8, s.len);
+    for (s, 0..) |c, i| buf[i] = std.ascii.toLower(c);
+    return buf;
 }
 
-fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const v = obj.get(key) orelse return null;
-    return if (v == .string) v.string else null;
-}
+test "local_ops compiles all batched handlers and classifies isLocalOp accurately" {
+    std.testing.refAllDecls(@This());
 
-fn getBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
-    const v = obj.get(key) orelse return null;
-    return if (v == .bool) v.bool else null;
+    const expected_local = [_]core.ops.OpId{
+        .auth_list_workspaces,
+        .auth_set_default_workspace,
+        .config_set_workspace_default_team,
+        .lint_files,
+        .plan_validate,
+        .plan_lint,
+        .plan_diff,
+        .plan_pull,
+        .plan_apply,
+        .pull_project,
+        .cache_diff_issue,
+        .cache_diff_project,
+        .cache_gc,
+        .cache_push,
+    };
+    for (expected_local) |id| {
+        try std.testing.expect(isLocalOp(id));
+    }
+    try std.testing.expect(!isLocalOp(.issues_get));
+    try std.testing.expect(!isLocalOp(.issues_list));
+    try std.testing.expect(!isLocalOp(.raw_graphql));
+
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    try std.testing.expectEqualStrings("LEB-42", try normalizeIssueRef(arena, " leb-42 "));
+    try std.testing.expectEqualStrings("550e8400-e29b-41d4-a716-446655440000", try normalizeIssueRef(arena, "550e8400-e29b-41d4-a716-446655440000"));
+
+    const cli_err = try makeErrJson(arena, true, .cas_error, "stale", "re-pull");
+    try std.testing.expect(std.mem.find(u8, cli_err, "\"ok\":false") != null);
+    try std.testing.expect(std.mem.find(u8, cli_err, "\"cas_error\"") != null);
+
+    const mcp_err = try makeErrJson(arena, false, .cas_error, "stale", null);
+    try std.testing.expect(std.mem.find(u8, mcp_err, "\"ok\":false") == null);
+    try std.testing.expect(std.mem.find(u8, mcp_err, "\"cas_error\"") != null);
 }

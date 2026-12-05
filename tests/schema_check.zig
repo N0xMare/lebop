@@ -1,6 +1,7 @@
 const std = @import("std");
 const core = @import("lebop_core");
 const native = @import("lebop_native");
+const test_util = @import("test_util.zig");
 
 /// Pure-Zig Linear GraphQL Schema & Deprecation Auditor (`zig build schema-check`).
 ///
@@ -60,7 +61,8 @@ const TYPE_CONTRACTS = [_]TypeContract{
     .{ .type_name = "IssueLabel", .is_input = false, .fields = &.{ "id", "name", "color", "description", "team" } },
     .{ .type_name = "IssueRelation", .is_input = false, .fields = &.{ "id", "type", "issue", "relatedIssue" } },
     .{ .type_name = "Attachment", .is_input = false, .fields = &.{ "id", "title", "subtitle", "url", "sourceType", "metadata", "createdAt", "updatedAt", "creator" } },
-    .{ .type_name = "CustomView", .is_input = false, .fields = &.{ "id", "name", "description", "icon", "color", "shared", "filterData", "updatedAt", "owner", "team" } },
+    .{ .type_name = "CustomView", .is_input = false, .fields = &.{ "id", "name", "description", "icon", "color", "shared", "filterData", "updatedAt", "owner", "team", "issues" } },
+    .{ .type_name = "IssueArchivePayload", .is_input = false, .fields = &.{ "success", "entity" } },
     .{ .type_name = "ProjectUpdate", .is_input = false, .fields = &.{ "id", "body", "health", "url", "createdAt", "updatedAt", "archivedAt", "project", "user" } },
     .{ .type_name = "InitiativeUpdate", .is_input = false, .fields = &.{ "id", "body", "health", "url", "createdAt", "updatedAt", "archivedAt", "initiative", "user" } },
     .{ .type_name = "AgentSession", .is_input = false, .fields = &.{ "id", "status", "createdAt", "updatedAt", "endedAt", "plan", "externalLinks", "issue", "creator", "activities" } },
@@ -135,7 +137,7 @@ pub fn main(init: std.process.Init) !void {
             try fetchHttpGet(gpa, arena, io, LINEAR_SDK_SDL_URL);
         try parseSdlIntoMap(arena, sdl_text, &type_map);
     } else {
-        const dotenv = loadDotEnvLocal(arena, io);
+        const dotenv = test_util.loadDotEnvLocal(arena, io);
         const tok = base_env.get("LEBOP_SANDBOX_TOKEN") orelse
             dotenv.get("LEBOP_SANDBOX_TOKEN") orelse
             base_env.get("LINEAR_API_KEY") orelse
@@ -413,23 +415,4 @@ fn inSlice(haystack: []const []const u8, needle: []const u8) bool {
         if (std.mem.eql(u8, h, needle)) return true;
     }
     return false;
-}
-
-fn loadDotEnvLocal(arena: std.mem.Allocator, io: std.Io) std.StringHashMapUnmanaged([]const u8) {
-    var map: std.StringHashMapUnmanaged([]const u8) = .{};
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, ".env.local", arena, .limited(256 * 1024)) catch return map;
-    var lines = std.mem.splitScalar(u8, raw, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        const eq = std.mem.findScalar(u8, line, '=') orelse continue;
-        if (eq == 0) continue;
-        const k = std.mem.trim(u8, line[0..eq], " \t");
-        var v = std.mem.trim(u8, line[eq + 1 ..], " \t");
-        if (v.len >= 2 and ((v[0] == '"' and v[v.len - 1] == '"') or (v[0] == '\'' and v[v.len - 1] == '\''))) {
-            v = v[1 .. v.len - 1];
-        }
-        map.put(arena, k, v) catch {};
-    }
-    return map;
 }

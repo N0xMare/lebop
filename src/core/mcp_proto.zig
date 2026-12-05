@@ -1,6 +1,6 @@
 const std = @import("std");
 const version = @import("version.zig");
-const errors = @import("errors.zig");
+const json_util = @import("json_util.zig");
 const ops = @import("ops.zig");
 const session = @import("session.zig");
 
@@ -31,15 +31,24 @@ pub fn handleRequest(
     line: []const u8,
     ctx: McpContext,
 ) !McpDispatch {
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch {
+    var parsed = json_util.parseValue(gpa, line) catch {
         return .{ .immediate = try formatJsonRpcError(gpa, "null", -32700, "Parse error") };
     };
     defer parsed.deinit();
+    return handleParsedRequest(gpa, parsed.value, ctx);
+}
 
-    if (parsed.value != .object) {
+/// Dispatch an already-parsed JSON-RPC 2.0 request value so stdio/HTTP adapters
+/// can inspect metadata (e.g. workspace) and dispatch without parsing twice.
+pub fn handleParsedRequest(
+    gpa: std.mem.Allocator,
+    val: std.json.Value,
+    ctx: McpContext,
+) !McpDispatch {
+    if (val != .object) {
         return .{ .immediate = try formatJsonRpcError(gpa, "null", -32600, "Invalid Request") };
     }
-    const obj = parsed.value.object;
+    const obj = val.object;
     const method_val = obj.get("method") orelse {
         return .{ .immediate = try formatJsonRpcError(gpa, "null", -32600, "Missing method") };
     };
@@ -52,37 +61,23 @@ pub fn handleRequest(
     const id_val = obj.get("id") orelse {
         return .none;
     };
-    var id_buf: std.Io.Writer.Allocating = .init(gpa);
-    defer id_buf.deinit();
-    try std.json.Stringify.value(id_val, .{}, &id_buf.writer);
-    const id_raw = id_buf.written();
+    var id_raw: ?[]u8 = try json_util.writeValueAlloc(gpa, id_val, .{});
+    defer if (id_raw) |buf| gpa.free(buf);
+    const id_slice = id_raw.?;
 
     if (std.mem.eql(u8, method, "initialize")) {
-        const requested_proto = blk: {
-            if (obj.get("params")) |pv| {
-                if (pv == .object) {
-                    if (pv.object.get("protocolVersion")) |vv| {
-                        if (vv == .string) break :blk vv.string;
-                    }
-                }
-            }
-            break :blk version.MCP_PROTOCOL_VERSION;
-        };
+        const requested_proto = json_util.getNestedStr(obj, "params", "protocolVersion") orelse version.MCP_PROTOCOL_VERSION;
         const negotiated = negotiateProtocol(requested_proto);
         var out: std.Io.Writer.Allocating = .init(gpa);
         errdefer out.deinit();
         var jw: std.json.Stringify = .{ .writer = &out.writer };
+        var ow = json_util.ObjWriter.init(&jw);
         try jw.beginObject();
-        try jw.objectField("jsonrpc");
-        try jw.write("2.0");
-        try jw.objectField("id");
-        try jw.beginWriteRaw();
-        try jw.writer.writeAll(id_raw);
-        jw.endWriteRaw();
+        try ow.kvStr("jsonrpc", "2.0");
+        try ow.kvRaw("id", id_slice);
         try jw.objectField("result");
         try jw.beginObject();
-        try jw.objectField("protocolVersion");
-        try jw.write(negotiated);
+        try ow.kvStr("protocolVersion", negotiated);
         try jw.objectField("capabilities");
         try jw.beginObject();
         try jw.objectField("tools");
@@ -91,10 +86,8 @@ pub fn handleRequest(
         try jw.endObject();
         try jw.objectField("serverInfo");
         try jw.beginObject();
-        try jw.objectField("name");
-        try jw.write("lebop");
-        try jw.objectField("version");
-        try jw.write(version.VERSION);
+        try ow.kvStr("name", "lebop");
+        try ow.kvStr("version", version.VERSION);
         try jw.endObject();
         try jw.endObject();
         try jw.endObject();
@@ -102,20 +95,17 @@ pub fn handleRequest(
     }
 
     if (std.mem.eql(u8, method, "ping")) {
-        return .{ .immediate = try std.fmt.allocPrint(gpa, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}", .{id_raw}) };
+        return .{ .immediate = try std.fmt.allocPrint(gpa, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}", .{id_slice}) };
     }
 
     if (std.mem.eql(u8, method, "tools/list")) {
         var out: std.Io.Writer.Allocating = .init(gpa);
         errdefer out.deinit();
         var jw: std.json.Stringify = .{ .writer = &out.writer };
+        var ow = json_util.ObjWriter.init(&jw);
         try jw.beginObject();
-        try jw.objectField("jsonrpc");
-        try jw.write("2.0");
-        try jw.objectField("id");
-        try jw.beginWriteRaw();
-        try jw.writer.writeAll(id_raw);
-        jw.endWriteRaw();
+        try ow.kvStr("jsonrpc", "2.0");
+        try ow.kvRaw("id", id_slice);
         try jw.objectField("result");
         try jw.beginObject();
         try jw.objectField("tools");
@@ -127,32 +117,32 @@ pub fn handleRequest(
 
     if (std.mem.eql(u8, method, "tools/call")) {
         const params = obj.get("params") orelse {
-            const err_text = try formatToolNotFoundEnvelope(gpa, "missing params");
+            const err_text = try json_util.errJson(gpa, .not_found, "missing params", null);
             defer gpa.free(err_text);
-            return .{ .immediate = try wrapToolResult(gpa, id_raw, err_text, true) };
+            return .{ .immediate = try wrapToolResult(gpa, id_slice, err_text, true) };
         };
         if (params != .object) {
-            const err_text = try formatToolNotFoundEnvelope(gpa, "invalid params");
+            const err_text = try json_util.errJson(gpa, .not_found, "invalid params", null);
             defer gpa.free(err_text);
-            return .{ .immediate = try wrapToolResult(gpa, id_raw, err_text, true) };
+            return .{ .immediate = try wrapToolResult(gpa, id_slice, err_text, true) };
         }
         const name_val = params.object.get("name") orelse {
-            const err_text = try formatToolNotFoundEnvelope(gpa, "missing tool name");
+            const err_text = try json_util.errJson(gpa, .not_found, "missing tool name", null);
             defer gpa.free(err_text);
-            return .{ .immediate = try wrapToolResult(gpa, id_raw, err_text, true) };
+            return .{ .immediate = try wrapToolResult(gpa, id_slice, err_text, true) };
         };
         if (name_val != .string) {
-            const err_text = try formatToolNotFoundEnvelope(gpa, "invalid tool name");
+            const err_text = try json_util.errJson(gpa, .not_found, "invalid tool name", null);
             defer gpa.free(err_text);
-            return .{ .immediate = try wrapToolResult(gpa, id_raw, err_text, true) };
+            return .{ .immediate = try wrapToolResult(gpa, id_slice, err_text, true) };
         }
         const tool_name = name_val.string;
         const spec = ops.findByOpOrTool(tool_name) orelse {
             const msg = try std.fmt.allocPrint(gpa, "Tool {s} not found", .{tool_name});
             defer gpa.free(msg);
-            const err_text = try formatToolNotFoundEnvelope(gpa, msg);
+            const err_text = try json_util.errJson(gpa, .not_found, msg, null);
             defer gpa.free(err_text);
-            return .{ .immediate = try wrapToolResult(gpa, id_raw, err_text, true) };
+            return .{ .immediate = try wrapToolResult(gpa, id_slice, err_text, true) };
         };
 
         const args_val = params.object.get("arguments") orelse std.json.Value{ .object = .empty };
@@ -160,34 +150,27 @@ pub fn handleRequest(
         var req_out: std.Io.Writer.Allocating = .init(gpa);
         errdefer req_out.deinit();
         var rw: std.json.Stringify = .{ .writer = &req_out.writer };
+        var row = json_util.ObjWriter.init(&rw);
         try rw.beginObject();
-        try rw.objectField("op");
-        try rw.write(spec.op_name);
-        try rw.objectField("surface");
-        try rw.write("mcp");
-        try rw.objectField("read_only");
-        try rw.write(ctx.read_only_policy);
-        try rw.objectField("api_url");
-        try rw.write(ctx.api_url);
-        if (ctx.token.len > 0) {
-            try rw.objectField("token");
-            try rw.write(ctx.token);
-        }
-        if (ctx.workspace) |ws| {
-            try rw.objectField("workspace");
-            try rw.write(ws);
-        }
-        try rw.objectField("arguments");
-        try rw.write(args_val);
+        try row.kvStr("op", spec.op_name);
+        try row.kvStr("surface", "mcp");
+        try row.kvBool("read_only", ctx.read_only_policy);
+        try row.kvStr("api_url", ctx.api_url);
+        if (ctx.token.len > 0) try row.kvStr("token", ctx.token);
+        try row.kvOptStr("workspace", ctx.workspace);
+        try row.kvVal("arguments", args_val);
         try rw.endObject();
 
+        const req_json = try req_out.toOwnedSlice();
+        const owned_id = id_raw.?;
+        id_raw = null;
         return .{ .run_session = .{
-            .id_raw_json = try gpa.dupe(u8, id_raw),
-            .session_req_json = try req_out.toOwnedSlice(),
+            .id_raw_json = owned_id,
+            .session_req_json = req_json,
         } };
     }
 
-    return .{ .immediate = try formatJsonRpcError(gpa, id_raw, -32601, "Method not found") };
+    return .{ .immediate = try formatJsonRpcError(gpa, id_slice, -32601, "Method not found") };
 }
 
 /// Wrap a terminal `Session` payload (compact JSON string) into an MCP JSON-RPC `tools/call` result.
@@ -200,44 +183,21 @@ pub fn wrapToolResult(
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     var jw: std.json.Stringify = .{ .writer = &out.writer };
+    var ow = json_util.ObjWriter.init(&jw);
     try jw.beginObject();
-    try jw.objectField("jsonrpc");
-    try jw.write("2.0");
-    try jw.objectField("id");
-    try jw.beginWriteRaw();
-    try jw.writer.writeAll(id_raw_json);
-    jw.endWriteRaw();
+    try ow.kvStr("jsonrpc", "2.0");
+    try ow.kvRaw("id", id_raw_json);
     try jw.objectField("result");
     try jw.beginObject();
     try jw.objectField("content");
     try jw.beginArray();
     try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write("text");
-    try jw.objectField("text");
-    try jw.write(text_payload);
+    try ow.kvStr("type", "text");
+    try ow.kvStr("text", text_payload);
     try jw.endObject();
     try jw.endArray();
-    if (is_error) {
-        try jw.objectField("isError");
-        try jw.write(true);
-    }
+    if (is_error) try ow.kvBool("isError", true);
     try jw.endObject();
-    try jw.endObject();
-    return out.toOwnedSlice();
-}
-
-fn formatToolNotFoundEnvelope(gpa: std.mem.Allocator, msg: []const u8) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    errdefer out.deinit();
-    var jw: std.json.Stringify = .{ .writer = &out.writer };
-    try jw.beginObject();
-    try jw.objectField("schema_version");
-    try jw.write(version.SCHEMA_VERSION);
-    try jw.objectField("ok");
-    try jw.write(false);
-    try jw.objectField("error");
-    try errors.writeErrorObjectJson(errors.make(.not_found, msg, null), &jw);
     try jw.endObject();
     return out.toOwnedSlice();
 }
@@ -246,19 +206,14 @@ fn formatJsonRpcError(gpa: std.mem.Allocator, id_raw: []const u8, code: i32, msg
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     var jw: std.json.Stringify = .{ .writer = &out.writer };
+    var ow = json_util.ObjWriter.init(&jw);
     try jw.beginObject();
-    try jw.objectField("jsonrpc");
-    try jw.write("2.0");
-    try jw.objectField("id");
-    try jw.beginWriteRaw();
-    try jw.writer.writeAll(id_raw);
-    jw.endWriteRaw();
+    try ow.kvStr("jsonrpc", "2.0");
+    try ow.kvRaw("id", id_raw);
     try jw.objectField("error");
     try jw.beginObject();
-    try jw.objectField("code");
-    try jw.write(code);
-    try jw.objectField("message");
-    try jw.write(msg);
+    try ow.kvInt("code", code);
+    try ow.kvStr("message", msg);
     try jw.endObject();
     try jw.endObject();
     return out.toOwnedSlice();

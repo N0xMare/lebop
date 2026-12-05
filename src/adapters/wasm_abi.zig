@@ -36,13 +36,11 @@ export fn lebop_manifest(profile_ptr: ?[*]const u8, profile_len: usize) u64 {
     var ok = false;
     defer if (!ok) out.deinit();
     var jw: std.json.Stringify = .{ .writer = &out.writer };
+    var ow = core.json_util.ObjWriter.init(&jw);
     jw.beginObject() catch return 0;
-    jw.objectField("schema_version") catch return 0;
-    jw.write(core.version.SCHEMA_VERSION) catch return 0;
-    jw.objectField("version") catch return 0;
-    jw.write(core.version.VERSION) catch return 0;
-    jw.objectField("profile") catch return 0;
-    jw.write(@tagName(profile)) catch return 0;
+    ow.kvUsize("schema_version", core.version.SCHEMA_VERSION) catch return 0;
+    ow.kvStr("version", core.version.VERSION) catch return 0;
+    ow.kvStr("profile", @tagName(profile)) catch return 0;
     jw.objectField("tools") catch return 0;
     core.ops.writeToolsArrayJson(profile, false, &jw) catch return 0;
     jw.endObject() catch return 0;
@@ -84,24 +82,17 @@ export fn lebop_ingest_webhook(req_ptr: ?[*]const u8, req_len: usize) u64 {
     if (req_ptr == null or req_len == 0) return 0;
     const raw = req_ptr.?[0..req_len];
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return 0;
+    var parsed = core.json_util.parseValue(alloc, raw) catch return 0;
     defer parsed.deinit();
     if (parsed.value != .object) return 0;
     const obj = parsed.value.object;
 
-    const secret = getStr(obj, "secret") orelse "";
-    const sig = getStr(obj, "signature") orelse "";
-    const body = getStr(obj, "raw_body") orelse "";
-    const delivery_id = getStr(obj, "delivery_id");
-    const event_header = getStr(obj, "event_header");
-    const now_ms: ?i64 = blk: {
-        const v = obj.get("now_ms") orelse break :blk null;
-        break :blk switch (v) {
-            .integer => |n| n,
-            .float => |f| @intFromFloat(f),
-            else => null,
-        };
-    };
+    const secret = core.json_util.getStr(obj, "secret") orelse "";
+    const sig = core.json_util.getStr(obj, "signature") orelse "";
+    const body = core.json_util.getStr(obj, "raw_body") orelse "";
+    const delivery_id = core.json_util.getStr(obj, "delivery_id");
+    const event_header = core.json_util.getStr(obj, "event_header");
+    const now_ms: ?i64 = if (obj.get("now_ms")) |v| core.json_util.parseEpochMs(v) else null;
 
     const res = core.webhook.ingestWebhookJson(alloc, .{
         .secret = secret,
@@ -112,12 +103,4 @@ export fn lebop_ingest_webhook(req_ptr: ?[*]const u8, req_len: usize) u64 {
         .raw_body = body,
     }) catch return 0;
     return packSlice(res);
-}
-
-fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const v = obj.get(key) orelse return null;
-    return switch (v) {
-        .string => |s| s,
-        else => null,
-    };
 }

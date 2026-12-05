@@ -54,15 +54,15 @@ bun run test:workerd
 - **`src/core/`** — **Pure Sans-IO library (`lebop_core`)**. Zero OS, filesystem, or network imports; compiles identically for native and `wasm32-freestanding`.
   - `ops.zig` is the single comptime source of truth for all operations (`ALL_OPS`): CLI verbs, MCP tool names, `compact`/`core`/`full` profiles, safety flags, strict field validation, and comptime JSON Schema generation.
   - `session.zig` & `ports.zig` implement the arena-owned Step/Effect state machine (`http_batch`, `sleep`, `done`, `error`) so native (`std.http.Client`) and Cloudflare Workers (`Promise.all(fetch)`) execute identical logic without JSPI.
-  - `toon.zig`, `content_size.zig`, `graphql.zig`, `rate_limit.zig`, `lint.zig`, `patch.zig`, `plan.zig`, `diff.zig`, `yaml.zig`, `regex.zig`, `webhook.zig`, `mcp_proto.zig`, and domain formatters (`ops_workspace.zig`, `ops_projects.zig`, `ops_social.zig`, `ops_extended.zig`).
+  - `json_util.zig`, `toon.zig`, `content_size.zig`, `graphql.zig`, `rate_limit.zig`, `lint.zig`, `patch.zig`, `plan.zig`, `diff.zig`, `yaml.zig`, `regex.zig`, `webhook.zig`, `mcp_proto.zig`, and domain handlers (`ops_workspace.zig`, `ops_projects.zig`, `ops_social.zig`, `ops_domain.zig`, `ops_parity_specs.zig`).
 - **`src/adapters/`** — Platform I/O shells:
   - `native_http.zig` (`std.http.Client` + TLS + remote RPC/MCP HTTP helpers)
   - `native_fs.zig` (`~/.lebop/auth.json`, `config.yaml`, workspace-scoped cache, publish reviews, plan writeback)
   - `wasm_abi.zig` (7-symbol `wasm32-freestanding` export surface with per-handle `ArenaAllocator`)
-- **`src/bin/`** — Native binary entrypoint (`main.zig`, comptime-help `cli.zig`, extended parser `cli_parity.zig`, shared local-FS executor `local_ops.zig`, `mcp_stdio.zig` with optional `--remote` proxy).
-- **`tests/e2e.zig`** — Pure-Zig black-box E2E harness invoked via `zig build e2e [-- --bin <path>] [-- --live]`.
+- **`src/bin/`** — Native binary entrypoint (`main.zig`, comptime-help `cli.zig`, declarative flag router `cli_flags.zig`, shared local-FS executor `local_ops.zig`, `mcp_stdio.zig` with optional `--remote` proxy).
+- **`tests/e2e.zig`** — Pure-Zig black-box E2E harness invoked via `zig build e2e [-- --bin <path>] [-- --live]` (sharing `.env.local` loading via `tests/test_util.zig`).
 - **`tests/schema_check.zig`** — Pure-Zig Linear GraphQL introspection & official `@linear/sdk` `schema.graphql` deprecation auditor invoked via `zig build schema-check [-- --fetch-sdl | --sdl <path>]` (also runs weekly in `.github/workflows/canary.yml`).
-- **`cloudflare/`** — Self-contained TypeScript adapter (`LebopWorkspaceDO`) wrapping `lebop.wasm` with DO SQLite mirror, webhooks, Streamable HTTP MCP, and atomic leases.
+- **`cloudflare/`** — Self-contained TypeScript adapter (`LebopWorkspaceDO`) wrapping `lebop.wasm` with DO SQLite mirror, metadata TTL cache, webhooks, Streamable HTTP MCP, and atomic leases.
 
 See [`docs/v2-architecture.md`](docs/v2-architecture.md) for architectural contracts and hard budgets.
 
@@ -70,8 +70,8 @@ See [`docs/v2-architecture.md`](docs/v2-architecture.md) for architectural contr
 
 Keep these budgets green when adding operations or code:
 
-- Native `ReleaseSmall` stripped binary: **< 1.5 MiB**
-- `lebop.opt.wasm` (`ReleaseSmall` + `wasm-opt -Oz`): **< 420 KiB** raw / **< 165 KiB** gzip
+- Native `ReleaseSmall` stripped binary: **< 1.2 MiB**
+- `lebop.opt.wasm` (`ReleaseSmall` + `wasm-opt -Oz`): **< 340 KiB** raw / **< 130 KiB** gzip
 - Cold CLI startup (`lebop --version`): **< 5 ms** median
 - External Zig dependencies: **0** (`std` only)
 - Deprecated Linear GraphQL fields used: **0** (enforced by `zig build schema-check`)

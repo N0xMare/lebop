@@ -1,5 +1,6 @@
 const std = @import("std");
 const core = @import("lebop_core");
+const test_util = @import("test_util.zig");
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -73,6 +74,15 @@ pub fn main(init: std.process.Init) !void {
         const bad = try runCli(gpa, arena, io, base_env, bin_path, &.{"nonexistent-cmd"}, &.{});
         try expect(bad.exit_code == 2, "unknown cmd must exit 2");
 
+        // Regression checks: plan --help lists `plan apply` exactly once, and dangling value flags exit 2
+        const plan_help = try runCli(gpa, arena, io, base_env, bin_path, &.{ "plan", "--help", "--format", "json" }, &.{});
+        try expect(plan_help.exit_code == 0, "plan --help --format json failed");
+        const first_pa = std.mem.find(u8, plan_help.stdout, "\"plan apply\"") orelse return error.AssertionFailed;
+        try expect(std.mem.find(u8, plan_help.stdout[first_pa + 12 ..], "\"plan apply\"") == null, "plan --help duplicated plan apply");
+
+        const missing_val = try runCli(gpa, arena, io, base_env, bin_path, &.{ "list", "--limit" }, &.{});
+        try expect(missing_val.exit_code == 2, "dangling value flag must exit 2");
+
         // Comment-preserving YAML config patch
         const tmp_home = try std.fmt.allocPrint(arena, "{s}/home", .{tmp_dir});
         try std.Io.Dir.cwd().createDirPath(io, tmp_home);
@@ -140,9 +150,6 @@ pub fn main(init: std.process.Init) !void {
         try expect(std.mem.eql(u8, getNestedStr(r0, &.{ "result", "serverInfo", "version" }) orelse "", core.version.VERSION), "MCP serverInfo.version mismatch");
         const r2 = try parseJson(arena, compact_lines[2]);
         try expect((getNestedArr(r2, &.{ "result", "tools" }) orelse EMPTY_VALS).len == 3, "compact must expose 3 tools");
-        const r3 = try parseJson(arena, compact_lines[3]);
-        const lint_txt = getNestedStr(r3, &.{ "result", "content" }) orelse "";
-        _ = lint_txt;
         try expect(std.mem.find(u8, compact_lines[3], "\\\"fixed\\\":true") != null, "lebop_call lint_text failed");
         try expect(std.mem.find(u8, compact_lines[4], "\"isError\":true") != null, "unknown tool must set isError");
         try expect(std.mem.find(u8, compact_lines[5], "unrecognized_keys") != null, "unrecognized key envelope mismatch");
@@ -194,7 +201,7 @@ pub fn main(init: std.process.Init) !void {
     var live_passed = false;
 
     if (live) {
-        const dotenv = loadDotEnvLocal(arena, io);
+        const dotenv = test_util.loadDotEnvLocal(arena, io);
         const tok1 = base_env.get("LEBOP_SANDBOX_TOKEN") orelse
             dotenv.get("LEBOP_SANDBOX_TOKEN") orelse
             base_env.get("LINEAR_API_KEY") orelse
@@ -567,24 +574,6 @@ fn runMcpSession(
         if (t.len > 0) try lines.append(arena, try arena.dupe(u8, t));
     }
     return lines.toOwnedSlice(arena);
-}
-
-fn loadDotEnvLocal(arena: std.mem.Allocator, io: std.Io) std.StringHashMapUnmanaged([]const u8) {
-    var map = std.StringHashMapUnmanaged([]const u8){};
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, ".env.local", arena, .limited(256 * 1024)) catch return map;
-    var lines = std.mem.splitScalar(u8, raw, '\n');
-    while (lines.next()) |line_raw| {
-        const line = std.mem.trim(u8, line_raw, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        const eq = std.mem.findScalar(u8, line, '=') orelse continue;
-        const k = std.mem.trim(u8, line[0..eq], " \t");
-        var v = std.mem.trim(u8, line[eq + 1 ..], " \t");
-        if (v.len >= 2 and ((v[0] == '"' and v[v.len - 1] == '"') or (v[0] == '\'' and v[v.len - 1] == '\''))) {
-            v = v[1 .. v.len - 1];
-        }
-        if (k.len > 0 and v.len > 0) map.put(arena, k, v) catch {};
-    }
-    return map;
 }
 
 fn writeFile(io: std.Io, path: []const u8, content: []const u8) !void {

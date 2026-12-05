@@ -48,12 +48,13 @@ function extractLinearWebhookWorkspace(rawBody: string): string | null {
   try {
     const parsed = JSON.parse(rawBody) as { url?: unknown; data?: { url?: unknown } };
     const candidate =
-      typeof parsed.url === "string"
+      typeof parsed?.url === "string"
         ? parsed.url
-        : typeof parsed.data?.url === "string"
+        : typeof parsed?.data?.url === "string"
           ? parsed.data.url
-          : "";
-    const m = candidate.match(/^https:\/\/linear\.app\/([a-zA-Z0-9_-]+)(?:\/|$)/);
+          : null;
+    if (!candidate) return null;
+    const m = /^https:\/\/linear\.app\/([a-zA-Z0-9_-]+)(?:\/|$)/.exec(candidate);
     return m?.[1] ?? null;
   } catch {
     return null;

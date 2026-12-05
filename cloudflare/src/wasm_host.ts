@@ -83,18 +83,32 @@ function unpackSlice(packed: bigint): { ptr: number; len: number } {
 
 export class LebopWasmHost {
   private readonly exports: LebopWasmExports;
+  private poisoned = false;
 
   private constructor(exports: LebopWasmExports) {
     this.exports = exports;
   }
 
+  isPoisoned(): boolean {
+    return this.poisoned;
+  }
+
+  memoryBytes(): number {
+    return this.exports.memory.buffer.byteLength;
+  }
+
   static async instantiate(
     moduleOrBytes: WebAssembly.Module | BufferSource,
   ): Promise<LebopWasmHost> {
-    const instance =
-      moduleOrBytes instanceof WebAssembly.Module
-        ? await WebAssembly.instantiate(moduleOrBytes, {})
-        : (await WebAssembly.instantiate(moduleOrBytes, {})).instance;
+    let instance: WebAssembly.Instance;
+    if (moduleOrBytes instanceof WebAssembly.Module) {
+      instance = await WebAssembly.instantiate(moduleOrBytes, {});
+    } else {
+      const res = (await WebAssembly.instantiate(moduleOrBytes, {})) as unknown as
+        | WebAssembly.Instance
+        | { instance: WebAssembly.Instance };
+      instance = "instance" in res ? res.instance : res;
+    }
     return new LebopWasmHost(instance.exports as unknown as LebopWasmExports);
   }
 
@@ -114,25 +128,42 @@ export class LebopWasmHost {
 
   private readString(slice: { ptr: number; len: number }): string {
     if (slice.ptr === 0 || slice.len === 0) return "";
-    // Copy view before any subsequent Wasm call that might grow memory.
-    const copy = new Uint8Array(this.exports.memory.buffer, slice.ptr, slice.len).slice();
-    return decoder.decode(copy);
+    // TextDecoder.decode reads synchronously before any subsequent Wasm call can grow memory.
+    return decoder.decode(new Uint8Array(this.exports.memory.buffer, slice.ptr, slice.len));
+  }
+
+  private callJsonExport<T>(
+    inputText: string,
+    fn: (ptr: number, len: number) => bigint,
+    label: string,
+  ): T {
+    if (this.poisoned) throw new WebAssembly.RuntimeError("lebop Wasm instance is poisoned");
+    const input = this.writeBytes(encoder.encode(inputText));
+    try {
+      const packed = fn(input.ptr, input.len);
+      if (packed === 0n) throw new Error(`${label} returned null`);
+      const out = unpackSlice(packed);
+      try {
+        return JSON.parse(this.readString(out)) as T;
+      } finally {
+        if (!this.poisoned) this.freeBytes(out);
+      }
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        this.poisoned = true;
+      }
+      throw err;
+    } finally {
+      if (!this.poisoned) this.freeBytes(input);
+    }
   }
 
   manifest(profile: "compact" | "core" | "full" = "core"): Record<string, unknown> {
-    const input = this.writeBytes(encoder.encode(profile));
-    try {
-      const packed = this.exports.lebop_manifest(input.ptr, input.len);
-      if (packed === 0n) throw new Error("lebop_manifest returned null");
-      const out = unpackSlice(packed);
-      try {
-        return JSON.parse(this.readString(out)) as Record<string, unknown>;
-      } finally {
-        this.freeBytes(out);
-      }
-    } finally {
-      this.freeBytes(input);
-    }
+    return this.callJsonExport<Record<string, unknown>>(
+      profile,
+      (ptr, len) => this.exports.lebop_manifest(ptr, len),
+      "lebop_manifest",
+    );
   }
 
   ingestWebhook(req: {
@@ -143,22 +174,15 @@ export class LebopWasmHost {
     event_header?: string;
     now_ms?: number;
   }): WebhookIngestResult {
-    const input = this.writeBytes(encoder.encode(JSON.stringify(req)));
-    try {
-      const packed = this.exports.lebop_ingest_webhook(input.ptr, input.len);
-      if (packed === 0n) throw new Error("lebop_ingest_webhook returned null");
-      const out = unpackSlice(packed);
-      try {
-        return JSON.parse(this.readString(out)) as WebhookIngestResult;
-      } finally {
-        this.freeBytes(out);
-      }
-    } finally {
-      this.freeBytes(input);
-    }
+    return this.callJsonExport<WebhookIngestResult>(
+      JSON.stringify(req),
+      (ptr, len) => this.exports.lebop_ingest_webhook(ptr, len),
+      "lebop_ingest_webhook",
+    );
   }
 
   async runSession(opts: SessionRunOptions): Promise<SessionRunResult> {
+    if (this.poisoned) throw new WebAssembly.RuntimeError("lebop Wasm instance is poisoned");
     const fetchFn = opts.fetchImpl ?? fetch;
     const sleepFn = opts.sleepImpl ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 
@@ -178,8 +202,11 @@ export class LebopWasmHost {
     let handle = 0;
     try {
       handle = this.exports.lebop_session_start(startSlice.ptr, startSlice.len);
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) this.poisoned = true;
+      throw err;
     } finally {
-      this.freeBytes(startSlice);
+      if (!this.poisoned) this.freeBytes(startSlice);
     }
     if (handle === 0) throw new Error("lebop_session_start failed");
 
@@ -194,8 +221,11 @@ export class LebopWasmHost {
           if (packed === 0n) throw new Error("lebop_session_step returned null");
           // Effect slice lives in the Session's arena; read immediately (do NOT lebop_free).
           effectText = this.readString(unpackSlice(packed));
+        } catch (err) {
+          if (err instanceof WebAssembly.RuntimeError) this.poisoned = true;
+          throw err;
         } finally {
-          this.freeBytes(replySlice);
+          if (!this.poisoned) this.freeBytes(replySlice);
         }
 
         const effect = JSON.parse(effectText) as SessionEffect;
@@ -251,7 +281,13 @@ export class LebopWasmHost {
       }
       throw new Error("lebop session exceeded maximum step budget");
     } finally {
-      this.exports.lebop_session_destroy(handle);
+      if (!this.poisoned) {
+        try {
+          this.exports.lebop_session_destroy(handle);
+        } catch (err) {
+          if (err instanceof WebAssembly.RuntimeError) this.poisoned = true;
+        }
+      }
     }
   }
 }

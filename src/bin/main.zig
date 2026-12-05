@@ -9,4 +9,7 @@ pub fn main(init: std.process.Init) !u8 {
 
 test {
     _ = cli;
+    _ = @import("cli_flags.zig");
+    _ = @import("mcp_stdio.zig");
+    _ = @import("local_ops.zig");
 }

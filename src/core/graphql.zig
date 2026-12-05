@@ -1,5 +1,68 @@
 const std = @import("std");
 const errors = @import("errors.zig");
+const json_util = @import("json_util.zig");
+
+/// Comptime GraphQL query/mutation whitespace minifier.
+/// Strips newlines/indentation and redundant spaces around punctuation (`{`, `}`, `(`, `)`, `:`, `,`),
+/// preserving string literals intact and keeping single spaces between identifiers/tokens.
+pub inline fn minifyGql(comptime src: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        var buf: [src.len]u8 = undefined;
+        var out_len: usize = 0;
+        var in_str = false;
+        var esc = false;
+        var pending_space = false;
+
+        for (src) |ch| {
+            if (in_str) {
+                buf[out_len] = ch;
+                out_len += 1;
+                if (esc) {
+                    esc = false;
+                } else if (ch == '\\') {
+                    esc = true;
+                } else if (ch == '"') {
+                    in_str = false;
+                }
+                continue;
+            }
+            if (ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r') {
+                if (out_len > 0) pending_space = true;
+                continue;
+            }
+            if (ch == '"') {
+                if (pending_space and needsSpaceBefore(buf[out_len - 1], ch)) {
+                    buf[out_len] = ' ';
+                    out_len += 1;
+                }
+                pending_space = false;
+                buf[out_len] = ch;
+                out_len += 1;
+                in_str = true;
+                continue;
+            }
+            if (pending_space and needsSpaceBefore(buf[out_len - 1], ch)) {
+                buf[out_len] = ' ';
+                out_len += 1;
+            }
+            pending_space = false;
+            buf[out_len] = ch;
+            out_len += 1;
+        }
+        const final = buf[0..out_len].*;
+        return &final;
+    }
+}
+
+fn isTightPunct(ch: u8) bool {
+    return ch == '{' or ch == '}' or ch == '(' or ch == ')' or ch == ':' or ch == ',' or ch == '[' or ch == ']';
+}
+
+fn needsSpaceBefore(prev: u8, cur: u8) bool {
+    if (isTightPunct(prev) or isTightPunct(cur)) return false;
+    return true;
+}
 
 /// Format Linear's `Authorization` header:
 /// - Personal API Keys (`lin_api_...`) are sent raw without `Bearer `.
@@ -9,7 +72,7 @@ pub fn formatAuthHeader(allocator: std.mem.Allocator, token: []const u8) ![]u8 {
     if (std.mem.startsWith(u8, trimmed, "lin_api_") or std.mem.startsWith(u8, trimmed, "Bearer ")) {
         return allocator.dupe(u8, trimmed);
     }
-    return std.fmt.allocPrint(allocator, "Bearer {s}", .{trimmed});
+    return json_util.concatSlices(allocator, &.{ "Bearer ", trimmed });
 }
 
 /// Build JSON POST body `{"query": "...", "variables": ...}`.
@@ -21,15 +84,10 @@ pub fn buildRequestBody(
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     var jw: std.json.Stringify = .{ .writer = &out.writer };
+    var ow = json_util.ObjWriter.init(&jw);
     try jw.beginObject();
-    try jw.objectField("query");
-    try jw.write(query);
-    if (variables_raw_json) |vars| {
-        try jw.objectField("variables");
-        try jw.beginWriteRaw();
-        try jw.writer.writeAll(vars);
-        jw.endWriteRaw();
-    }
+    try ow.kvStr("query", query);
+    if (variables_raw_json) |vars| try ow.kvRaw("variables", vars);
     try jw.endObject();
     return out.toOwnedSlice();
 }
@@ -45,12 +103,8 @@ pub const GraphqlErrorInfo = struct {
     retry_class: RetryClass,
 };
 
-/// Classify an HTTP status + GraphQL response body into a structured LebopError + retry bucket.
-pub fn classifyResponseError(
-    allocator: std.mem.Allocator,
-    status: u16,
-    body: []const u8,
-) !?GraphqlErrorInfo {
+/// Fast HTTP status check (429 / 401 / 403 / 5xx) before parsing response JSON.
+pub fn classifyHttpStatus(allocator: std.mem.Allocator, status: u16) !?GraphqlErrorInfo {
     if (status == 429) {
         return .{
             .err = errors.make(.rate_limit_error, "Linear API returned HTTP 429 Too Many Requests", "wait briefly and retry, or reduce request fanout"),
@@ -76,22 +130,23 @@ pub fn classifyResponseError(
             .retry_class = .transient,
         };
     }
+    return null;
+}
 
-    // Parse body to check for GraphQL `errors[]` array (Linear often returns HTTP 200 or 400 with GraphQL errors).
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+/// Inspect an already-parsed Linear JSON response for GraphQL `errors[]` or HTTP 4xx errors.
+pub fn classifyParsedBody(
+    allocator: std.mem.Allocator,
+    status: u16,
+    parsed_val: std.json.Value,
+) !?GraphqlErrorInfo {
+    if (parsed_val != .object) {
         if (status >= 400) {
-            const msg = try std.fmt.allocPrint(allocator, "Linear API returned HTTP {d} with non-JSON body", .{status});
-            return .{
-                .err = errors.make(.network_error, msg, null),
-                .retry_class = .none,
-            };
+            const msg = try std.fmt.allocPrint(allocator, "Linear API returned HTTP {d}", .{status});
+            return .{ .err = errors.make(.validation_error, msg, null), .retry_class = .none };
         }
         return null;
-    };
-    defer parsed.deinit();
-
-    if (parsed.value != .object) return null;
-    const errs_val = parsed.value.object.get("errors") orelse {
+    }
+    const errs_val = parsed_val.object.get("errors") orelse {
         if (status >= 400) {
             const msg = try std.fmt.allocPrint(allocator, "Linear API returned HTTP {d}", .{status});
             return .{ .err = errors.make(.validation_error, msg, null), .retry_class = .none };
@@ -108,17 +163,9 @@ pub fn classifyResponseError(
         };
     }
 
-    const msg_raw = if (first.object.get("message")) |mv| (if (mv == .string) mv.string else "GraphQL error") else "GraphQL error";
+    const msg_raw = json_util.getStr(first.object, "message") orelse "GraphQL error";
     const msg = try allocator.dupe(u8, msg_raw);
-
-    var ext_code: ?[]const u8 = null;
-    if (first.object.get("extensions")) |ev| {
-        if (ev == .object) {
-            if (ev.object.get("code")) |cv| {
-                if (cv == .string) ext_code = cv.string;
-            }
-        }
-    }
+    const ext_code = json_util.getNestedStr(first.object, "extensions", "code");
 
     if (ext_code) |c| {
         if (std.ascii.eqlIgnoreCase(c, "RATELIMITED") or std.ascii.eqlIgnoreCase(c, "RATE_LIMITED") or std.ascii.eqlIgnoreCase(c, "TOO_MANY_REQUESTS")) {
@@ -138,7 +185,6 @@ pub fn classifyResponseError(
         }
     }
 
-    // Fallback message matching for Entity not found
     if (std.mem.find(u8, msg, "Entity not found") != null or std.mem.find(u8, msg, "not found") != null) {
         return .{ .err = errors.make(.not_found, msg, "verify the identifier or UUID exists"), .retry_class = .none };
     }
@@ -147,6 +193,24 @@ pub fn classifyResponseError(
         .err = errors.make(.validation_error, msg, null),
         .retry_class = .none,
     };
+}
+
+/// Classify an HTTP status + raw GraphQL response body into a structured LebopError + retry bucket.
+pub fn classifyResponseError(
+    allocator: std.mem.Allocator,
+    status: u16,
+    body: []const u8,
+) !?GraphqlErrorInfo {
+    if (try classifyHttpStatus(allocator, status)) |info| return info;
+    var parsed = json_util.parseValue(allocator, body) catch {
+        if (status >= 400) {
+            const msg = try std.fmt.allocPrint(allocator, "Linear API returned HTTP {d} with non-JSON body", .{status});
+            return .{ .err = errors.make(.network_error, msg, null), .retry_class = .none };
+        }
+        return null;
+    };
+    defer parsed.deinit();
+    return classifyParsedBody(allocator, status, parsed.value);
 }
 
 /// Validate a Linear issue identifier (`TEAM-123` or UUID) to prevent GraphQL alias injection.
@@ -194,4 +258,15 @@ test "isSafeIssueIdentifier validates TEAM-123 and UUIDs" {
     try std.testing.expect(isSafeIssueIdentifier("550e8400-e29b-41d4-a716-446655440000"));
     try std.testing.expect(!isSafeIssueIdentifier("LEB-42\" } mutation {"));
     try std.testing.expect(!isSafeIssueIdentifier(""));
+}
+
+test "minifyGql collapses whitespace while preserving tokens and strings" {
+    const q = comptime minifyGql(
+        \\query ListTeams($first: Int!) {
+        \\  teams(first: $first) {
+        \\    nodes { id key name }
+        \\  }
+        \\}
+    );
+    try std.testing.expectEqualStrings("query ListTeams($first:Int!){teams(first:$first){nodes{id key name}}}", q);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_util = @import("json_util.zig");
 
 pub const RateLimitWindow = struct {
     limit: ?i64 = null,
@@ -62,17 +63,14 @@ pub const RateLimitTelemetry = struct {
 
     pub fn writeMetaJson(self: RateLimitTelemetry, workspace: ?[]const u8, jw: *std.json.Stringify) !void {
         if (!self.observed) return;
+        var ow = json_util.ObjWriter.init(jw);
         try jw.objectField("_meta");
         try jw.beginObject();
         try jw.objectField("linear_api");
         try jw.beginObject();
-        try jw.objectField("request_count");
-        try jw.write(self.requests_made);
+        try ow.kvUsize("request_count", self.requests_made);
         if (workspace) |ws| {
-            try jw.objectField("workspaces");
-            try jw.beginArray();
-            try jw.write(ws);
-            try jw.endArray();
+            try ow.kvStrArr("workspaces", &.{ws});
         }
         try jw.objectField("rate_limit");
         try jw.beginObject();
@@ -95,27 +93,13 @@ pub const RateLimitTelemetry = struct {
 };
 
 fn writeWindowJson(win: RateLimitWindow, jw: *std.json.Stringify) !void {
+    var ow = json_util.ObjWriter.init(jw);
     try jw.beginObject();
-    if (win.name) |n| {
-        try jw.objectField("name");
-        try jw.write(n);
-    }
-    if (win.limit) |v| {
-        try jw.objectField("limit");
-        try jw.write(v);
-    }
-    if (win.remaining) |v| {
-        try jw.objectField("remaining");
-        try jw.write(v);
-    }
-    if (win.used) |v| {
-        try jw.objectField("used");
-        try jw.write(v);
-    }
-    if (win.reset_epoch_ms) |v| {
-        try jw.objectField("reset_epoch_ms");
-        try jw.write(v);
-    }
+    try ow.kvOptStr("name", win.name);
+    try ow.kvOptInt("limit", win.limit);
+    try ow.kvOptInt("remaining", win.remaining);
+    try ow.kvOptInt("used", win.used);
+    try ow.kvOptInt("reset_epoch_ms", win.reset_epoch_ms);
     try jw.endObject();
 }
 

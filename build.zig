@@ -27,6 +27,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .strip = optimize != .debug,
+        .unwind_tables = if (optimize != .debug) .none else null,
+        .single_threaded = if (optimize != .debug) true else null,
         .imports = &.{
             .{ .name = "lebop_core", .module = core_mod },
             .{ .name = "lebop_native", .module = native_adapters_mod },
@@ -81,6 +83,7 @@ pub fn build(b: *std.Build) void {
         .root_module = wasm_mod,
     });
     wasm.entry = .disabled;
+    wasm.stack_size = 128 * 1024;
     const install_wasm = b.addInstallArtifact(wasm, .{
         .dest_dir = .{ .override = .{ .custom = "wasm" } },
     });
@@ -95,6 +98,8 @@ pub fn build(b: *std.Build) void {
     const run_wasm_opt = b.addSystemCommand(&.{
         wasm_opt_bin,
         "-Oz",
+        "--converge",
+        "--merge-similar-functions",
         "--enable-bulk-memory",
         "--enable-sign-ext",
         "--enable-mutable-globals",

@@ -1,5 +1,6 @@
 const std = @import("std");
 const errors = @import("errors.zig");
+const json_util = @import("json_util.zig");
 
 pub const Profile = enum {
     compact,
@@ -15,15 +16,16 @@ pub const Profile = enum {
     }
 };
 
-pub const Safety = struct {
+pub const Safety = packed struct(u8) {
     read_only: bool,
     destructive: bool = false,
     idempotent: bool = true,
     open_world: bool = true,
     confirm_required: bool = false,
+    _pad: u3 = 0,
 };
 
-pub const FieldKind = enum {
+pub const FieldKind = enum(u8) {
     string,
     integer,
     boolean,
@@ -33,14 +35,60 @@ pub const FieldKind = enum {
     any_object,
 };
 
+/// Compact 1-byte integer bounds replacing 32 bytes of `min_int: ?i64` + `max_int: ?i64` per FieldSpec.
+pub const IntBounds = enum(u8) {
+    none,
+    priority_0_4,
+    estimate_0_100,
+    estimate_0_1000,
+    days_0_3650,
+    limit_0_10000,
+    limit_1_100,
+    limit_1_250,
+    bytes_1_10m,
+
+    pub fn minVal(self: IntBounds) ?i64 {
+        return switch (self) {
+            .none => null,
+            .priority_0_4, .estimate_0_100, .estimate_0_1000, .days_0_3650, .limit_0_10000 => 0,
+            .limit_1_100, .limit_1_250, .bytes_1_10m => 1,
+        };
+    }
+
+    pub fn maxVal(self: IntBounds) ?i64 {
+        return switch (self) {
+            .none => null,
+            .priority_0_4 => 4,
+            .estimate_0_100, .limit_1_100 => 100,
+            .estimate_0_1000 => 1000,
+            .days_0_3650 => 3650,
+            .limit_0_10000 => 10_000,
+            .limit_1_250 => 250,
+            .bytes_1_10m => 10_000_000,
+        };
+    }
+};
+
 pub const FieldSpec = struct {
     name: []const u8,
     kind: FieldKind,
     required: bool = false,
+    bounds: IntBounds = .none,
     description: []const u8,
-    min_int: ?i64 = null,
-    max_int: ?i64 = null,
 };
+
+// Shared comptime FieldSpecs (deduplicated across 108 ops).
+pub const F_WORKSPACE: FieldSpec = .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." };
+pub const F_CONFIRM: FieldSpec = .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." };
+pub const F_CURSOR: FieldSpec = .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." };
+pub const F_LINT_FIX: FieldSpec = .{ .name = "lint_fix", .kind = .boolean, .description = "Auto-apply safe Linear renderer fixes." };
+pub const F_LIMIT_250: FieldSpec = .{ .name = "limit", .kind = .integer, .bounds = .limit_1_250, .description = "Max items to return (1..250)." };
+pub const F_MAX_BYTES: FieldSpec = .{ .name = "max_bytes", .kind = .integer, .bounds = .bytes_1_10m, .description = "Per-call UTF-8 byte cap override." };
+pub const F_FULL_CONTENT: FieldSpec = .{ .name = "full_content", .kind = .boolean, .description = "Return full body without truncation." };
+pub const F_INCLUDE_ARCHIVED: FieldSpec = .{ .name = "include_archived", .kind = .boolean, .description = "Include archived items." };
+pub const F_TEAM_OPT: FieldSpec = .{ .name = "team", .kind = .string, .description = "Optional team key filter." };
+pub const F_TEAM_REQ: FieldSpec = .{ .name = "team", .kind = .string, .required = true, .description = "Team key (e.g. LEB)." };
+pub const F_IDENT_REQ: FieldSpec = .{ .name = "identifier", .kind = .string, .required = true, .description = "Issue identifier (TEAM-101) or UUID." };
 
 pub const OpId = enum {
     teams_list,
@@ -177,11 +225,8 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "list_teams",
         .title = "List teams in the Linear workspace",
         .description = "List Linear teams with id, key, name, and description.",
-        .in_core = false,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
-        .fields = &.{
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = true },
+        .fields = &.{F_WORKSPACE},
     },
     .{
         .id = .workspace_explore,
@@ -192,14 +237,14 @@ const BASE_OPS = [_]OpSpec{
         .title = "Explore Linear workspace collections and paths",
         .description = "Browse Linear workspace roots (/, /teams, /projects, /issues, /initiatives, /documents, /cycles) with optional team and search query.",
         .in_core = true,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "path", .kind = .string, .description = "Workspace path (e.g. /, /teams, /projects, /issues, /documents)." },
-            .{ .name = "team", .kind = .string, .description = "Optional team key filter." },
+            F_TEAM_OPT,
             .{ .name = "query", .kind = .string, .description = "Optional search substring filter." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max items to return (default 50)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LIMIT_250,
+            F_CURSOR,
+            F_WORKSPACE,
         },
     },
     .{
@@ -211,12 +256,12 @@ const BASE_OPS = [_]OpSpec{
         .title = "Fetch a Linear workspace item by path",
         .description = "Fetch a concrete workspace resource (/issues/<id>, /projects/<id>, /documents/<id>) with structured manifest and content policy.",
         .in_core = true,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "path", .kind = .string, .required = true, .description = "Concrete item path (/issues/LEB-1, /projects/<uuid>, /documents/<uuid>, or LEB-1)." },
-            .{ .name = "full_content", .kind = .boolean, .description = "Return full body without truncation." },
-            .{ .name = "max_bytes", .kind = .integer, .min_int = 1, .max_int = 10_000_000, .description = "Per-call UTF-8 byte cap override." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_FULL_CONTENT,
+            F_MAX_BYTES,
+            F_WORKSPACE,
         },
     },
     .{
@@ -228,18 +273,18 @@ const BASE_OPS = [_]OpSpec{
         .title = "Get one or more Linear issues",
         .description = "Get issue(s) by TEAM-NN or UUID. Dense shell (64 KiB cap; supports per-call max_bytes, fields projection, and batched identifiers).",
         .in_core = true,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "identifier", .kind = .string, .description = "Single issue identifier (TEAM-101) or UUID." },
             .{ .name = "identifiers", .kind = .string_array, .description = "Batch of issue identifiers/UUIDs fetched in one aliased GraphQL query." },
             .{ .name = "include_comments", .kind = .boolean, .description = "Include issue comments (default false)." },
             .{ .name = "include_relations", .kind = .boolean, .description = "Include outbound/inbound relations (default false on MCP, true on CLI)." },
-            .{ .name = "full_content", .kind = .boolean, .description = "Return full description on wire without truncation." },
-            .{ .name = "max_bytes", .kind = .integer, .min_int = 1, .max_int = 10_000_000, .description = "Per-call UTF-8 byte cap override (default 65536)." },
+            F_FULL_CONTENT,
+            F_MAX_BYTES,
             .{ .name = "fields", .kind = .string, .description = "Optional comma-separated projection (e.g. identifier,title,state,priority)." },
             .{ .name = "content_file", .kind = .string, .description = "Optional host path for full body export (native CLI)." },
             .{ .name = "fresh", .kind = .boolean, .description = "Bypass DO SQLite mirror and force live Linear GraphQL read." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -251,9 +296,9 @@ const BASE_OPS = [_]OpSpec{
         .title = "List Linear issues by filter",
         .description = "Filter Linear issues in one GraphQL round-trip. Dense tabular TOON output by default.",
         .in_core = true,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
-            .{ .name = "team", .kind = .string, .description = "Team key filter (e.g. LEB)." },
+            F_TEAM_OPT,
             .{ .name = "all_teams", .kind = .boolean, .description = "Query across all teams (omits team filter)." },
             .{ .name = "state", .kind = .string, .description = "Filter by exact workflow state name." },
             .{ .name = "state_type", .kind = .string, .description = "Filter by state type (triage|backlog|unstarted|started|completed|canceled)." },
@@ -262,14 +307,14 @@ const BASE_OPS = [_]OpSpec{
             .{ .name = "assignee", .kind = .string, .description = "Assignee email or name." },
             .{ .name = "unassigned", .kind = .boolean, .description = "Only unassigned issues." },
             .{ .name = "label", .kind = .string_array, .description = "Match issues having any of these label names." },
-            .{ .name = "priority", .kind = .integer, .min_int = 0, .max_int = 4, .description = "Priority 0 (none) .. 4 (low); 1=urgent." },
+            .{ .name = "priority", .kind = .integer, .bounds = .priority_0_4, .description = "Priority 0 (none) .. 4 (low); 1=urgent." },
             .{ .name = "search", .kind = .string, .description = "Substring match on searchableContent." },
-            .{ .name = "include_archived", .kind = .boolean, .description = "Include archived issues." },
-            .{ .name = "limit", .kind = .integer, .min_int = 0, .max_int = 10_000, .description = "Max issues to return (default 50)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
+            F_INCLUDE_ARCHIVED,
+            .{ .name = "limit", .kind = .integer, .bounds = .limit_0_10000, .description = "Max issues to return (default 50)." },
+            F_CURSOR,
             .{ .name = "fields", .kind = .string, .description = "Projection: default | full | comma-separated field names." },
             .{ .name = "fresh", .kind = .boolean, .description = "Bypass DO SQLite mirror and query Linear live." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -281,19 +326,19 @@ const BASE_OPS = [_]OpSpec{
         .title = "Update one or more fields on a Linear issue",
         .description = "Multi-field issue update in 1 mutation. Supports surgical description_patch ([{old,new}]), optional expected_updated_at CAS guard, and lint_fix.",
         .in_core = true,
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
-            .{ .name = "identifier", .kind = .string, .required = true, .description = "Issue identifier (TEAM-101) or UUID." },
+            F_IDENT_REQ,
             .{ .name = "title", .kind = .string, .description = "New title." },
             .{ .name = "description", .kind = .string, .description = "Full replacement markdown description." },
             .{ .name = "description_patch", .kind = .patch_array, .description = "Surgical [{old, new, replace_all?}] patches applied to existing description." },
-            .{ .name = "priority", .kind = .integer, .min_int = 0, .max_int = 4, .description = "Priority 0..4." },
-            .{ .name = "estimate", .kind = .integer, .min_int = 0, .max_int = 1000, .description = "Point estimate." },
+            .{ .name = "priority", .kind = .integer, .bounds = .priority_0_4, .description = "Priority 0..4." },
+            .{ .name = "estimate", .kind = .integer, .bounds = .estimate_0_1000, .description = "Point estimate." },
             .{ .name = "state_id", .kind = .string, .description = "Workflow state UUID." },
             .{ .name = "due_date", .kind = .string, .description = "Due date YYYY-MM-DD." },
             .{ .name = "expected_updated_at", .kind = .string, .description = "Optional ISO updatedAt CAS preflight guard." },
-            .{ .name = "lint_fix", .kind = .boolean, .description = "Auto-apply safe Linear renderer fixes (L001/L002/L006) before mutating." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LINT_FIX,
+            F_WORKSPACE,
         },
     },
     .{
@@ -305,22 +350,22 @@ const BASE_OPS = [_]OpSpec{
         .title = "Create a new Linear issue",
         .description = "Create a Linear issue on a team with optional state, project, priority, estimate, labels, due_date, parent_id, and lint_fix.",
         .in_core = true,
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = false, .open_world = true },
+        .safety = .{ .read_only = false, .idempotent = false },
         .fields = &.{
-            .{ .name = "team", .kind = .string, .required = true, .description = "Team key (e.g. LEB)." },
+            F_TEAM_REQ,
             .{ .name = "title", .kind = .string, .required = true, .description = "Issue title." },
             .{ .name = "description", .kind = .string, .description = "Markdown description." },
             .{ .name = "state", .kind = .string, .description = "Workflow state name (resolved on team)." },
             .{ .name = "state_id", .kind = .string, .description = "Workflow state UUID." },
-            .{ .name = "priority", .kind = .integer, .min_int = 0, .max_int = 4, .description = "Priority 0..4 (1=urgent)." },
-            .{ .name = "estimate", .kind = .integer, .min_int = 0, .max_int = 1000, .description = "Point estimate." },
+            .{ .name = "priority", .kind = .integer, .bounds = .priority_0_4, .description = "Priority 0..4 (1=urgent)." },
+            .{ .name = "estimate", .kind = .integer, .bounds = .estimate_0_1000, .description = "Point estimate." },
             .{ .name = "project", .kind = .string, .description = "Project name (resolved on team)." },
             .{ .name = "project_id", .kind = .string, .description = "Project UUID." },
             .{ .name = "labels", .kind = .string_array, .description = "Label names to attach (resolved on team)." },
             .{ .name = "due_date", .kind = .string, .description = "Due date YYYY-MM-DD." },
             .{ .name = "parent_id", .kind = .string, .description = "Optional parent issue UUID." },
-            .{ .name = "lint_fix", .kind = .boolean, .description = "Auto-apply safe Linear renderer fixes before creating." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LINT_FIX,
+            F_WORKSPACE,
         },
     },
     .{
@@ -331,13 +376,8 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "archive_issue",
         .title = "Archive a Linear issue",
         .description = "Archive a Linear issue by identifier or UUID. Requires confirm=true.",
-        .in_core = false,
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = true, .open_world = true, .confirm_required = true },
-        .fields = &.{
-            .{ .name = "identifier", .kind = .string, .required = true, .description = "Issue identifier (TEAM-101) or UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = false, .destructive = true, .confirm_required = true },
+        .fields = &.{ F_IDENT_REQ, F_CONFIRM, F_WORKSPACE },
     },
     .{
         .id = .comments_list,
@@ -348,13 +388,8 @@ const BASE_OPS = [_]OpSpec{
         .title = "List comments on a Linear issue",
         .description = "List comments for a Linear issue with author, timestamps, body, and reply parent_id.",
         .in_core = true,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
-        .fields = &.{
-            .{ .name = "identifier", .kind = .string, .required = true, .description = "Issue identifier (TEAM-101) or UUID." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max comments to return (default 50)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = true },
+        .fields = &.{ F_IDENT_REQ, F_LIMIT_250, F_CURSOR, F_WORKSPACE },
     },
     .{
         .id = .comments_add,
@@ -365,13 +400,13 @@ const BASE_OPS = [_]OpSpec{
         .title = "Add a comment to a Linear issue",
         .description = "Post a markdown comment (or threaded reply) to a Linear issue. Supports lint_fix.",
         .in_core = true,
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = false, .open_world = true },
+        .safety = .{ .read_only = false, .idempotent = false },
         .fields = &.{
-            .{ .name = "identifier", .kind = .string, .required = true, .description = "Issue identifier (TEAM-101) or UUID." },
+            F_IDENT_REQ,
             .{ .name = "body", .kind = .string, .required = true, .description = "Markdown comment body (non-empty)." },
             .{ .name = "parent_id", .kind = .string, .description = "Optional parent comment UUID for threaded replies." },
-            .{ .name = "lint_fix", .kind = .boolean, .description = "Auto-apply safe Linear renderer fixes before posting." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LINT_FIX,
+            F_WORKSPACE,
         },
     },
     .{
@@ -383,15 +418,15 @@ const BASE_OPS = [_]OpSpec{
         .title = "List Linear projects",
         .description = "List projects for a team or across the entire workspace with pagination.",
         .in_core = true,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
-            .{ .name = "team", .kind = .string, .description = "Optional team key filter." },
+            F_TEAM_OPT,
             .{ .name = "all_teams", .kind = .boolean, .description = "List across all teams." },
             .{ .name = "state", .kind = .string, .description = "Optional project state filter." },
-            .{ .name = "include_archived", .kind = .boolean, .description = "Include archived projects." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max projects to return (default 50)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_INCLUDE_ARCHIVED,
+            F_LIMIT_250,
+            F_CURSOR,
+            F_WORKSPACE,
         },
     },
     .{
@@ -403,12 +438,12 @@ const BASE_OPS = [_]OpSpec{
         .title = "Get a Linear project by UUID",
         .description = "Fetch project metadata, lead, teams, description, and full content with content-size policy.",
         .in_core = true,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Project UUID." },
-            .{ .name = "full_content", .kind = .boolean, .description = "Return full content without truncation." },
-            .{ .name = "max_bytes", .kind = .integer, .min_int = 1, .max_int = 10_000_000, .description = "Per-call UTF-8 byte cap override." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_FULL_CONTENT,
+            F_MAX_BYTES,
+            F_WORKSPACE,
         },
     },
     .{
@@ -420,12 +455,12 @@ const BASE_OPS = [_]OpSpec{
         .title = "Search Linear issues",
         .description = "Search issues via Linear semantic search with automatic fallback to searchableContent filter.",
         .in_core = true,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "query", .kind = .string, .required = true, .description = "Search query string." },
-            .{ .name = "team", .kind = .string, .description = "Optional team key filter." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 100, .description = "Max hits to return (default 20)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_TEAM_OPT,
+            .{ .name = "limit", .kind = .integer, .bounds = .limit_1_100, .description = "Max hits to return (default 20)." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -437,13 +472,13 @@ const BASE_OPS = [_]OpSpec{
         .title = "List audit history for a Linear issue",
         .description = "Flatten Linear issue history into dense tabular rows (at, actor, kind, from, to).",
         .in_core = true,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
-            .{ .name = "identifier", .kind = .string, .required = true, .description = "Issue identifier (TEAM-101) or UUID." },
+            F_IDENT_REQ,
             .{ .name = "since", .kind = .string, .description = "Optional ISO-8601 timestamp lower bound." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max history entries to fetch (default 50)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LIMIT_250,
+            F_CURSOR,
+            F_WORKSPACE,
         },
     },
     .{
@@ -455,14 +490,14 @@ const BASE_OPS = [_]OpSpec{
         .title = "Hydrate a batch of Linear issues",
         .description = "Pull full metadata, description, comments, and relations for one or more issues (supports TEAM-1..TEAM-5 ranges) in one aliased query.",
         .in_core = true,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "identifiers", .kind = .string_array, .required = true, .description = "Issue identifiers, UUIDs, or TEAM-N..TEAM-M ranges." },
             .{ .name = "include_comments", .kind = .boolean, .description = "Include comments (default true)." },
             .{ .name = "include_relations", .kind = .boolean, .description = "Include relations (default true)." },
-            .{ .name = "full_content", .kind = .boolean, .description = "Return full descriptions without truncation (default true)." },
-            .{ .name = "max_bytes", .kind = .integer, .min_int = 1, .max_int = 10_000_000, .description = "Per-call UTF-8 byte cap override." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_FULL_CONTENT,
+            F_MAX_BYTES,
+            F_WORKSPACE,
         },
     },
     .{
@@ -474,11 +509,11 @@ const BASE_OPS = [_]OpSpec{
         .title = "Check cache freshness and remote CAS conflicts",
         .description = "Compare cached issue snapshots against live Linear updatedAt timestamps to classify clean, modified, stale, and remote_conflicts.",
         .in_core = true,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "cached_issues", .kind = .object_array, .description = "Snapshot entries [{identifier, updated_at, local_modified?}]; hydrated automatically by CLI/DO." },
-            .{ .name = "team", .kind = .string, .description = "Optional team filter." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_TEAM_OPT,
+            F_WORKSPACE,
         },
     },
     .{
@@ -490,11 +525,11 @@ const BASE_OPS = [_]OpSpec{
         .title = "Review staged Linear changes with Myers diff and CAS check",
         .description = "Validate staged changes/plans, compute Myers unified diffs and CAS conflicts, and mint a review_id + content_hash for guarded publish.",
         .in_core = true,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "changes", .kind = .object_array, .description = "Staged mutations [{op: update|create|comment|archive, identifier?, team?, title?, description?, priority?, estimate?, state_id?, due_date?, body?, expected_updated_at?}]." },
             .{ .name = "plan_files", .kind = .object_array, .description = "Optional declarative plan files [{name, content}] to validate." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -506,13 +541,13 @@ const BASE_OPS = [_]OpSpec{
         .title = "Apply a reviewed batch of Linear changes",
         .description = "Verify review_id + content_hash + confirm=true and execute the reviewed mutations against Linear.",
         .in_core = true,
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = false, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .idempotent = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "review_id", .kind = .string, .required = true, .description = "Review ID returned by review_linear_changes." },
             .{ .name = "content_hash", .kind = .string, .required = true, .description = "SHA-256 content_hash from review_linear_changes." },
             .{ .name = "confirm", .kind = .boolean, .required = true, .description = "Explicit confirmation required (true)." },
             .{ .name = "changes", .kind = .object_array, .description = "Reviewed change array (auto-hydrated by DO/CLI from saved review_id when omitted)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -523,8 +558,7 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "plan_validate",
         .title = "Validate a declarative markdown plan directory",
         .description = "Parse _project.md + *.md frontmatter, check slug/ref integrity, detect parent cycles via Kahn topo-sort, and lint markdown bodies.",
-        .in_core = false,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = false },
+        .safety = .{ .read_only = true, .open_world = false },
         .fields = &.{
             .{ .name = "dir", .kind = .string, .description = "Local plan directory path (native CLI / stdio MCP)." },
             .{ .name = "files", .kind = .object_array, .description = "Virtual plan files [{name, content}] (works everywhere including Wasm)." },
@@ -538,14 +572,13 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "lint_text",
         .title = "Lint markdown for Linear renderer quirks",
         .description = "Checks Linear renderer quirks (L001/L002/L003/L005/L006) and optionally applies fixpoint safe rewrites.",
-        .in_core = false,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = false },
+        .safety = .{ .read_only = true, .open_world = false },
         .fields = &.{
             .{ .name = "content", .kind = .string, .required = true, .description = "Markdown text to lint." },
             .{ .name = "fix", .kind = .boolean, .description = "Apply safe fixes and return fixed_content + remaining warnings." },
         },
     },
-    // --- Phase 3 Extended Non-Core Surface (in_core=false; available in full profile, compact lebop_call, CLI, and DO) ---
+    // --- Phase 3 Extended Non-Core Surface ---
     .{
         .id = .teams_get,
         .op_name = "teams.get",
@@ -554,12 +587,8 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "get_team",
         .title = "Inspect a Linear team (states, labels, projects)",
         .description = "Fetch team metadata including workflow states, labels, and projects in one GraphQL call.",
-        .in_core = false,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
-        .fields = &.{
-            .{ .name = "team", .kind = .string, .required = true, .description = "Team key (e.g. LEB)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = true },
+        .fields = &.{ F_TEAM_REQ, F_WORKSPACE },
     },
     .{
         .id = .users_viewer,
@@ -569,11 +598,8 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "whoami",
         .title = "Inspect authenticated Linear viewer and organization",
         .description = "Return the authenticated Linear user profile and active workspace organization.",
-        .in_core = false,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
-        .fields = &.{
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = true },
+        .fields = &.{F_WORKSPACE},
     },
     .{
         .id = .users_list,
@@ -583,13 +609,8 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "list_users",
         .title = "List Linear workspace users",
         .description = "List users in the Linear workspace with id, name, email, active, and admin flags.",
-        .in_core = false,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
-        .fields = &.{
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max users to return (default 50)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = true },
+        .fields = &.{ F_LIMIT_250, F_CURSOR, F_WORKSPACE },
     },
     .{
         .id = .cycles_list,
@@ -599,15 +620,14 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "list_cycles",
         .title = "List Linear cycles",
         .description = "List cycles filtered by team and optional active-only flag.",
-        .in_core = false,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
-            .{ .name = "team", .kind = .string, .description = "Optional team key filter." },
+            F_TEAM_OPT,
             .{ .name = "active", .kind = .boolean, .description = "Return only active cycles." },
-            .{ .name = "include_archived", .kind = .boolean, .description = "Include archived cycles." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max cycles to return (default 50)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_INCLUDE_ARCHIVED,
+            F_LIMIT_250,
+            F_CURSOR,
+            F_WORKSPACE,
         },
     },
     .{
@@ -618,14 +638,13 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "list_labels",
         .title = "List Linear issue labels",
         .description = "List issue labels (team-scoped includes workspace-scoped labels automatically).",
-        .in_core = false,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
-            .{ .name = "team", .kind = .string, .description = "Optional team key filter (includes workspace labels)." },
+            F_TEAM_OPT,
             .{ .name = "workspace_only", .kind = .boolean, .description = "Return only workspace-scoped labels." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max labels to return (default 100)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LIMIT_250,
+            F_CURSOR,
+            F_WORKSPACE,
         },
     },
     .{
@@ -636,14 +655,13 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "create_label",
         .title = "Create a Linear issue label",
         .description = "Create a workspace-scoped or team-scoped issue label (non-retryable).",
-        .in_core = false,
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = false, .open_world = true },
+        .safety = .{ .read_only = false, .idempotent = false },
         .fields = &.{
             .{ .name = "name", .kind = .string, .required = true, .description = "Label name." },
-            .{ .name = "team", .kind = .string, .description = "Optional team key (omitted = workspace-scoped)." },
+            F_TEAM_OPT,
             .{ .name = "color", .kind = .string, .description = "Optional hex color (e.g. #2563EB)." },
             .{ .name = "description", .kind = .string, .description = "Optional label description." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -654,12 +672,11 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "delete_label",
         .title = "Delete a Linear issue label",
         .description = "Delete an issue label by UUID. Requires confirm=true.",
-        .in_core = false,
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Label UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     .{
@@ -670,13 +687,12 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "list_milestones",
         .title = "List Linear project milestones",
         .description = "List milestones for a project UUID or across workspace.",
-        .in_core = false,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "project_id", .kind = .string, .description = "Optional project UUID filter." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max milestones to return (default 50)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LIMIT_250,
+            F_CURSOR,
+            F_WORKSPACE,
         },
     },
     .{
@@ -687,14 +703,13 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "create_milestone",
         .title = "Create a Linear project milestone",
         .description = "Create a milestone on a project UUID (non-retryable).",
-        .in_core = false,
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = false, .open_world = true },
+        .safety = .{ .read_only = false, .idempotent = false },
         .fields = &.{
             .{ .name = "project_id", .kind = .string, .required = true, .description = "Project UUID." },
             .{ .name = "name", .kind = .string, .required = true, .description = "Milestone name." },
             .{ .name = "description", .kind = .string, .description = "Optional description." },
             .{ .name = "target_date", .kind = .string, .description = "Optional ISO target date (YYYY-MM-DD)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -705,14 +720,13 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "list_documents",
         .title = "List Linear documents",
         .description = "List documents with optional project filter and pagination.",
-        .in_core = false,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "project_id", .kind = .string, .description = "Optional project UUID filter." },
-            .{ .name = "include_archived", .kind = .boolean, .description = "Include archived documents." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max documents to return (default 50)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_INCLUDE_ARCHIVED,
+            F_LIMIT_250,
+            F_CURSOR,
+            F_WORKSPACE,
         },
     },
     .{
@@ -723,13 +737,12 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "get_document",
         .title = "Get a Linear document by UUID",
         .description = "Fetch a Linear document with content-size policy.",
-        .in_core = false,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Document UUID." },
-            .{ .name = "full_content", .kind = .boolean, .description = "Return full body without truncation." },
-            .{ .name = "max_bytes", .kind = .integer, .min_int = 1, .max_int = 10_000_000, .description = "Per-call UTF-8 byte cap." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_FULL_CONTENT,
+            F_MAX_BYTES,
+            F_WORKSPACE,
         },
     },
     .{
@@ -740,15 +753,14 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "create_document",
         .title = "Create a Linear document",
         .description = "Create a document scoped to a project_id or issue_id (supports lint_fix; non-retryable).",
-        .in_core = false,
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = false, .open_world = true },
+        .safety = .{ .read_only = false, .idempotent = false },
         .fields = &.{
             .{ .name = "title", .kind = .string, .required = true, .description = "Document title." },
             .{ .name = "content", .kind = .string, .description = "Markdown document content." },
             .{ .name = "project_id", .kind = .string, .description = "Project UUID scope." },
             .{ .name = "issue_id", .kind = .string, .description = "Issue UUID or identifier scope." },
-            .{ .name = "lint_fix", .kind = .boolean, .description = "Auto-apply safe Linear renderer fixes." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LINT_FIX,
+            F_WORKSPACE,
         },
     },
     .{
@@ -759,14 +771,8 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "list_initiatives",
         .title = "List Linear initiatives",
         .description = "List workspace initiatives with status, owner, and target date.",
-        .in_core = false,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
-        .fields = &.{
-            .{ .name = "include_archived", .kind = .boolean, .description = "Include archived initiatives." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max initiatives to return (default 50)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = true },
+        .fields = &.{ F_INCLUDE_ARCHIVED, F_LIMIT_250, F_CURSOR, F_WORKSPACE },
     },
     .{
         .id = .initiatives_get,
@@ -776,11 +782,10 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "get_initiative",
         .title = "Get a Linear initiative by UUID",
         .description = "Fetch an initiative and its linked projects using Linear's archive-resilient filter query.",
-        .in_core = false,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Initiative UUID." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -791,13 +796,12 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "add_relation",
         .title = "Link two Linear issues",
         .description = "Create a blocks, blocked_by, related, or duplicate relation between two issues (resolves identifiers automatically).",
-        .in_core = false,
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "identifier", .kind = .string, .required = true, .description = "Source issue identifier (TEAM-1) or UUID." },
             .{ .name = "target", .kind = .string, .required = true, .description = "Target issue identifier (TEAM-2) or UUID." },
             .{ .name = "type", .kind = .string, .required = true, .description = "Relation kind: blocks | blocked_by | related | duplicate." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -808,12 +812,11 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "delete_relation",
         .title = "Delete an issue relation by UUID",
         .description = "Remove an issue relation by relation UUID. Requires confirm=true.",
-        .in_core = false,
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "IssueRelation UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     .{
@@ -824,10 +827,9 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "create_project",
         .title = "Create a Linear project",
         .description = "Create a Linear project attached to a team key (non-retryable).",
-        .in_core = false,
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = false, .open_world = true },
+        .safety = .{ .read_only = false, .idempotent = false },
         .fields = &.{
-            .{ .name = "team", .kind = .string, .required = true, .description = "Team key (e.g. LEB)." },
+            F_TEAM_REQ,
             .{ .name = "name", .kind = .string, .required = true, .description = "Project name." },
             .{ .name = "description", .kind = .string, .description = "Short project summary." },
             .{ .name = "content", .kind = .string, .description = "Full project markdown content." },
@@ -835,7 +837,7 @@ const BASE_OPS = [_]OpSpec{
             .{ .name = "status_id", .kind = .string, .description = "Optional Linear ProjectStatus UUID (skips name resolution)." },
             .{ .name = "start_date", .kind = .string, .description = "Optional ISO start date." },
             .{ .name = "target_date", .kind = .string, .description = "Optional ISO target date." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -846,8 +848,7 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "update_project",
         .title = "Update a Linear project",
         .description = "Update metadata or markdown content on an existing project UUID.",
-        .in_core = false,
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Project UUID." },
             .{ .name = "name", .kind = .string, .description = "New project name." },
@@ -857,7 +858,7 @@ const BASE_OPS = [_]OpSpec{
             .{ .name = "status_id", .kind = .string, .description = "New Linear ProjectStatus UUID." },
             .{ .name = "start_date", .kind = .string, .description = "New start date." },
             .{ .name = "target_date", .kind = .string, .description = "New target date." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -869,13 +870,13 @@ const BASE_OPS = [_]OpSpec{
         .title = "Execute raw Linear GraphQL query or guarded mutation",
         .description = "GraphQL escape hatch. Mutations require allow_mutation=true and confirm=true.",
         .in_core = true,
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = false, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .idempotent = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "query", .kind = .string, .required = true, .description = "GraphQL document string." },
             .{ .name = "variables", .kind = .any_object, .description = "Optional GraphQL variables object." },
             .{ .name = "allow_mutation", .kind = .boolean, .description = "Explicit opt-in required for GraphQL mutations." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required for GraphQL mutations." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     // --- Progressive compact (3-tool) discovery profile ---
@@ -887,9 +888,8 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "lebop_catalog",
         .title = "List available lebop operations densely",
         .description = "Progressive discovery: returns dense operation catalog filtered by optional domain.",
-        .in_core = false,
         .in_compact = true,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = false },
+        .safety = .{ .read_only = true, .open_world = false },
         .fields = &.{
             .{ .name = "domain", .kind = .string, .description = "Optional domain filter (issues, teams, lint, raw)." },
         },
@@ -902,9 +902,8 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "lebop_schema",
         .title = "Inspect JSON Schema for one lebop operation",
         .description = "Returns the exact input schema and safety annotations for a named operation or MCP tool.",
-        .in_core = false,
         .in_compact = true,
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = false },
+        .safety = .{ .read_only = true, .open_world = false },
         .fields = &.{
             .{ .name = "op", .kind = .string, .required = true, .description = "Operation id (e.g. issues.get) or MCP tool name (e.g. get_issue)." },
         },
@@ -917,9 +916,8 @@ const BASE_OPS = [_]OpSpec{
         .mcp_tool = "lebop_call",
         .title = "Invoke any lebop operation by name",
         .description = "Universal typed dispatcher for progressive compact mode with strict schema validation.",
-        .in_core = false,
         .in_compact = true,
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = false, .open_world = true },
+        .safety = .{ .read_only = false, .idempotent = false },
         .fields = &.{
             .{ .name = "op", .kind = .string, .required = true, .description = "Operation id or MCP tool name." },
             .{ .name = "arguments", .kind = .any_object, .description = "Arguments object validated against the operation schema." },
@@ -929,21 +927,38 @@ const BASE_OPS = [_]OpSpec{
 
 pub const ALL_OPS = BASE_OPS ++ @import("ops_parity_specs.zig").PARITY_OPS;
 
-pub fn findByOpOrTool(name: []const u8) ?*const OpSpec {
-    const canonical: []const u8 = if (std.mem.eql(u8, name, "get_viewer"))
-        "whoami"
-    else if (std.mem.eql(u8, name, "create_relation"))
-        "add_relation"
-    else if (std.mem.eql(u8, name, "validate_plan"))
-        "plan_validate"
-    else
-        name;
-    for (&ALL_OPS) |*op| {
-        if (std.mem.eql(u8, op.op_name, canonical) or (op.mcp_tool.len > 0 and std.mem.eql(u8, op.mcp_tool, canonical))) {
-            return op;
-        }
+const OP_INDEX_MAP = blk: {
+    @setEvalBranchQuota(50_000);
+    var count: usize = 3;
+    for (ALL_OPS) |op| {
+        count += 1;
+        if (op.mcp_tool.len > 0 and !std.mem.eql(u8, op.mcp_tool, op.op_name)) count += 1;
     }
-    return null;
+    var kvs: [count]struct { []const u8, usize } = undefined;
+    var n: usize = 0;
+    var viewer_idx: usize = 0;
+    var rel_idx: usize = 0;
+    var plan_idx: usize = 0;
+    for (ALL_OPS, 0..) |op, idx| {
+        kvs[n] = .{ op.op_name, idx };
+        n += 1;
+        if (op.mcp_tool.len > 0 and !std.mem.eql(u8, op.mcp_tool, op.op_name)) {
+            kvs[n] = .{ op.mcp_tool, idx };
+            n += 1;
+        }
+        if (op.id == .users_viewer) viewer_idx = idx;
+        if (op.id == .relations_create) rel_idx = idx;
+        if (op.id == .plan_validate) plan_idx = idx;
+    }
+    kvs[n] = .{ "get_viewer", viewer_idx };
+    kvs[n + 1] = .{ "create_relation", rel_idx };
+    kvs[n + 2] = .{ "validate_plan", plan_idx };
+    break :blk std.StaticStringMap(usize).initComptime(kvs);
+};
+
+pub fn findByOpOrTool(name: []const u8) ?*const OpSpec {
+    const idx = OP_INDEX_MAP.get(name) orelse return null;
+    return &ALL_OPS[idx];
 }
 
 pub fn includedInProfile(op: *const OpSpec, profile: Profile) bool {
@@ -957,92 +972,37 @@ pub fn includedInProfile(op: *const OpSpec, profile: Profile) bool {
 
 /// Emit JSON Schema object for one operation directly from its comptime `FieldSpec` list.
 pub fn writeInputSchemaJson(op: *const OpSpec, jw: *std.json.Stringify) !void {
+    var ow = json_util.ObjWriter.init(jw);
     try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write("object");
+    try ow.kvStr("type", "object");
     try jw.objectField("properties");
     try jw.beginObject();
     for (op.fields) |f| {
         try jw.objectField(f.name);
         try jw.beginObject();
         switch (f.kind) {
-            .string => {
-                try jw.objectField("type");
-                try jw.write("string");
-            },
+            .string => try ow.kvStr("type", "string"),
+            .boolean => try ow.kvStr("type", "boolean"),
+            .any_object => try ow.kvStr("type", "object"),
             .integer => {
-                try jw.objectField("type");
-                try jw.write("integer");
-                if (f.min_int) |mn| {
-                    try jw.objectField("minimum");
-                    try jw.write(mn);
-                }
-                if (f.max_int) |mx| {
-                    try jw.objectField("maximum");
-                    try jw.write(mx);
-                }
-            },
-            .boolean => {
-                try jw.objectField("type");
-                try jw.write("boolean");
+                try ow.kvStr("type", "integer");
+                try ow.kvOptInt("minimum", f.bounds.minVal());
+                try ow.kvOptInt("maximum", f.bounds.maxVal());
             },
             .string_array => {
-                try jw.objectField("type");
-                try jw.write("array");
-                try jw.objectField("items");
-                try jw.beginObject();
-                try jw.objectField("type");
-                try jw.write("string");
-                try jw.endObject();
-            },
-            .patch_array => {
-                try jw.objectField("type");
-                try jw.write("array");
-                try jw.objectField("items");
-                try jw.beginObject();
-                try jw.objectField("type");
-                try jw.write("object");
-                try jw.objectField("properties");
-                try jw.beginObject();
-                try jw.objectField("old");
-                try jw.beginObject();
-                try jw.objectField("type");
-                try jw.write("string");
-                try jw.endObject();
-                try jw.objectField("new");
-                try jw.beginObject();
-                try jw.objectField("type");
-                try jw.write("string");
-                try jw.endObject();
-                try jw.objectField("replace_all");
-                try jw.beginObject();
-                try jw.objectField("type");
-                try jw.write("boolean");
-                try jw.endObject();
-                try jw.endObject();
-                try jw.objectField("required");
-                try jw.beginArray();
-                try jw.write("old");
-                try jw.write("new");
-                try jw.endArray();
-                try jw.endObject();
+                try ow.kvStr("type", "array");
+                try ow.kvRaw("items", "{\"type\":\"string\"}");
             },
             .object_array => {
-                try jw.objectField("type");
-                try jw.write("array");
-                try jw.objectField("items");
-                try jw.beginObject();
-                try jw.objectField("type");
-                try jw.write("object");
-                try jw.endObject();
+                try ow.kvStr("type", "array");
+                try ow.kvRaw("items", "{\"type\":\"object\"}");
             },
-            .any_object => {
-                try jw.objectField("type");
-                try jw.write("object");
+            .patch_array => {
+                try ow.kvStr("type", "array");
+                try ow.kvRaw("items", "{\"type\":\"object\",\"properties\":{\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"}},\"required\":[\"old\",\"new\"]}");
             },
         }
-        try jw.objectField("description");
-        try jw.write(f.description);
+        try ow.kvStr("description", f.description);
         try jw.endObject();
     }
     try jw.endObject();
@@ -1062,8 +1022,7 @@ pub fn writeInputSchemaJson(op: *const OpSpec, jw: *std.json.Stringify) !void {
         }
         try jw.endArray();
     }
-    try jw.objectField("additionalProperties");
-    try jw.write(false);
+    try ow.kvBool("additionalProperties", false);
     try jw.endObject();
 }
 
@@ -1079,35 +1038,40 @@ pub fn writeToolsArrayJson(profile: Profile, read_only_only: bool, jw: *std.json
 }
 
 pub fn writeToolEntryJson(op: *const OpSpec, jw: *std.json.Stringify) !void {
+    var ow = json_util.ObjWriter.init(jw);
     try jw.beginObject();
-    try jw.objectField("name");
-    try jw.write(op.mcp_tool);
-    try jw.objectField("title");
-    try jw.write(op.title);
-    try jw.objectField("description");
-    try jw.write(op.description);
+    try ow.kvStr("name", op.mcp_tool);
+    try ow.kvStr("title", op.title);
+    try ow.kvStr("description", op.description);
     try jw.objectField("inputSchema");
     try writeInputSchemaJson(op, jw);
     try jw.objectField("annotations");
     try jw.beginObject();
-    try jw.objectField("title");
-    try jw.write(op.title);
-    try jw.objectField("readOnlyHint");
-    try jw.write(op.safety.read_only);
-    try jw.objectField("destructiveHint");
-    try jw.write(op.safety.destructive);
-    try jw.objectField("idempotentHint");
-    try jw.write(op.safety.idempotent);
-    try jw.objectField("openWorldHint");
-    try jw.write(op.safety.open_world);
+    try ow.kvStr("title", op.title);
+    try ow.kvBool("readOnlyHint", op.safety.read_only);
+    try ow.kvBool("destructiveHint", op.safety.destructive);
+    try ow.kvBool("idempotentHint", op.safety.idempotent);
+    try ow.kvBool("openWorldHint", op.safety.open_world);
     try jw.endObject();
     try jw.endObject();
+}
+
+fn pushFieldIssue(
+    arena: std.mem.Allocator,
+    issues: *std.ArrayList(errors.IssueDetail),
+    field_name: []const u8,
+    code: []const u8,
+    message: []const u8,
+) !void {
+    const p = try arena.alloc([]const u8, 1);
+    p[0] = field_name;
+    try issues.append(arena, .{ .code = code, .path = p, .message = message });
 }
 
 /// Strictly validate `args_val` against `op.fields`:
 /// - Rejects non-object arguments
 /// - Rejects unknown keys (parity with v0.1.1 `unrecognized_keys`)
-/// - Checks required fields, JSON types, and integer bounds (`too_small`/`too_big`)
+/// - Checks required fields, JSON types (including `.number_string` integers), and bounds (`too_small`/`too_big`)
 pub fn validateArgs(
     arena: std.mem.Allocator,
     op: *const OpSpec,
@@ -1117,7 +1081,7 @@ pub fn validateArgs(
         const issues = try arena.alloc(errors.IssueDetail, 1);
         issues[0] = .{ .code = "invalid_type", .path = &.{}, .message = "Expected arguments to be a JSON object" };
         return errors.invalidArguments(
-            try std.fmt.allocPrint(arena, "Invalid arguments for tool {s}", .{op.mcp_tool}),
+            try json_util.concatSlices(arena, &.{ "Invalid arguments for tool ", op.mcp_tool }),
             issues,
             "pass a JSON object matching the tool input schema",
         );
@@ -1142,14 +1106,12 @@ pub fn validateArgs(
         var list_buf: std.Io.Writer.Allocating = .init(arena);
         for (unknown.items, 0..) |k, i| {
             if (i > 0) try list_buf.writer.writeAll(", ");
-            try list_buf.writer.print("\"{s}\"", .{k});
+            try list_buf.writer.writeByte('"');
+            try list_buf.writer.writeAll(k);
+            try list_buf.writer.writeByte('"');
         }
         const noun = if (unknown.items.len > 1) "keys" else "key";
-        const msg = try std.fmt.allocPrint(arena, "Invalid arguments for tool {s}: unrecognized {s} {s}", .{
-            op.mcp_tool,
-            noun,
-            list_buf.written(),
-        });
+        const msg = try json_util.concatSlices(arena, &.{ "Invalid arguments for tool ", op.mcp_tool, ": unrecognized ", noun, " ", list_buf.written() });
         const issues = try arena.alloc(errors.IssueDetail, unknown.items.len);
         for (unknown.items, 0..) |k, i| {
             const p = try arena.alloc([]const u8, 1);
@@ -1157,7 +1119,7 @@ pub fn validateArgs(
             issues[i] = .{
                 .code = "unrecognized_keys",
                 .path = p,
-                .message = try std.fmt.allocPrint(arena, "Unrecognized key: \"{s}\"", .{k}),
+                .message = try json_util.concatSlices(arena, &.{ "Unrecognized key: \"", k, "\"" }),
             };
         }
         return errors.invalidArguments(
@@ -1167,74 +1129,51 @@ pub fn validateArgs(
         );
     }
 
-    // 2. Check required fields, types, and bounds.
+    // 2. Check required fields, types, and bounds (zero heap allocations on valid fields!).
     var issues: std.ArrayList(errors.IssueDetail) = .empty;
     for (op.fields) |f| {
         const val = obj.get(f.name) orelse {
             if (f.required) {
-                const p = try arena.alloc([]const u8, 1);
-                p[0] = f.name;
-                try issues.append(arena, .{
-                    .code = "invalid_type",
-                    .path = p,
-                    .message = try std.fmt.allocPrint(arena, "Required field \"{s}\" is missing", .{f.name}),
-                });
+                try pushFieldIssue(arena, &issues, f.name, "invalid_type", try json_util.concatSlices(arena, &.{ "Required field \"", f.name, "\" is missing" }));
             }
             continue;
         };
         if (val == .null) {
             if (f.required) {
-                const p = try arena.alloc([]const u8, 1);
-                p[0] = f.name;
-                try issues.append(arena, .{
-                    .code = "invalid_type",
-                    .path = p,
-                    .message = try std.fmt.allocPrint(arena, "Required field \"{s}\" cannot be null", .{f.name}),
-                });
+                try pushFieldIssue(arena, &issues, f.name, "invalid_type", try json_util.concatSlices(arena, &.{ "Required field \"", f.name, "\" cannot be null" }));
             }
             continue;
         }
-        const p = try arena.alloc([]const u8, 1);
-        p[0] = f.name;
         switch (f.kind) {
             .string => if (val != .string) {
-                try issues.append(arena, .{ .code = "invalid_type", .path = p, .message = "Expected string" });
+                try pushFieldIssue(arena, &issues, f.name, "invalid_type", "Expected string");
             },
             .boolean => if (val != .bool) {
-                try issues.append(arena, .{ .code = "invalid_type", .path = p, .message = "Expected boolean" });
+                try pushFieldIssue(arena, &issues, f.name, "invalid_type", "Expected boolean");
             },
             .integer => {
-                if (val != .integer) {
-                    try issues.append(arena, .{ .code = "invalid_type", .path = p, .message = "Expected integer" });
-                } else {
-                    const n = val.integer;
-                    if (f.min_int) |mn| {
-                        if (n < mn) {
-                            try issues.append(arena, .{
-                                .code = "too_small",
-                                .path = p,
-                                .message = try std.fmt.allocPrint(arena, "Number must be >= {d}", .{mn}),
-                            });
-                        }
+                const n = json_util.parseStrictInt(val) orelse {
+                    try pushFieldIssue(arena, &issues, f.name, "invalid_type", "Expected integer");
+                    continue;
+                };
+                if (f.bounds.minVal()) |mn| {
+                    if (n < mn) {
+                        try pushFieldIssue(arena, &issues, f.name, "too_small", try std.fmt.allocPrint(arena, "Number must be >= {d}", .{mn}));
                     }
-                    if (f.max_int) |mx| {
-                        if (n > mx) {
-                            try issues.append(arena, .{
-                                .code = "too_big",
-                                .path = p,
-                                .message = try std.fmt.allocPrint(arena, "Number must be <= {d}", .{mx}),
-                            });
-                        }
+                }
+                if (f.bounds.maxVal()) |mx| {
+                    if (n > mx) {
+                        try pushFieldIssue(arena, &issues, f.name, "too_big", try std.fmt.allocPrint(arena, "Number must be <= {d}", .{mx}));
                     }
                 }
             },
             .string_array => {
                 if (val != .array) {
-                    try issues.append(arena, .{ .code = "invalid_type", .path = p, .message = "Expected array of strings" });
+                    try pushFieldIssue(arena, &issues, f.name, "invalid_type", "Expected array of strings");
                 } else {
                     for (val.array.items) |elem| {
                         if (elem != .string) {
-                            try issues.append(arena, .{ .code = "invalid_type", .path = p, .message = "Array elements must be strings" });
+                            try pushFieldIssue(arena, &issues, f.name, "invalid_type", "Array elements must be strings");
                             break;
                         }
                     }
@@ -1242,11 +1181,11 @@ pub fn validateArgs(
             },
             .patch_array => {
                 if (val != .array) {
-                    try issues.append(arena, .{ .code = "invalid_type", .path = p, .message = "Expected array of {old, new} objects" });
+                    try pushFieldIssue(arena, &issues, f.name, "invalid_type", "Expected array of {old, new} objects");
                 } else {
                     for (val.array.items) |elem| {
                         if (elem != .object or elem.object.get("old") == null or elem.object.get("new") == null) {
-                            try issues.append(arena, .{ .code = "invalid_type", .path = p, .message = "Each patch must be an object with string fields `old` and `new`" });
+                            try pushFieldIssue(arena, &issues, f.name, "invalid_type", "Each patch must be an object with string fields `old` and `new`");
                             break;
                         }
                     }
@@ -1254,25 +1193,25 @@ pub fn validateArgs(
             },
             .object_array => {
                 if (val != .array) {
-                    try issues.append(arena, .{ .code = "invalid_type", .path = p, .message = "Expected array of objects" });
+                    try pushFieldIssue(arena, &issues, f.name, "invalid_type", "Expected array of objects");
                 } else {
                     for (val.array.items) |elem| {
                         if (elem != .object) {
-                            try issues.append(arena, .{ .code = "invalid_type", .path = p, .message = "Array elements must be objects" });
+                            try pushFieldIssue(arena, &issues, f.name, "invalid_type", "Array elements must be objects");
                             break;
                         }
                     }
                 }
             },
             .any_object => if (val != .object) {
-                try issues.append(arena, .{ .code = "invalid_type", .path = p, .message = "Expected object" });
+                try pushFieldIssue(arena, &issues, f.name, "invalid_type", "Expected object");
             },
         }
     }
 
     if (issues.items.len > 0) {
         return errors.invalidArguments(
-            try std.fmt.allocPrint(arena, "Invalid arguments for tool {s}", .{op.mcp_tool}),
+            try json_util.concatSlices(arena, &.{ "Invalid arguments for tool ", op.mcp_tool }),
             try issues.toOwnedSlice(arena),
             "see `issues` for per-field detail (path + issue code + expected vs received)",
         );
@@ -1280,7 +1219,7 @@ pub fn validateArgs(
     return null;
 }
 
-test "validateArgs rejects unknown keys and enforces bounds" {
+test "validateArgs rejects unknown keys, floats for integer fields, and enforces bounds" {
     var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
@@ -1288,21 +1227,27 @@ test "validateArgs rejects unknown keys and enforces bounds" {
     const op = findByOpOrTool("list_issues").?;
 
     // Unrecognized key
-    const p1 = try std.json.parseFromSlice(std.json.Value, arena, "{\"bogus\":1}", .{});
-    const err1 = try validateArgs(arena, op, p1.value);
+    const p1 = try json_util.parseValueLeaky(arena, "{\"bogus\":1}");
+    const err1 = try validateArgs(arena, op, p1);
     try std.testing.expect(err1 != null);
     try std.testing.expectEqual(errors.Code.invalid_arguments, err1.?.code);
     try std.testing.expectEqualStrings("unrecognized_keys", err1.?.issues[0].code);
 
-    // Priority out of bounds (>4)
-    const p2 = try std.json.parseFromSlice(std.json.Value, arena, "{\"priority\":9}", .{});
-    const err2 = try validateArgs(arena, op, p2.value);
+    // Priority out of bounds (>4) with parse_numbers=false (.number_string)
+    const p2 = try json_util.parseValueLeaky(arena, "{\"priority\":9}");
+    const err2 = try validateArgs(arena, op, p2);
     try std.testing.expect(err2 != null);
     try std.testing.expectEqualStrings("too_big", err2.?.issues[0].code);
 
+    // Float rejected for integer field
+    const p_flt = try json_util.parseValueLeaky(arena, "{\"priority\":2.5}");
+    const err_flt = try validateArgs(arena, op, p_flt);
+    try std.testing.expect(err_flt != null);
+    try std.testing.expectEqualStrings("invalid_type", err_flt.?.issues[0].code);
+
     // Valid
-    const p3 = try std.json.parseFromSlice(std.json.Value, arena, "{\"team\":\"LEB\",\"limit\":10}", .{});
-    const err3 = try validateArgs(arena, op, p3.value);
+    const p3 = try json_util.parseValueLeaky(arena, "{\"team\":\"LEB\",\"limit\":10,\"priority\":2}");
+    const err3 = try validateArgs(arena, op, p3);
     try std.testing.expect(err3 == null);
 }
 
@@ -1318,6 +1263,11 @@ test "profile counts enforce exact Core-17, Compact-3, and full 103/103 v0.1.1 p
     try std.testing.expectEqual(@as(usize, 17), core_count);
     try std.testing.expectEqual(@as(usize, 3), compact_count);
     try std.testing.expectEqual(@as(usize, 104), full_count);
+
+    // Assert aliases resolve via comptime StaticStringMap
+    try std.testing.expectEqual(OpId.users_viewer, findByOpOrTool("get_viewer").?.id);
+    try std.testing.expectEqual(OpId.relations_create, findByOpOrTool("create_relation").?.id);
+    try std.testing.expectEqual(OpId.plan_validate, findByOpOrTool("validate_plan").?.id);
 
     // Assert every single one of the 103 v0.1.1 MCP tool names is present verbatim.
     const v1_tools = [_][]const u8{

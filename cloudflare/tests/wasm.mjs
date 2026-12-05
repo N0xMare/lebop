@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { loadDotEnv } from "../scripts_util.mjs";
 import { LebopSqliteMirror } from "../src/sqlite_mirror.ts";
 import { LebopWasmHost } from "../src/wasm_host.ts";
 
@@ -172,9 +173,10 @@ for (let i = 0; i < 16; i++) {
 }
 assert(attemptsForSession3 === 2, "session 3 should have retried after 429");
 
-// 7. Verify SQLite mirror + atomic leases + echo suppression using Bun's native SQLite
+// 7. Verify SQLite mirror + atomic leases + echo suppression + indexes + kv_cache using Bun's native SQLite
 const { Database } = await import("bun:sqlite");
 const db = new Database(":memory:");
+let writeQueries = 0;
 const sqlAdapter = {
   exec(query, ...bindings) {
     // Support multi-statement schema init vs single bound query.
@@ -182,12 +184,13 @@ const sqlAdapter = {
       db.exec(query);
       return { toArray: () => [] };
     }
-    const stmt = db.query(query);
-    if (query.trim().toUpperCase().startsWith("SELECT")) {
-      const rows = stmt.all(...bindings);
+    const trimmed = query.trim().toUpperCase();
+    if (trimmed.startsWith("SELECT")) {
+      const rows = db.query(query).all(...bindings);
       return { toArray: () => rows };
     }
-    stmt.run(...bindings);
+    writeQueries += 1;
+    db.query(query).run(...bindings);
     return { toArray: () => [] };
   },
 };
@@ -204,6 +207,53 @@ assert(mirror.releaseLease("LEB-99", "session-A") === true, "holder should relea
 const l3 = mirror.claimLease("LEB-99", "session-B", 60_000, 3000);
 assert(l3.acquired === true, "session-B should acquire after release");
 
+// Verify case-insensitive indexed getIssue, UUID seek, resolveIssueUuid, and getIssuesBatch
+const uuid1 = "00000000-0000-0000-0000-000000000001";
+const uuid2 = "00000000-0000-0000-0000-000000000002";
+mirror.upsertEntity({
+  kind: "issue",
+  id: uuid1,
+  identifier: "leb-1",
+  team_key: "leb",
+  updated_at: "2026-12-04T12:00:00Z",
+  json_payload: JSON.stringify({ metadata: { identifier: "LEB-1", title: "First" }, description: "Body 1" }),
+});
+mirror.upsertEntity({
+  kind: "issue",
+  id: uuid2,
+  identifier: "LEB-2",
+  team_key: "LEB",
+  updated_at: "2026-12-04T12:01:00Z",
+  json_payload: JSON.stringify({ metadata: { identifier: "LEB-2", title: "Second" }, description: "Body 2" }),
+});
+assert(mirror.getIssue("leb-1")?.metadata?.identifier === "LEB-1", "lowercase leb-1 must find LEB-1");
+assert(mirror.getIssue(uuid1)?.metadata?.identifier === "LEB-1", "UUID PK seek must find LEB-1");
+assert(mirror.resolveIssueUuid("leb-1") === uuid1, "resolveIssueUuid must resolve leb-1 to UUID");
+const batchIssues = mirror.getIssuesBatch(["leb-1", uuid2]);
+assert(
+  batchIssues.size === 2 &&
+    batchIssues.get("leb-1")?.metadata?.identifier === "LEB-1" &&
+    batchIssues.get(uuid2)?.metadata?.identifier === "LEB-2",
+  "getIssuesBatch must return all requested issues",
+);
+const planRows = db
+  .query("EXPLAIN QUERY PLAN SELECT json_payload FROM lebop_entities WHERE kind = 'issue' AND identifier = ? LIMIT 1")
+  .all("LEB-1");
+assert(
+  JSON.stringify(planRows).includes("lebop_entities_ident_idx"),
+  `expected indexed seek on lebop_entities_ident_idx, got ${JSON.stringify(planRows)}`,
+);
+
+// Verify read-first consumeSelfEcho (ZERO writes on miss!) + match suppression + expiry
+const writesBeforeMiss = writeQueries;
+assert(
+  mirror.consumeSelfEcho("nonexistent-fp", 2000) === false,
+  "consumeSelfEcho miss must return false",
+);
+assert(
+  writeQueries === writesBeforeMiss,
+  `consumeSelfEcho miss must execute ZERO writes (delta=${writeQueries - writesBeforeMiss})`,
+);
 mirror.recordMutationFingerprint("iss-99", okHook.fingerprint, 60_000, 1000);
 assert(
   mirror.consumeSelfEcho(okHook.fingerprint, 2000) === true,
@@ -213,18 +263,34 @@ assert(
   mirror.consumeSelfEcho(okHook.fingerprint, 2000) === false,
   "consumed fingerprint should not fire twice",
 );
+mirror.recordMutationFingerprint("iss-exp", "expired-fp", 500, 1000);
+assert(
+  mirror.consumeSelfEcho("expired-fp", 2000) === false,
+  "expired fingerprint must return false",
+);
+
+// Verify kv_cache TTL & tag invalidation
+mirror.setCache("ws:teams.list:{}", "teams", { teams: [{ key: "LEB" }] }, 300_000, 10_000);
+assert(mirror.getCache("ws:teams.list:{}", 20_000)?.teams?.length === 1, "kv_cache hit failed");
+assert(mirror.getCache("ws:teams.list:{}", 400_000) === null, "kv_cache expired read must return null");
+mirror.invalidateCacheTag("teams");
+assert(mirror.getCache("ws:teams.list:{}", 20_000) === null, "invalidateCacheTag must clear tag");
+
+// Verify single-query stats() shape
+const st = mirror.stats();
+assert(
+  typeof st.entities === "number" &&
+    st.entities === 2 &&
+    typeof st.active_leases === "number" &&
+    typeof st.events === "number" &&
+    typeof st.pending_reviews === "number",
+  `unexpected stats() shape: ${JSON.stringify(st)}`,
+);
 
 // 8. Optional Live Linear Sandbox E2E through lebop.opt.wasm + host fetch() + SQLite mirror!
 let liveSummary = { skipped: true };
 if (process.argv.includes("--live")) {
-  const dotEnvPath = resolve(import.meta.dir, "../../.env.local");
-  const envMap = {};
-  for (const raw of readFileSync(dotEnvPath, "utf8").split("\n")) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-    const eq = line.indexOf("=");
-    if (eq !== -1) envMap[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
-  }
+  const envMap = loadDotEnv(resolve(import.meta.dir, "../../.env.local"));
   const token =
     process.env.LINEAR_API_KEY ||
     process.env.LEBOP_SANDBOX_TOKEN ||

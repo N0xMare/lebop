@@ -1,5 +1,14 @@
 const ops = @import("ops.zig");
 const OpSpec = ops.OpSpec;
+const F_WORKSPACE = ops.F_WORKSPACE;
+const F_CONFIRM = ops.F_CONFIRM;
+const F_CURSOR = ops.F_CURSOR;
+const F_LINT_FIX = ops.F_LINT_FIX;
+const F_LIMIT_250 = ops.F_LIMIT_250;
+const F_INCLUDE_ARCHIVED = ops.F_INCLUDE_ARCHIVED;
+const F_TEAM_OPT = ops.F_TEAM_OPT;
+const F_TEAM_REQ = ops.F_TEAM_REQ;
+const F_IDENT_REQ = ops.F_IDENT_REQ;
 
 /// Additional 66 operation descriptors bringing lebop v0.2.0 to 100% drop-in
 /// parity with all 103 v0.1.1 MCP tools (plus CLI-only `notifications`).
@@ -13,12 +22,8 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "unarchive_issue",
         .title = "Unarchive a Linear issue",
         .description = "Restore an archived Linear issue by identifier or UUID. Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true, .confirm_required = true },
-        .fields = &.{
-            .{ .name = "identifier", .kind = .string, .required = true, .description = "Issue identifier (e.g. TEAM-1) or UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = false, .confirm_required = true },
+        .fields = &.{ F_IDENT_REQ, F_CONFIRM, F_WORKSPACE },
     },
     .{
         .id = .issues_bulk_update,
@@ -28,17 +33,17 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "bulk_update_issues",
         .title = "Bulk update multiple Linear issues in one mutation",
         .description = "Apply uniform priority, estimate, state_id, assignee_id, project_id, cycle_id, or due_date across up to 50 issues.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "identifiers", .kind = .string_array, .required = true, .description = "Issue identifiers or UUIDs to update (1..50)." },
-            .{ .name = "priority", .kind = .integer, .min_int = 0, .max_int = 4, .description = "Priority 0..4." },
-            .{ .name = "estimate", .kind = .integer, .min_int = 0, .max_int = 100, .description = "Estimate points." },
+            .{ .name = "priority", .kind = .integer, .bounds = .priority_0_4, .description = "Priority 0..4." },
+            .{ .name = "estimate", .kind = .integer, .bounds = .estimate_0_100, .description = "Estimate points." },
             .{ .name = "state_id", .kind = .string, .description = "Workflow state UUID." },
             .{ .name = "assignee_id", .kind = .string, .description = "Assignee user UUID." },
             .{ .name = "project_id", .kind = .string, .description = "Project UUID." },
             .{ .name = "cycle_id", .kind = .string, .description = "Cycle UUID." },
             .{ .name = "due_date", .kind = .string, .description = "Due date (YYYY-MM-DD)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -49,12 +54,12 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "update_comment",
         .title = "Edit an existing Linear comment",
         .description = "Update a comment body by comment UUID (supports optional lint_fix).",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Comment UUID." },
             .{ .name = "body", .kind = .string, .required = true, .description = "Updated markdown comment body." },
-            .{ .name = "lint_fix", .kind = .boolean, .description = "Auto-apply safe Linear renderer fixes." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LINT_FIX,
+            F_WORKSPACE,
         },
     },
     .{
@@ -65,11 +70,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "delete_comment",
         .title = "Delete a Linear comment",
         .description = "Permanently delete a comment by UUID. Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Comment UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     .{
@@ -80,11 +85,8 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "list_relations",
         .title = "List relations on a Linear issue",
         .description = "Fetch outgoing and incoming relations (blocks, blocked_by, related, duplicate) for an issue.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
-        .fields = &.{
-            .{ .name = "identifier", .kind = .string, .required = true, .description = "Issue identifier (e.g. TEAM-1) or UUID." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = true },
+        .fields = &.{ F_IDENT_REQ, F_WORKSPACE },
     },
     .{
         .id = .relations_update,
@@ -94,11 +96,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "update_relations",
         .title = "Update an existing issue relation",
         .description = "Update the type or target of an existing IssueRelation UUID.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "IssueRelation UUID." },
             .{ .name = "type", .kind = .string, .required = true, .description = "Relation type: blocks | related | duplicate." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -109,11 +111,8 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "list_attachments",
         .title = "List attachments on a Linear issue",
         .description = "List external links and integration attachments on an issue.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
-        .fields = &.{
-            .{ .name = "identifier", .kind = .string, .required = true, .description = "Issue identifier or UUID." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = true },
+        .fields = &.{ F_IDENT_REQ, F_WORKSPACE },
     },
     .{
         .id = .attachments_link_url,
@@ -123,12 +122,12 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "link_url_to_issue",
         .title = "Link an external URL attachment to a Linear issue",
         .description = "Attach a URL with optional title to a Linear issue via attachmentLinkURL.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
-            .{ .name = "identifier", .kind = .string, .required = true, .description = "Issue identifier or UUID." },
+            F_IDENT_REQ,
             .{ .name = "url", .kind = .string, .required = true, .description = "External URL to attach." },
             .{ .name = "title", .kind = .string, .description = "Optional display title." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -139,12 +138,12 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "update_attachment",
         .title = "Update a Linear attachment title or subtitle",
         .description = "Update title/subtitle on an attachment UUID.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Attachment UUID." },
             .{ .name = "title", .kind = .string, .required = true, .description = "New attachment title." },
             .{ .name = "subtitle", .kind = .string, .description = "Optional subtitle." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -155,11 +154,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "delete_attachment",
         .title = "Delete a Linear attachment",
         .description = "Delete an attachment by UUID. Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Attachment UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
 
@@ -172,11 +171,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "soft_delete_project",
         .title = "Soft-delete (trash) a Linear project",
         .description = "Trash a Linear project by UUID via projectDelete. Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Project UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     .{
@@ -187,13 +186,13 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "list_project_updates",
         .title = "List status updates for a Linear project",
         .description = "List narrative project updates with health, body, author, and timestamps.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "project_id", .kind = .string, .description = "Optional project UUID filter." },
-            .{ .name = "include_archived", .kind = .boolean, .description = "Include archived updates." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max updates to return (default 25)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_INCLUDE_ARCHIVED,
+            F_LIMIT_250,
+            F_CURSOR,
+            F_WORKSPACE,
         },
     },
     .{
@@ -204,13 +203,13 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "create_project_update",
         .title = "Post a Linear project status update",
         .description = "Create a project status update with body and health (onTrack|atRisk|offTrack).",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = false, .open_world = true },
+        .safety = .{ .read_only = false, .idempotent = false },
         .fields = &.{
             .{ .name = "project_id", .kind = .string, .required = true, .description = "Project UUID." },
             .{ .name = "body", .kind = .string, .required = true, .description = "Markdown update body." },
             .{ .name = "health", .kind = .string, .description = "Health: onTrack | atRisk | offTrack." },
-            .{ .name = "lint_fix", .kind = .boolean, .description = "Auto-apply safe Linear renderer fixes." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LINT_FIX,
+            F_WORKSPACE,
         },
     },
     .{
@@ -221,13 +220,13 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "update_project_update",
         .title = "Edit a Linear project status update",
         .description = "Update body and/or health on an existing project update UUID.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "ProjectUpdate UUID." },
             .{ .name = "body", .kind = .string, .description = "Updated markdown body." },
             .{ .name = "health", .kind = .string, .description = "Updated health: onTrack | atRisk | offTrack." },
-            .{ .name = "lint_fix", .kind = .boolean, .description = "Auto-apply safe Linear renderer fixes." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LINT_FIX,
+            F_WORKSPACE,
         },
     },
     .{
@@ -238,11 +237,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "soft_delete_project_update",
         .title = "Archive/soft-delete a Linear project status update",
         .description = "Archive a project update by UUID. Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "ProjectUpdate UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
 
@@ -255,7 +254,7 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "create_initiative",
         .title = "Create a Linear initiative",
         .description = "Create a workspace initiative (non-retryable).",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = false, .open_world = true },
+        .safety = .{ .read_only = false, .idempotent = false },
         .fields = &.{
             .{ .name = "name", .kind = .string, .required = true, .description = "Initiative name." },
             .{ .name = "description", .kind = .string, .description = "Short description." },
@@ -265,7 +264,7 @@ pub const PARITY_OPS = [_]OpSpec{
             .{ .name = "owner_id", .kind = .string, .description = "Owner user UUID." },
             .{ .name = "color", .kind = .string, .description = "Optional hex color." },
             .{ .name = "icon", .kind = .string, .description = "Optional icon name." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -276,7 +275,7 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "update_initiative",
         .title = "Update a Linear initiative",
         .description = "Update metadata or content on an initiative UUID.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Initiative UUID." },
             .{ .name = "name", .kind = .string, .description = "New name." },
@@ -285,7 +284,7 @@ pub const PARITY_OPS = [_]OpSpec{
             .{ .name = "status", .kind = .string, .description = "New status (Planned|Active|Completed)." },
             .{ .name = "target_date", .kind = .string, .description = "New target date." },
             .{ .name = "owner_id", .kind = .string, .description = "New owner user UUID." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -296,11 +295,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "archive_initiative",
         .title = "Archive a Linear initiative",
         .description = "Archive an initiative by UUID. Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = true, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .confirm_required = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Initiative UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     .{
@@ -311,11 +310,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "unarchive_initiative",
         .title = "Unarchive a Linear initiative",
         .description = "Restore an archived initiative by UUID. Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Initiative UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     .{
@@ -326,11 +325,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "soft_delete_initiative",
         .title = "Soft-delete a Linear initiative",
         .description = "Delete an initiative by UUID via initiativeDelete. Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Initiative UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     .{
@@ -341,11 +340,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "initiative_add_project",
         .title = "Attach a Linear project to an initiative",
         .description = "Link a project UUID into an initiative UUID via initiativeToProjectCreate.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "initiative_id", .kind = .string, .required = true, .description = "Initiative UUID." },
             .{ .name = "project_id", .kind = .string, .required = true, .description = "Project UUID." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -356,12 +355,12 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "initiative_remove_project",
         .title = "Detach a Linear project from an initiative",
         .description = "Resolve and delete the InitiativeToProject link for (initiative_id, project_id). Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = true, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .confirm_required = true },
         .fields = &.{
             .{ .name = "initiative_id", .kind = .string, .required = true, .description = "Initiative UUID." },
             .{ .name = "project_id", .kind = .string, .required = true, .description = "Project UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     .{
@@ -372,13 +371,13 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "list_initiative_updates",
         .title = "List status updates for a Linear initiative",
         .description = "List initiative status updates with health, body, and timestamps.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "initiative_id", .kind = .string, .description = "Optional initiative UUID filter." },
-            .{ .name = "include_archived", .kind = .boolean, .description = "Include archived updates." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max updates to return (default 25)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_INCLUDE_ARCHIVED,
+            F_LIMIT_250,
+            F_CURSOR,
+            F_WORKSPACE,
         },
     },
     .{
@@ -389,13 +388,13 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "create_initiative_update",
         .title = "Post a Linear initiative status update",
         .description = "Create an initiative update with body and health (onTrack|atRisk|offTrack).",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = false, .open_world = true },
+        .safety = .{ .read_only = false, .idempotent = false },
         .fields = &.{
             .{ .name = "initiative_id", .kind = .string, .required = true, .description = "Initiative UUID." },
             .{ .name = "body", .kind = .string, .required = true, .description = "Markdown update body." },
             .{ .name = "health", .kind = .string, .description = "Health: onTrack | atRisk | offTrack." },
-            .{ .name = "lint_fix", .kind = .boolean, .description = "Auto-apply safe Linear renderer fixes." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LINT_FIX,
+            F_WORKSPACE,
         },
     },
     .{
@@ -406,13 +405,13 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "update_initiative_update",
         .title = "Edit a Linear initiative status update",
         .description = "Update body and/or health on an initiative update UUID.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "InitiativeUpdate UUID." },
             .{ .name = "body", .kind = .string, .description = "Updated markdown body." },
             .{ .name = "health", .kind = .string, .description = "Updated health: onTrack | atRisk | offTrack." },
-            .{ .name = "lint_fix", .kind = .boolean, .description = "Auto-apply safe Linear renderer fixes." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LINT_FIX,
+            F_WORKSPACE,
         },
     },
     .{
@@ -423,11 +422,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "soft_delete_initiative_update",
         .title = "Archive/soft-delete a Linear initiative status update",
         .description = "Archive an initiative update by UUID. Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "InitiativeUpdate UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
 
@@ -440,13 +439,13 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "update_document",
         .title = "Update a Linear document",
         .description = "Update title or markdown content on a document UUID (supports lint_fix).",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Document UUID." },
             .{ .name = "title", .kind = .string, .description = "Updated document title." },
             .{ .name = "content", .kind = .string, .description = "Updated markdown content." },
-            .{ .name = "lint_fix", .kind = .boolean, .description = "Auto-apply safe Linear renderer fixes." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LINT_FIX,
+            F_WORKSPACE,
         },
     },
     .{
@@ -457,11 +456,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "soft_delete_document",
         .title = "Soft-delete (trash) a Linear document",
         .description = "Trash a document by UUID via documentDelete. Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Document UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     .{
@@ -472,10 +471,10 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "get_milestone",
         .title = "Get a Linear project milestone by UUID",
         .description = "Fetch milestone metadata, targetDate, project, and linked issues.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "ProjectMilestone UUID." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -486,13 +485,13 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "update_milestone",
         .title = "Update a Linear project milestone",
         .description = "Update name, description, or target_date on a milestone UUID.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "ProjectMilestone UUID." },
             .{ .name = "name", .kind = .string, .description = "New milestone name." },
             .{ .name = "description", .kind = .string, .description = "New description." },
             .{ .name = "target_date", .kind = .string, .description = "New ISO target date (YYYY-MM-DD)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -503,11 +502,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "delete_milestone",
         .title = "Delete a Linear project milestone",
         .description = "Delete a project milestone by UUID. Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "ProjectMilestone UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     .{
@@ -518,10 +517,10 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "get_cycle",
         .title = "Get a Linear cycle by UUID",
         .description = "Fetch a cycle with number, dates, progress, team, and issues.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Cycle UUID." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -532,14 +531,14 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "update_cycle",
         .title = "Update a Linear cycle",
         .description = "Update name, description, starts_at, or ends_at on a cycle UUID.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Cycle UUID." },
             .{ .name = "name", .kind = .string, .description = "New cycle name." },
             .{ .name = "description", .kind = .string, .description = "New description." },
             .{ .name = "starts_at", .kind = .string, .description = "ISO start timestamp." },
             .{ .name = "ends_at", .kind = .string, .description = "ISO end timestamp." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -550,11 +549,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "archive_cycle",
         .title = "Archive a Linear cycle",
         .description = "Archive a cycle by UUID. Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = true, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .confirm_required = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "Cycle UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     .{
@@ -565,13 +564,13 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "update_label",
         .title = "Update a Linear issue label",
         .description = "Update name, color, or description on an issue label UUID.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "IssueLabel UUID." },
             .{ .name = "name", .kind = .string, .description = "New label name." },
             .{ .name = "color", .kind = .string, .description = "New hex color." },
             .{ .name = "description", .kind = .string, .description = "New description." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
 
@@ -584,12 +583,8 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "list_views",
         .title = "List Linear saved custom views",
         .description = "List Linear custom views with id, name, description, shared flag, and owner.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
-        .fields = &.{
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max views to return (default 50)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = true },
+        .fields = &.{ F_LIMIT_250, F_CURSOR, F_WORKSPACE },
     },
     .{
         .id = .views_get,
@@ -599,10 +594,10 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "get_view",
         .title = "Get a Linear custom view by UUID",
         .description = "Fetch a custom view including its filterData definition.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "CustomView UUID." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -613,14 +608,14 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "create_view",
         .title = "Create a Linear custom view",
         .description = "Create a saved custom view with optional filter_data JSON object.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = false, .open_world = true },
+        .safety = .{ .read_only = false, .idempotent = false },
         .fields = &.{
             .{ .name = "name", .kind = .string, .required = true, .description = "View name." },
             .{ .name = "description", .kind = .string, .description = "Optional description." },
             .{ .name = "team_id", .kind = .string, .description = "Optional team UUID scope." },
             .{ .name = "shared", .kind = .boolean, .description = "Share view with workspace/team." },
             .{ .name = "filter_data", .kind = .any_object, .description = "Optional Linear IssueFilter object." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -631,14 +626,14 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "update_view",
         .title = "Update a Linear custom view",
         .description = "Update name, description, shared flag, or filter_data on a custom view UUID.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "CustomView UUID." },
             .{ .name = "name", .kind = .string, .description = "New view name." },
             .{ .name = "description", .kind = .string, .description = "New description." },
             .{ .name = "shared", .kind = .boolean, .description = "Share with workspace/team." },
             .{ .name = "filter_data", .kind = .any_object, .description = "Updated Linear IssueFilter object." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -649,11 +644,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "delete_view",
         .title = "Delete a Linear custom view",
         .description = "Delete a saved custom view by UUID. Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .idempotent = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "CustomView UUID." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     .{
@@ -663,13 +658,13 @@ pub const PARITY_OPS = [_]OpSpec{
         .cli_command = "view issues",
         .mcp_tool = "materialize_view",
         .title = "Materialize issues matching a saved Linear view",
-        .description = "Fetch a custom view's filterData and execute it against Linear issues.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .description = "Fetch issues matching a saved Linear custom view in one GraphQL call.",
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "CustomView UUID." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max issues to return (default 50)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LIMIT_250,
+            F_CURSOR,
+            F_WORKSPACE,
         },
     },
     .{
@@ -680,13 +675,13 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "list_agent_sessions",
         .title = "List Linear agent sessions (read-only)",
         .description = "List agent sessions recorded in Linear with optional client-side status or issue_id filter.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "status", .kind = .string, .description = "Optional status substring filter." },
             .{ .name = "issue_id", .kind = .string, .description = "Optional issue UUID or identifier filter." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max sessions to return (default 25)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LIMIT_250,
+            F_CURSOR,
+            F_WORKSPACE,
         },
     },
     .{
@@ -697,10 +692,10 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "get_agent_session",
         .title = "Get a Linear agent session and its activities",
         .description = "Fetch one AgentSession by UUID including typed AgentActivity union entries.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "id", .kind = .string, .required = true, .description = "AgentSession UUID." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -711,11 +706,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "list_custom_fields",
         .title = "List custom field definitions (when exposed by Linear)",
         .description = "Probe Linear custom issue field definitions; returns a clear validation hint when unsupported by workspace API.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "team_id", .kind = .string, .description = "Optional team UUID filter." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max definitions." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LIMIT_250,
+            F_WORKSPACE,
         },
     },
     .{
@@ -726,11 +721,8 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "get_issue_custom_fields",
         .title = "Get custom field values on a Linear issue",
         .description = "Read custom field values on an issue when exposed by Linear.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
-        .fields = &.{
-            .{ .name = "identifier", .kind = .string, .required = true, .description = "Issue identifier or UUID." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = true },
+        .fields = &.{ F_IDENT_REQ, F_WORKSPACE },
     },
     .{
         .id = .custom_fields_set,
@@ -740,12 +732,12 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "set_issue_custom_field",
         .title = "Set a custom field value on a Linear issue",
         .description = "Set a custom field value on an issue when exposed by Linear.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
-            .{ .name = "identifier", .kind = .string, .required = true, .description = "Issue identifier or UUID." },
+            F_IDENT_REQ,
             .{ .name = "field", .kind = .string, .required = true, .description = "Custom field ID or name." },
             .{ .name = "value", .kind = .string, .required = true, .description = "Field value." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -756,12 +748,8 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "", // CLI-only (parity with v0.1.1)
         .title = "List Linear inbox notifications",
         .description = "List mixed IssueNotification and ProjectNotification inbox items via GraphQL interface selection.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
-        .fields = &.{
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max notifications (default 25)." },
-            .{ .name = "cursor", .kind = .string, .description = "Relay pagination cursor." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = true },
+        .fields = &.{ F_LIMIT_250, F_CURSOR, F_WORKSPACE },
     },
     .{
         .id = .workflow_states_list,
@@ -771,12 +759,8 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "list_workflow_states",
         .title = "List Linear workflow states",
         .description = "List workflow states (id, name, type, position, color) optionally filtered by team key.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
-        .fields = &.{
-            .{ .name = "team", .kind = .string, .description = "Optional team key filter." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max states (default 100)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = true },
+        .fields = &.{ F_TEAM_OPT, F_LIMIT_250, F_WORKSPACE },
     },
     .{
         .id = .team_members_list,
@@ -786,11 +770,8 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "list_team_members",
         .title = "List members of a Linear team",
         .description = "List users belonging to a Linear team by team key.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
-        .fields = &.{
-            .{ .name = "team", .kind = .string, .required = true, .description = "Team key (e.g. LEB)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = true },
+        .fields = &.{ F_TEAM_REQ, F_WORKSPACE },
     },
     .{
         .id = .lookup_label,
@@ -800,11 +781,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "lookup_label_by_name",
         .title = "Resolve a Linear issue label by exact name",
         .description = "Case-insensitive label name lookup returning label id, name, color, and team.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "name", .kind = .string, .required = true, .description = "Label name to resolve." },
-            .{ .name = "team", .kind = .string, .description = "Optional team key scope." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_TEAM_OPT,
+            F_WORKSPACE,
         },
     },
     .{
@@ -815,11 +796,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "lookup_state_by_name",
         .title = "Resolve a workflow state by name on a team",
         .description = "Case-insensitive workflow state name lookup returning state UUID and type.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
-            .{ .name = "team", .kind = .string, .required = true, .description = "Team key (e.g. LEB)." },
+            F_TEAM_REQ,
             .{ .name = "name", .kind = .string, .required = true, .description = "Workflow state name." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -830,10 +811,10 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "lookup_user_by_email",
         .title = "Resolve a Linear user by email",
         .description = "Case-insensitive user lookup by email address.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "email", .kind = .string, .required = true, .description = "User email address." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -844,10 +825,8 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "refresh_whoami",
         .title = "Refresh authenticated Linear viewer & organization",
         .description = "Force a fresh viewer + organization query against Linear.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
-        .fields = &.{
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
-        },
+        .safety = .{ .read_only = true },
+        .fields = &.{F_WORKSPACE},
     },
 
     // --- Plan, Pull, Cache, Diff, Lint & Local Auth/Config Parity ---
@@ -859,7 +838,7 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "plan_lint",
         .title = "Lint markdown files in a declarative plan",
         .description = "Lint all markdown files in a plan directory (`dir` on native) or inline `files`, with optional `fix: true`.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = false },
+        .safety = .{ .read_only = false, .open_world = false },
         .fields = &.{
             .{ .name = "dir", .kind = .string, .description = "Plan directory path (native CLI / stdio MCP)." },
             .{ .name = "files", .kind = .object_array, .description = "Virtual plan files [{name, content}] (works everywhere including Wasm)." },
@@ -874,12 +853,12 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "plan_apply",
         .title = "Apply a declarative plan directory to Linear",
         .description = "Create project + topo-sorted issues + relations and write `linear_id` back to frontmatter. Supports dry_run=true; real writes require confirm=true.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .confirm_required = true },
         .fields = &.{
             .{ .name = "dir", .kind = .string, .required = true, .description = "Local plan directory path containing _project.md and *.md." },
             .{ .name = "dry_run", .kind = .boolean, .description = "Preview actions without mutating Linear." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Required (true) for non-dry-run apply." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     .{
@@ -890,10 +869,10 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "plan_diff",
         .title = "Diff local declarative plan files against live Linear",
         .description = "Compare local plan markdown files (with linear_id) against live remote Linear issues.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "dir", .kind = .string, .required = true, .description = "Local plan directory path." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -904,11 +883,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "plan_pull",
         .title = "Refresh local plan files from live Linear state",
         .description = "Overwrite local plan issue markdown bodies with live Linear descriptions. Requires confirm=true.",
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = true, .open_world = true, .confirm_required = true },
+        .safety = .{ .read_only = false, .destructive = true, .confirm_required = true },
         .fields = &.{
             .{ .name = "dir", .kind = .string, .required = true, .description = "Local plan directory path." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Explicit confirmation required (true)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_WORKSPACE,
         },
     },
     .{
@@ -919,11 +898,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "pull_project",
         .title = "Pull a Linear project and all its issues",
         .description = "Fetch a project UUID and its issues in one GraphQL call (native host also writes ~/.lebop/cache).",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "project_id", .kind = .string, .required = true, .description = "Project UUID." },
-            .{ .name = "limit", .kind = .integer, .min_int = 1, .max_int = 250, .description = "Max issues to pull (default 100)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_LIMIT_250,
+            F_WORKSPACE,
         },
     },
     .{
@@ -934,14 +913,14 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "push_changes",
         .title = "Push modified ~/.lebop cache descriptions to Linear",
         .description = "Stale-guarded push (checks remote updatedAt CAS unless force=true & confirm=true) with pre-push lint.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = false },
         .fields = &.{
             .{ .name = "identifiers", .kind = .string_array, .description = "Optional subset of cached issue identifiers to push." },
             .{ .name = "dry_run", .kind = .boolean, .description = "Preview mutations without writing to Linear." },
             .{ .name = "force", .kind = .boolean, .description = "Bypass updatedAt stale guard (requires confirm=true)." },
-            .{ .name = "confirm", .kind = .boolean, .description = "Required when force=true." },
-            .{ .name = "lint_fix", .kind = .boolean, .description = "Auto-apply safe Linear renderer fixes before pushing." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_CONFIRM,
+            F_LINT_FIX,
+            F_WORKSPACE,
         },
     },
     .{
@@ -952,11 +931,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "diff_issue",
         .title = "Unified Myers diff of local issue description vs live Linear",
         .description = "Compute unified diff between local ~/.lebop/cache (or inline local_description) and live Linear remote.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
-            .{ .name = "identifier", .kind = .string, .required = true, .description = "Issue identifier or UUID." },
+            F_IDENT_REQ,
             .{ .name = "local_description", .kind = .string, .description = "Optional inline local text (works in Wasm/remote too)." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -967,11 +946,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "diff_project",
         .title = "Unified Myers diff of local cached project vs live Linear",
         .description = "Compare local cached project content (or inline local_content) against live Linear project.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = true },
+        .safety = .{ .read_only = true },
         .fields = &.{
             .{ .name = "project_id", .kind = .string, .required = true, .description = "Project UUID." },
             .{ .name = "local_content", .kind = .string, .description = "Optional inline local markdown content." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -982,11 +961,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "cache_gc",
         .title = "Garbage-collect stale entries in ~/.lebop/cache",
         .description = "Remove clean cached issue entries older than max_age_days (supports dry_run=true).",
-        .safety = .{ .read_only = false, .destructive = true, .idempotent = true, .open_world = false },
+        .safety = .{ .read_only = false, .destructive = true, .open_world = false },
         .fields = &.{
-            .{ .name = "max_age_days", .kind = .integer, .min_int = 0, .max_int = 3650, .description = "Delete clean cache entries older than N days (default 30)." },
+            .{ .name = "max_age_days", .kind = .integer, .bounds = .days_0_3650, .description = "Delete clean cache entries older than N days (default 30)." },
             .{ .name = "dry_run", .kind = .boolean, .description = "Report entries that would be pruned without deleting." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -997,11 +976,11 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "lint_files",
         .title = "Lint local markdown files for Linear renderer quirks",
         .description = "Scan explicit local file paths (or workspace cache when omitted) and optionally apply --fix in place.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = false },
+        .safety = .{ .read_only = false, .open_world = false },
         .fields = &.{
             .{ .name = "paths", .kind = .string_array, .description = "Markdown file paths to lint (omitted = workspace cache)." },
             .{ .name = "fix", .kind = .boolean, .description = "Apply safe Linear renderer rewrites in place." },
-            .{ .name = "workspace", .kind = .string, .description = "Optional workspace slug override." },
+            F_WORKSPACE,
         },
     },
     .{
@@ -1012,7 +991,7 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "list_workspaces",
         .title = "List configured local Linear workspaces (no secrets)",
         .description = "Inspect ~/.lebop/auth.json workspace slugs and active default without revealing tokens.",
-        .safety = .{ .read_only = true, .idempotent = true, .open_world = false },
+        .safety = .{ .read_only = true, .open_world = false },
         .fields = &.{},
     },
     .{
@@ -1023,7 +1002,7 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "set_default_workspace",
         .title = "Switch default workspace in ~/.lebop/auth.json",
         .description = "Update the default workspace slug in ~/.lebop/auth.json.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = false },
+        .safety = .{ .read_only = false, .open_world = false },
         .fields = &.{
             .{ .name = "slug", .kind = .string, .required = true, .description = "Workspace slug configured in ~/.lebop/auth.json." },
         },
@@ -1036,10 +1015,10 @@ pub const PARITY_OPS = [_]OpSpec{
         .mcp_tool = "set_workspace_default_team",
         .title = "Set default team key for a workspace in ~/.lebop/config.yaml",
         .description = "Update workspace_team_defaults.<workspace_slug> via comment-preserving YAML patcher.",
-        .safety = .{ .read_only = false, .destructive = false, .idempotent = true, .open_world = false },
+        .safety = .{ .read_only = false, .open_world = false },
         .fields = &.{
             .{ .name = "workspace_slug", .kind = .string, .required = true, .description = "Linear workspace slug." },
-            .{ .name = "team", .kind = .string, .required = true, .description = "Default team key (e.g. LEB)." },
+            F_TEAM_REQ,
         },
     },
 };

@@ -11,6 +11,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
+import { loadDotEnv } from "./scripts_util.mjs";
 
 const rootDir = resolve(import.meta.dir, "..");
 const args = process.argv.slice(2);
@@ -23,24 +24,6 @@ function getFlag(name, fallback) {
 
 const option = getFlag("--option", "both"); // "1" | "2" | "both"
 const profile = getFlag("--profile", "core"); // "core" | "compact" | "full"
-
-function loadDotEnv(filePath) {
-  const env = {};
-  if (!existsSync(filePath)) return env;
-  for (const raw of readFileSync(filePath, "utf8").split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-    const eq = line.indexOf("=");
-    if (eq <= 0) continue;
-    const k = line.slice(0, eq).trim();
-    let v = line.slice(eq + 1).trim();
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-      v = v.slice(1, -1);
-    }
-    env[k] = v;
-  }
-  return env;
-}
 
 const dotEnv = loadDotEnv(resolve(rootDir, ".env.local"));
 const workspace = getFlag(

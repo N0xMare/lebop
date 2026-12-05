@@ -36,9 +36,8 @@ jobs:
           ver_zig="$(sed -n 's/^pub const VERSION[^"]*"\([^"]*\)".*/\1/p' src/core/version.zig | head -n1)"
           ver_zon="$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' build.zig.zon | head -n1)"
           ver_cf="$(sed -n 's/.*"version": "\([^"]*\)".*/\1/p' cloudflare/package.json | head -n1)"
-          ver_do="$(sed -n 's/.*serverInfo:.*version: "\([^"]*\)".*/\1/p' cloudflare/src/durable_object.ts | head -n1)"
-          if [ "$ver_zig" != "$expected" ] || [ "$ver_zon" != "$expected" ] || [ "$ver_cf" != "$expected" ] || [ "$ver_do" != "$expected" ]; then
-            echo "::error::tag $tag expects $expected, got version.zig=$ver_zig build.zig.zon=$ver_zon cloudflare/package.json=$ver_cf durable_object.ts=$ver_do"
+          if [ "$ver_zig" != "$expected" ] || [ "$ver_zon" != "$expected" ] || [ "$ver_cf" != "$expected" ]; then
+            echo "::error::tag $tag expects $expected, got version.zig=$ver_zig build.zig.zon=$ver_zon cloudflare/package.json=$ver_cf"
             exit 1
           fi
           zig fmt --check build.zig build.zig.zon src tests

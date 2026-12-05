@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_util = @import("json_util.zig");
 
 pub const OutputFormat = enum {
     auto,
@@ -34,22 +35,21 @@ pub fn encodeJsonForAgent(
 ) ![]u8 {
     if (format == .json) return gpa.dupe(u8, json_bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_bytes, .{});
+    var parsed = try json_util.parseValue(gpa, json_bytes);
     defer parsed.deinit();
 
     const resolved = resolveFormat(parsed.value, format);
     switch (resolved) {
         .json => return gpa.dupe(u8, json_bytes),
-        .pretty => {
-            var out: std.Io.Writer.Allocating = .init(gpa);
-            errdefer out.deinit();
-            try std.json.Stringify.value(parsed.value, .{ .whitespace = .indent_2 }, &out.writer);
-            return out.toOwnedSlice();
-        },
+        .pretty => return json_util.writeValueAlloc(gpa, parsed.value, .{ .whitespace = .indent_2 }),
         .toon => {
             var out: std.Io.Writer.Allocating = .init(gpa);
             errdefer out.deinit();
-            try encodeToonValue(parsed.value, 0, &out.writer);
+            if (format == .auto and parsed.value == .array) {
+                try writeTabularArray(null, parsed.value.array.items, 0, &out.writer);
+            } else {
+                try encodeToonValue(parsed.value, 0, &out.writer);
+            }
             const slice = out.written();
             if (slice.len > 0 and slice[slice.len - 1] == '\n') {
                 out.shrinkRetainingCapacity(slice.len - 1);
@@ -341,7 +341,7 @@ fn writeToonScalar(val: std.json.Value, w: *std.Io.Writer) !void {
         .null => try w.writeAll("null"),
         .bool => |b| try w.writeAll(if (b) "true" else "false"),
         .integer => |n| try w.print("{d}", .{n}),
-        .float => |f| try w.print("{d}", .{f}),
+        .float => try w.writeAll("null"),
         .number_string => |s| try w.writeAll(s),
         .string => |s| {
             if (needsStringQuoting(s)) {
@@ -350,8 +350,41 @@ fn writeToonScalar(val: std.json.Value, w: *std.Io.Writer) !void {
                 try w.writeAll(s);
             }
         },
-        else => try std.json.Stringify.value(val, .{}, w),
+        else => {
+            var jw: std.json.Stringify = .{ .writer = w };
+            try json_util.writeValue(&jw, val);
+        },
     }
+}
+
+fn isJsonNumberToken(s: []const u8) bool {
+    if (s.len == 0) return false;
+    var i: usize = 0;
+    if (s[i] == '-') {
+        i += 1;
+        if (i >= s.len) return false;
+    }
+    if (s[i] == '0') {
+        i += 1;
+    } else if (s[i] >= '1' and s[i] <= '9') {
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+    } else {
+        return false;
+    }
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        const frac_start = i;
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+        if (i == frac_start) return false;
+    }
+    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+        i += 1;
+        if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+        const exp_start = i;
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+        if (i == exp_start) return false;
+    }
+    return i == s.len;
 }
 
 fn needsStringQuoting(s: []const u8) bool {
@@ -359,8 +392,8 @@ fn needsStringQuoting(s: []const u8) bool {
     if (std.ascii.isWhitespace(s[0]) or std.ascii.isWhitespace(s[s.len - 1])) return true;
     if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "null")) return true;
     if (s[0] == '-' and (s.len == 1 or s[1] == ' ')) return true;
-    // Quote numeric-looking strings so decoders don't coerce them.
-    if (std.fmt.parseInt(i64, s, 10) != error.InvalidCharacter and std.fmt.parseInt(i64, s, 10) != error.Overflow) return true;
+    // Quote numeric-looking strings (integers, decimals, scientific notation) so decoders don't coerce them.
+    if (isJsonNumberToken(s)) return true;
     for (s) |ch| {
         if (ch < 0x20 or ch == ',' or ch == ':' or ch == '"' or ch == '\\' or ch == '[' or ch == ']' or ch == '{' or ch == '}') {
             return true;
@@ -382,4 +415,26 @@ test "encodeJsonForAgent emits compact tabular TOON for list envelopes" {
     // Numeric-looking string "1" stays quoted so TOON decoders preserve string type.
     try std.testing.expect(std.mem.find(u8, toon, "  \"1\",LEB,Lebop") != null);
     try std.testing.expect(std.mem.find(u8, toon, "  t2,ENG,\"Core, Team\"") != null);
+}
+
+test "encodeJsonForAgent preserves decimals losslessly in pretty and toon modes without Dragonbox" {
+    const gpa = std.testing.allocator;
+    const raw =
+        \\{"ratio":3.14,"ratio_str":"3.14","neg_str":"-0.5","sci_str":"1e5","version":"v0.2.0","semver":"1.2.3","items":[{"n":3.14,"label":"1"}]}
+    ;
+
+    const pretty = try encodeJsonForAgent(gpa, raw, .pretty);
+    defer gpa.free(pretty);
+    try std.testing.expect(std.mem.find(u8, pretty, "\n  \"ratio\": 3.14,") != null);
+    try std.testing.expect(std.mem.find(u8, pretty, "\"n\": 3.14,") != null);
+
+    const toon = try encodeJsonForAgent(gpa, raw, .toon);
+    defer gpa.free(toon);
+    try std.testing.expect(std.mem.find(u8, toon, "ratio: 3.14") != null);
+    try std.testing.expect(std.mem.find(u8, toon, "ratio_str: \"3.14\"") != null);
+    try std.testing.expect(std.mem.find(u8, toon, "neg_str: \"-0.5\"") != null);
+    try std.testing.expect(std.mem.find(u8, toon, "sci_str: \"1e5\"") != null);
+    try std.testing.expect(std.mem.find(u8, toon, "version: v0.2.0") != null);
+    try std.testing.expect(std.mem.find(u8, toon, "semver: 1.2.3") != null);
+    try std.testing.expect(std.mem.find(u8, toon, "  3.14,\"1\"") != null);
 }

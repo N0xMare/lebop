@@ -50,7 +50,7 @@ pub fn splitFrontmatter(arena: std.mem.Allocator, raw: []const u8) ParseError!Fr
 /// Strict YAML subset parser returning `std.json.Value`:
 /// Supports block mappings, block sequences (`- `), flow sequences (`[a, b]`),
 /// flow mappings (`{k: v}`), single/double quoted strings, block scalars (`|` / `>`),
-/// comments (`#`), booleans, ints, floats, and nulls. Rejects anchors/aliases (`&`/`*`).
+/// comments (`#`), booleans, ints, strings, and nulls. Rejects anchors/aliases (`&`/`*`).
 pub fn parse(arena: std.mem.Allocator, input: []const u8) ParseError!std.json.Value {
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, input, '\n');
@@ -312,7 +312,7 @@ fn parseScalar(arena: std.mem.Allocator, raw: []const u8) ParseError!std.json.Va
     if (std.mem.eql(u8, s, "false")) return .{ .bool = false };
 
     if (s[0] == '"' and s.len >= 2 and s[s.len - 1] == '"') {
-        const unesc = std.json.parseFromSliceLeaky([]const u8, arena, s, .{}) catch return error.InvalidYaml;
+        const unesc = try unescapeDoubleQuoted(arena, s[1 .. s.len - 1]);
         return .{ .string = unesc };
     }
     if (s[0] == '\'' and s.len >= 2 and s[s.len - 1] == '\'') {
@@ -332,11 +332,73 @@ fn parseScalar(arena: std.mem.Allocator, raw: []const u8) ParseError!std.json.Va
     }
 
     if (std.fmt.parseInt(i64, s, 10)) |n| return .{ .integer = n } else |_| {}
-    if (std.mem.findScalar(u8, s, '.') != null) {
-        if (std.fmt.parseFloat(f64, s)) |f| return .{ .float = f } else |_| {}
-    }
 
     return .{ .string = try arena.dupe(u8, s) };
+}
+
+fn unescapeDoubleQuoted(arena: std.mem.Allocator, inner: []const u8) ParseError![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(arena, inner.len);
+    var i: usize = 0;
+    while (i < inner.len) {
+        const ch = inner[i];
+        if (ch == '"' or ch < 0x20) return error.InvalidYaml;
+        if (ch != '\\') {
+            try out.append(arena, ch);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if (i >= inner.len) return error.InvalidYaml;
+        const esc = inner[i];
+        i += 1;
+        switch (esc) {
+            '"' => try out.append(arena, '"'),
+            '\\' => try out.append(arena, '\\'),
+            '/' => try out.append(arena, '/'),
+            'b' => try out.append(arena, 0x08),
+            'f' => try out.append(arena, 0x0c),
+            'n' => try out.append(arena, '\n'),
+            'r' => try out.append(arena, '\r'),
+            't' => try out.append(arena, '\t'),
+            '0' => try out.append(arena, 0),
+            'u' => {
+                if (i + 4 > inner.len) return error.InvalidYaml;
+                const hi = parseHex4(inner[i .. i + 4]) orelse return error.InvalidYaml;
+                i += 4;
+                var cp: u21 = hi;
+                if (hi >= 0xD800 and hi <= 0xDBFF) {
+                    if (i + 6 > inner.len or inner[i] != '\\' or inner[i + 1] != 'u') return error.InvalidYaml;
+                    const lo = parseHex4(inner[i + 2 .. i + 6]) orelse return error.InvalidYaml;
+                    if (lo < 0xDC00 or lo > 0xDFFF) return error.InvalidYaml;
+                    i += 6;
+                    cp = 0x10000 + ((@as(u21, hi - 0xD800) << 10) | @as(u21, lo - 0xDC00));
+                } else if (hi >= 0xDC00 and hi <= 0xDFFF) {
+                    return error.InvalidYaml;
+                }
+                var utf8_buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(cp, &utf8_buf) catch return error.InvalidYaml;
+                try out.appendSlice(arena, utf8_buf[0..n]);
+            },
+            else => return error.InvalidYaml,
+        }
+    }
+    return out.toOwnedSlice(arena);
+}
+
+fn parseHex4(s: []const u8) ?u16 {
+    if (s.len != 4) return null;
+    var val: u16 = 0;
+    for (s) |ch| {
+        const digit: u16 = switch (ch) {
+            '0'...'9' => ch - '0',
+            'a'...'f' => ch - 'a' + 10,
+            'A'...'F' => ch - 'A' + 10,
+            else => return null,
+        };
+        val = (val << 4) | digit;
+    }
+    return val;
 }
 
 fn unquoteKey(arena: std.mem.Allocator, raw: []const u8) ParseError![]const u8 {
@@ -527,4 +589,39 @@ test "YAML parser handles plan frontmatter, flow arrays/maps, and comment-preser
     // Updating existing key preserves its inline comment!
     const patched2 = try patchWorkspaceDefaultTeam(arena, patched, "acme", "CORE");
     try std.testing.expect(std.mem.find(u8, patched2, "  acme: CORE # keep me") != null);
+}
+
+test "YAML double-quoted unescape handles escapes, Unicode surrogate pairs, invalid escapes, and decimal strings" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const doc =
+        \\escaped: "a\"b\\c\/d\ne\tf\r\b\f\0"
+        \\unicode_ascii: "\u0041"
+        \\unicode_dash: "Row 1 \u2014 First"
+        \\emoji: "\uD83D\uDE00"
+        \\decimal: 3.14
+        \\version: 0.2.0
+    ;
+    const val = try parse(arena, doc);
+    try std.testing.expect(val == .object);
+    const obj = val.object;
+
+    try std.testing.expectEqualStrings("a\"b\\c/d\ne\tf\r\x08\x0c\x00", obj.get("escaped").?.string);
+    try std.testing.expectEqualStrings("A", obj.get("unicode_ascii").?.string);
+    try std.testing.expectEqualStrings("Row 1 — First", obj.get("unicode_dash").?.string);
+    try std.testing.expectEqualStrings("😀", obj.get("emoji").?.string);
+    // Decimals fall through cleanly to string without instantiating parseFloat.
+    try std.testing.expectEqualStrings("3.14", obj.get("decimal").?.string);
+    try std.testing.expectEqualStrings("0.2.0", obj.get("version").?.string);
+
+    // Invalid escapes and lone surrogates fail with InvalidYaml.
+    try std.testing.expectError(error.InvalidYaml, parse(arena, "bad: \"\\q\""));
+    try std.testing.expectError(error.InvalidYaml, parse(arena, "bad: \"\\u123\""));
+    try std.testing.expectError(error.InvalidYaml, parse(arena, "bad: \"\\uD83D\""));
+    try std.testing.expectError(error.InvalidYaml, parse(arena, "bad: \"\\uDE00\""));
+    try std.testing.expectError(error.InvalidYaml, parse(arena, "bad: \"\\uD83D\\u0041\""));
+    try std.testing.expectError(error.InvalidYaml, parse(arena, "bad: \"a\x01b\""));
+    try std.testing.expectError(error.InvalidYaml, parse(arena, "bad: \"a\"b\""));
 }

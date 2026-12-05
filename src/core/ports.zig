@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_util = @import("json_util.zig");
 
 pub const Header = struct {
     name: []const u8,
@@ -21,14 +22,6 @@ pub const HttpResponse = struct {
     network_error: ?[]const u8 = null,
 };
 
-/// Effect yielded by `Session.step()` to the host driver (native Zig or Cloudflare Worker JS).
-pub const EffectKind = enum {
-    done,
-    @"error",
-    http_batch,
-    sleep,
-};
-
 /// Serialize an `http_batch` effect JSON for the Step ABI.
 pub fn writeHttpBatchEffectJson(
     allocator: std.mem.Allocator,
@@ -37,34 +30,26 @@ pub fn writeHttpBatchEffectJson(
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     var jw: std.json.Stringify = .{ .writer = &out.writer };
+    var ow = json_util.ObjWriter.init(&jw);
     try jw.beginObject();
-    try jw.objectField("kind");
-    try jw.write("http_batch");
+    try ow.kvStr("kind", "http_batch");
     try jw.objectField("requests");
     try jw.beginArray();
     for (requests) |req| {
         try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(req.id);
-        try jw.objectField("method");
-        try jw.write(req.method);
-        try jw.objectField("url");
-        try jw.write(req.url);
+        try ow.kvUsize("id", req.id);
+        try ow.kvStr("method", req.method);
+        try ow.kvStr("url", req.url);
         try jw.objectField("headers");
         try jw.beginArray();
         for (req.headers) |h| {
             try jw.beginObject();
-            try jw.objectField("name");
-            try jw.write(h.name);
-            try jw.objectField("value");
-            try jw.write(h.value);
+            try ow.kvStr("name", h.name);
+            try ow.kvStr("value", h.value);
             try jw.endObject();
         }
         try jw.endArray();
-        if (req.body) |b| {
-            try jw.objectField("body");
-            try jw.write(b);
-        }
+        try ow.kvOptStr("body", req.body);
         try jw.endObject();
     }
     try jw.endArray();
@@ -86,13 +71,38 @@ pub fn writeTerminalEffectJson(
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     var jw: std.json.Stringify = .{ .writer = &out.writer };
+    var ow = json_util.ObjWriter.init(&jw);
     try jw.beginObject();
-    try jw.objectField("kind");
-    try jw.write(if (is_error) "error" else "done");
-    try jw.objectField("payload");
-    try jw.beginWriteRaw();
-    try jw.writer.writeAll(payload_raw_json);
-    jw.endWriteRaw();
+    try ow.kvStr("kind", if (is_error) "error" else "done");
+    try ow.kvRaw("payload", payload_raw_json);
     try jw.endObject();
     return out.toOwnedSlice();
+}
+
+test "ports effect JSON writers serialize http_batch, sleep, and terminal effects" {
+    const gpa = std.testing.allocator;
+    const batch = try writeHttpBatchEffectJson(gpa, &.{.{
+        .id = 7,
+        .method = "POST",
+        .url = "https://api.linear.app/graphql",
+        .headers = &.{.{ .name = "Content-Type", .value = "application/json" }},
+        .body = "{\"query\":\"{}\"}",
+    }});
+    defer gpa.free(batch);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"http_batch\",\"requests\":[{\"id\":7,\"method\":\"POST\",\"url\":\"https://api.linear.app/graphql\",\"headers\":[{\"name\":\"Content-Type\",\"value\":\"application/json\"}],\"body\":\"{\\\"query\\\":\\\"{}\\\"}\"}]}",
+        batch,
+    );
+
+    const sleep_json = try writeSleepEffectJson(gpa, 250);
+    defer gpa.free(sleep_json);
+    try std.testing.expectEqualStrings("{\"kind\":\"sleep\",\"duration_ms\":250}", sleep_json);
+
+    const done_json = try writeTerminalEffectJson(gpa, false, "{\"ok\":true}");
+    defer gpa.free(done_json);
+    try std.testing.expectEqualStrings("{\"kind\":\"done\",\"payload\":{\"ok\":true}}", done_json);
+
+    const err_json = try writeTerminalEffectJson(gpa, true, "{\"ok\":false}");
+    defer gpa.free(err_json);
+    try std.testing.expectEqualStrings("{\"kind\":\"error\",\"payload\":{\"ok\":false}}", err_json);
 }
