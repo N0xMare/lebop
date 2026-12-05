@@ -145,6 +145,16 @@ pub const Session = struct {
     /// Advance the Step/Effect FSM and return an Effect JSON slice owned by this session's arena.
     pub fn step(self: *Session, host_reply_json: []const u8) anyerror![]const u8 {
         const arena = self.arena_impl.allocator();
+        return self.stepInner(arena, host_reply_json) catch |err| switch (err) {
+            error.MaxDepthExceeded => {
+                self.phase = .finished;
+                return self.emitError(arena, errors.make(.invalid_arguments, "JSON nesting depth exceeds maximum limit", null));
+            },
+            else => return err,
+        };
+    }
+
+    fn stepInner(self: *Session, arena: std.mem.Allocator, host_reply_json: []const u8) anyerror![]const u8 {
         if (self.phase == .finished) {
             return self.emitError(arena, errors.make(.validation_error, "session already finished", null));
         }
@@ -2550,4 +2560,109 @@ test "Session Phase 3: relation blocked_by direction swap and confirm guards" {
     defer sl.destroy();
     const el = try sl.step("");
     try std.testing.expect(std.mem.find(u8, el, "\"validation_error\"") != null);
+}
+
+test "Session Wave C: partial batch errors, publish mixed batch + comment UUID resolve, pull partial missing, lean CAS, and 1-RTT view materialize" {
+    const gpa = std.testing.allocator;
+
+    // 1. allow_partial_errors preserves both `data` and `errors` on HTTP 200 raw.graphql batch
+    {
+        const s = try Session.create(gpa,
+            \\{"op":"raw.graphql","token":"lin_api_x","allow_partial_errors":true,"arguments":{"query":"mutation { c0:issueCreate(input:{teamId:\"t\",title:\"A\"}){success} c1:issueCreate(input:{teamId:\"t\",title:\"B\"}){success} }","allow_mutation":true,"confirm":true}}
+        );
+        defer s.destroy();
+        _ = try s.step("");
+        const done = try s.step(
+            \\{"responses":[{"id":1,"status":200,"headers":[],"body":"{\"data\":{\"c0\":{\"success\":true},\"c1\":null},\"errors\":[{\"message\":\"validation failed on c1\"}]}"}]}
+        );
+        try std.testing.expect(std.mem.find(u8, done, "\"kind\":\"done\"") != null);
+        try std.testing.expect(std.mem.find(u8, done, "\"c0\":{\"success\":true}") != null);
+        try std.testing.expect(std.mem.find(u8, done, "validation failed on c1") != null);
+    }
+
+    // 2. publish.apply mixed batch (update + non-UUID comment resolving via PublishCommentResolve + archive)
+    //    AND null alias must report ok=false and exact applied=2 (not 3!).
+    {
+        var arena_impl = std.heap.ArenaAllocator.init(gpa);
+        defer arena_impl.deinit();
+        const arena = arena_impl.allocator();
+        const changes_json =
+            \\[{"op":"update","identifier":"leb-1","title":"New"},{"op":"comment","identifier":"leb-1","body":"Hi"},{"op":"archive","identifier":"leb-2"}]
+        ;
+        const changes_val = try json_util.parseValueLeaky(arena, changes_json);
+        const chash = try computeChangesHashHex(arena, changes_val);
+        const req = try std.fmt.allocPrint(
+            arena,
+            "{{\"op\":\"publish.apply\",\"token\":\"lin_api_x\",\"arguments\":{{\"review_id\":\"pub_test\",\"content_hash\":\"{s}\",\"confirm\":true,\"changes\":{s}}}}}",
+            .{ chash, changes_json },
+        );
+        const s = try Session.create(gpa, req);
+        defer s.destroy();
+        // Stage 1: resolves non-UUID comment target `LEB-1`
+        const e1 = try s.step("");
+        try std.testing.expect(std.mem.find(u8, e1, "PublishCommentResolve") != null);
+        try std.testing.expect(std.mem.find(u8, e1, "LEB-1") != null);
+        // Stage 2: sends single aliased PublishBatch with resolved UUID for commentCreate
+        const e2 = try s.step(
+            \\{"responses":[{"id":1,"status":200,"headers":[],"body":"{\"data\":{\"c1\":{\"id\":\"11111111-1111-4111-8111-111111111111\"}}}"}]}
+        );
+        try std.testing.expect(std.mem.find(u8, e2, "PublishBatch") != null);
+        try std.testing.expect(std.mem.find(u8, e2, "11111111-1111-4111-8111-111111111111") != null);
+        // Reply with m0 ok, m1 ok, m2 null -> applied must be 2 and m2 ok must be false!
+        const e3 = try s.step(
+            \\{"responses":[{"id":1,"status":200,"headers":[],"body":"{\"data\":{\"m0\":{\"success\":true,\"issue\":{\"id\":\"u1\",\"identifier\":\"LEB-1\"}},\"m1\":{\"success\":true,\"comment\":{\"id\":\"cm1\"}},\"m2\":null}}"}]}
+        );
+        try std.testing.expect(std.mem.find(u8, e3, "\"applied\":2") != null);
+        try std.testing.expect(std.mem.find(u8, e3, "\"op\":\"archive\",\"ok\":false") != null);
+    }
+
+    // 3. pull.issues partial Entity not found returns valid issue + content metadata + missing list
+    {
+        const s = try Session.create(gpa,
+            \\{"op":"pull.issues","token":"lin_api_x","arguments":{"identifiers":["LEB-1","LEB-999"],"full_content":false,"max_bytes":10}}
+        );
+        defer s.destroy();
+        _ = try s.step("");
+        const done = try s.step(
+            \\{"responses":[{"id":1,"status":200,"headers":[],"body":"{\"data\":{\"a0\":{\"id\":\"u1\",\"identifier\":\"LEB-1\",\"title\":\"T\",\"description\":\"0123456789ABCDEF\",\"priority\":2,\"dueDate\":\"2026-12-31\",\"url\":\"https://linear.app/x\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"state\":{\"id\":\"s1\",\"name\":\"Todo\",\"type\":\"unstarted\"}},\"a1\":null},\"errors\":[{\"message\":\"Entity not found\"}]}"}]}
+        );
+        try std.testing.expect(std.mem.find(u8, done, "\"kind\":\"done\"") != null);
+        try std.testing.expect(std.mem.find(u8, done, "\"missing\":[\"LEB-999\"]") != null);
+        try std.testing.expect(std.mem.find(u8, done, "\"description_truncated\":true") != null);
+        try std.testing.expect(std.mem.find(u8, done, "\"due_date\":\"2026-12-31\"") != null);
+    }
+
+    // 4. issues.update lean CAS-only preflight omits description; description_patch fetches description
+    {
+        const s_cas = try Session.create(gpa,
+            \\{"op":"issues.update","token":"lin_api_x","arguments":{"identifier":"LEB-1","title":"X","expected_updated_at":"2026-01-01T00:00:00Z"}}
+        );
+        defer s_cas.destroy();
+        const e_cas = try s_cas.step("");
+        try std.testing.expect(std.mem.find(u8, e_cas, "IssueCasPreflight") != null);
+        try std.testing.expect(std.mem.find(u8, e_cas, "description") == null);
+        // Stale timestamp triggers cas_error without mutating
+        const e_cas_err = try s_cas.step(
+            \\{"responses":[{"id":1,"status":200,"headers":[],"body":"{\"data\":{\"issue\":{\"id\":\"u1\",\"identifier\":\"LEB-1\",\"updatedAt\":\"2026-02-01T00:00:00Z\"}}}"}]}
+        );
+        try std.testing.expect(std.mem.find(u8, e_cas_err, "\"cas_error\"") != null);
+    }
+
+    // 5. views.materialize 1-RTT customView.issues + lookups.state eqIgnoreCase
+    {
+        const sv = try Session.create(gpa,
+            \\{"op":"views.materialize","token":"lin_api_x","arguments":{"id":"view-123","limit":10}}
+        );
+        defer sv.destroy();
+        const ev = try sv.step("");
+        try std.testing.expect(std.mem.find(u8, ev, "customView(id:$id)") != null);
+        try std.testing.expect(std.mem.find(u8, ev, "issues(first:$first") != null);
+
+        const sls = try Session.create(gpa,
+            \\{"op":"lookups.state","token":"lin_api_x","arguments":{"team":"LEB","name":"in progress"}}
+        );
+        defer sls.destroy();
+        const els = try sls.step("");
+        try std.testing.expect(std.mem.find(u8, els, "eqIgnoreCase") != null);
+    }
 }

@@ -322,7 +322,7 @@ pub const CMD_TABLE = [_]CmdSpec{
     .{ .cmd = "label", .sub = "delete", .sub_mode = .required, .op_name = "labels.delete", .pos = POS_ID, .flags = FL_CONFIRM },
     .{ .cmd = "milestones", .op_name = "milestones.list", .pos = &.{.{ .field = "project_id", .required = false }}, .flags = &.{ F_PROJECT_ID, F_LIMIT, F_CURSOR } },
     .{ .cmd = "milestone", .sub = "view", .sub_alias = "show", .sub_mode = .required, .op_name = "milestones.get", .pos = POS_ID },
-    .{ .cmd = "milestone", .sub = "create", .sub_mode = .required, .op_name = "milestones.create", .flags = &.{ F_PROJECT_ID_REQ, F_NAME_REQ, F_DESC, F_DESC_FILE, F_TARGET_DATE } },
+    .{ .cmd = "milestone", .sub = "create", .sub_mode = .required, .op_name = "milestones.create", .pos = POS_NAME, .flags = &.{ F_PROJECT_ID_REQ, F_NAME, F_DESC, F_DESC_FILE, F_TARGET_DATE } },
     .{ .cmd = "milestone", .sub = "update", .sub_mode = .required, .op_name = "milestones.update", .pos = POS_ID, .flags = &.{ F_NAME, F_DESC, F_DESC_FILE, F_TARGET_DATE } },
     .{ .cmd = "milestone", .sub = "delete", .sub_mode = .required, .op_name = "milestones.delete", .pos = POS_ID, .flags = FL_CONFIRM },
     .{ .cmd = "docs", .op_name = "documents.list", .flags = &.{ F_PROJECT_ID, F_ARCHIVED, F_LIMIT, F_CURSOR } },

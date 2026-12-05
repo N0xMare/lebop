@@ -316,16 +316,36 @@ pub fn main(init: std.process.Init) !void {
         const df_r = try runCli(gpa, arena, io, base_env, bin_path, &.{ "diff", sid, "--format", "json" }, &ws_env);
         try expect(df_r.exit_code == 0 and std.mem.find(u8, df_r.stdout, "+Local Zig edit") != null, "live diff failed");
 
-        // Publish review -> publish apply
+        // Publish review -> publish apply (mixed update + non-UUID TEAM-NN comment in one reviewed batch!)
         const ch_file = try std.fmt.allocPrint(arena, "{s}/changes.json", .{tmp_dir});
-        try writeFile(io, ch_file, try std.fmt.allocPrint(arena, "[{{\"op\":\"update\",\"identifier\":\"{s}\",\"description\":\"Line 1\\nNEW_TOKEN\\nPublished via Zig E2E\\n\"}}]", .{sid}));
+        try writeFile(io, ch_file, try std.fmt.allocPrint(
+            arena,
+            "[{{\"op\":\"update\",\"identifier\":\"{s}\",\"description\":\"Line 1\\nNEW_TOKEN\\nPublished via Zig E2E\\n\"}},{{\"op\":\"comment\",\"identifier\":\"{s}\",\"body\":\"Mixed publish.apply comment via TEAM-NN\"}}]",
+            .{ sid, sid },
+        ));
         const rev_r = try runCli(gpa, arena, io, base_env, bin_path, &.{ "publish", "review", "--changes-file", ch_file, "--format", "json" }, &ws_env);
         try expect(rev_r.exit_code == 0, "live publish review failed");
         const rev_v = try parseJson(arena, rev_r.stdout);
         const rid = getStr(rev_v, "review_id") orelse return error.MissingReviewId;
         const chash = getStr(rev_v, "content_hash") orelse return error.MissingContentHash;
         const app_r = try runCli(gpa, arena, io, base_env, bin_path, &.{ "publish", "apply", "--review-id", rid, "--hash", chash, "--yes", "--format", "json" }, &ws_env);
-        try expect(app_r.exit_code == 0 and getInt(try parseJson(arena, app_r.stdout), "applied") == 1, "live publish apply failed");
+        try expect(app_r.exit_code == 0 and getInt(try parseJson(arena, app_r.stdout), "applied") == 2, "live mixed publish apply failed");
+
+        // Pagination cursor continuation
+        if (getStr(list_v, "next_cursor")) |nc| {
+            const p2_r = try runCli(gpa, arena, io, base_env, bin_path, &.{ "list", "--team", team, "--limit", "2", "--cursor", nc, "--format", "json" }, &ws_env);
+            try expect(p2_r.exit_code == 0, "live pagination cursor page 2 failed");
+        }
+
+        // Server-side eqIgnoreCase lookups (state positional & --team, user)
+        const lu_st1 = try runCli(gpa, arena, io, base_env, bin_path, &.{ "lookup", "state", team, "backlog", "--format", "json" }, &ws_env);
+        try expect(lu_st1.exit_code == 0 and getNestedStr(try parseJson(arena, lu_st1.stdout), &.{ "state", "id" }) != null, "live lookup state positional failed");
+        const lu_st2 = try runCli(gpa, arena, io, base_env, bin_path, &.{ "lookup", "state", "--team", team, "in progress", "--format", "json" }, &ws_env);
+        try expect(lu_st2.exit_code == 0 and getNestedStr(try parseJson(arena, lu_st2.stdout), &.{ "state", "id" }) != null, "live lookup state --team failed");
+        if (getNestedStr(who_v, &.{ "viewer", "email" })) |vemail| {
+            const lu_usr = try runCli(gpa, arena, io, base_env, bin_path, &.{ "lookup", "user", vemail, "--format", "json" }, &ws_env);
+            try expect(lu_usr.exit_code == 0 and getNestedStr(try parseJson(arena, lu_usr.stdout), &.{ "user", "id" }) != null, "live lookup user failed");
+        }
 
         // Full parity read checks + comment update/delete + archive/unarchive + push/cache-gc + zero-deprecation project create/update/soft-delete!
         for ([_][]const []const u8{
@@ -359,7 +379,7 @@ pub fn main(init: std.process.Init) !void {
             try expect(cd.exit_code == 0, "live comment delete failed");
         }
 
-        // Verify zero-deprecation project create (--state -> statusId) -> project update (--state -> statusId) -> project soft-delete cleanup!
+        // Verify zero-deprecation project create (--state -> statusId) -> update -> docs/milestones/project-updates/initiatives/views/attachments CRUD -> cleanup!
         var created_proj_id: ?[]const u8 = null;
         defer if (created_proj_id) |pid| {
             _ = runCli(gpa, arena, io, base_env, bin_path, &.{ "project", "soft-delete", pid, "--yes", "--format", "json" }, &ws_env) catch {};
@@ -371,18 +391,121 @@ pub fn main(init: std.process.Init) !void {
         created_proj_id = pid;
         const pu = try runCli(gpa, arena, io, base_env, bin_path, &.{ "project", "update", pid, "--state", "In Progress", "--format", "json" }, &ws_env);
         try expect(pu.exit_code == 0, "live project update with statusId failed");
+
+        // Attachment CRUD (link -> list -> update -> delete)
+        var created_att_id: ?[]const u8 = null;
+        defer if (created_att_id) |aid| {
+            _ = runCli(gpa, arena, io, base_env, bin_path, &.{ "attachment", "delete", aid, "--yes", "--format", "json" }, &ws_env) catch {};
+        };
+        const att_url = try std.fmt.allocPrint(arena, "https://example.com/zig-e2e-{d}", .{stamp});
+        const ac = try runCli(gpa, arena, io, base_env, bin_path, &.{ "attachment", "link", sid, "--url", att_url, "--title", "Zig E2E Link", "--format", "json" }, &ws_env);
+        try expect(ac.exit_code == 0, "live attachment link failed");
+        const att_id = getNestedStr(try parseJson(arena, ac.stdout), &.{ "attachment", "id" }) orelse return error.MissingAttachmentId;
+        created_att_id = att_id;
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "attachment", "update", att_id, "--title", "Zig E2E Link v2", "--format", "json" }, &ws_env)).exit_code == 0, "live attachment update failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "attachment", "delete", att_id, "--yes", "--format", "json" }, &ws_env)).exit_code == 0, "live attachment delete failed");
+        created_att_id = null;
+
+        // Document CRUD (create -> view -> update -> soft-delete)
+        var created_doc_id: ?[]const u8 = null;
+        defer if (created_doc_id) |did| {
+            _ = runCli(gpa, arena, io, base_env, bin_path, &.{ "doc", "soft-delete", did, "--yes", "--format", "json" }, &ws_env) catch {};
+        };
+        const doc_title = try std.fmt.allocPrint(arena, "zig-e2e-doc-{d}", .{stamp});
+        const dc = try runCli(gpa, arena, io, base_env, bin_path, &.{ "doc", "create", doc_title, "--project-id", pid, "--content", "Initial doc", "--format", "json" }, &ws_env);
+        try expect(dc.exit_code == 0, "live doc create failed");
+        const doc_id = getNestedStr(try parseJson(arena, dc.stdout), &.{ "document", "id" }) orelse return error.MissingDocId;
+        created_doc_id = doc_id;
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "doc", "view", doc_id, "--format", "json" }, &ws_env)).exit_code == 0, "live doc view failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "doc", "update", doc_id, "--content", "Updated doc", "--format", "json" }, &ws_env)).exit_code == 0, "live doc update failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "doc", "soft-delete", doc_id, "--yes", "--format", "json" }, &ws_env)).exit_code == 0, "live doc soft-delete failed");
+        created_doc_id = null;
+
+        // Milestone CRUD (create -> list -> view -> update -> delete)
+        var created_ms_id: ?[]const u8 = null;
+        defer if (created_ms_id) |mid| {
+            _ = runCli(gpa, arena, io, base_env, bin_path, &.{ "milestone", "delete", mid, "--yes", "--format", "json" }, &ws_env) catch {};
+        };
+        const ms_name = try std.fmt.allocPrint(arena, "zig-e2e-ms-{d}", .{stamp});
+        const mc = try runCli(gpa, arena, io, base_env, bin_path, &.{ "milestone", "create", ms_name, "--project-id", pid, "--format", "json" }, &ws_env);
+        try expect(mc.exit_code == 0, "live milestone create failed");
+        const ms_id = getNestedStr(try parseJson(arena, mc.stdout), &.{ "milestone", "id" }) orelse return error.MissingMilestoneId;
+        created_ms_id = ms_id;
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "milestones", "--project-id", pid, "--format", "json" }, &ws_env)).exit_code == 0, "live milestones list failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "milestone", "view", ms_id, "--format", "json" }, &ws_env)).exit_code == 0, "live milestone view failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "milestone", "update", ms_id, "--description", "MS v2", "--format", "json" }, &ws_env)).exit_code == 0, "live milestone update failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "milestone", "delete", ms_id, "--yes", "--format", "json" }, &ws_env)).exit_code == 0, "live milestone delete failed");
+        created_ms_id = null;
+
+        // Project Update CRUD (create -> update -> soft-delete)
+        var created_pu_id: ?[]const u8 = null;
+        defer if (created_pu_id) |puid| {
+            _ = runCli(gpa, arena, io, base_env, bin_path, &.{ "project-update", "soft-delete", puid, "--yes", "--format", "json" }, &ws_env) catch {};
+        };
+        const puc = try runCli(gpa, arena, io, base_env, bin_path, &.{ "project-update", "create", "--project-id", pid, "--body", "On track", "--health", "onTrack", "--format", "json" }, &ws_env);
+        try expect(puc.exit_code == 0, "live project-update create failed");
+        const pu_id = getNestedStr(try parseJson(arena, puc.stdout), &.{ "project_update", "id" }) orelse return error.MissingProjectUpdateId;
+        created_pu_id = pu_id;
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "project-update", "update", pu_id, "--body", "Still on track", "--format", "json" }, &ws_env)).exit_code == 0, "live project-update update failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "project-update", "soft-delete", pu_id, "--yes", "--format", "json" }, &ws_env)).exit_code == 0, "live project-update soft-delete failed");
+        created_pu_id = null;
+
+        // Initiative + Initiative-to-Project + Initiative Update CRUD
+        var created_init_id: ?[]const u8 = null;
+        defer if (created_init_id) |iid| {
+            _ = runCli(gpa, arena, io, base_env, bin_path, &.{ "initiative", "soft-delete", iid, "--yes", "--format", "json" }, &ws_env) catch {};
+        };
+        const init_name = try std.fmt.allocPrint(arena, "zig-e2e-init-{d}", .{stamp});
+        const ic = try runCli(gpa, arena, io, base_env, bin_path, &.{ "initiative", "create", init_name, "--format", "json" }, &ws_env);
+        try expect(ic.exit_code == 0, "live initiative create failed");
+        const init_id = getNestedStr(try parseJson(arena, ic.stdout), &.{ "initiative", "id" }) orelse return error.MissingInitiativeId;
+        created_init_id = init_id;
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "initiative", "view", init_id, "--format", "json" }, &ws_env)).exit_code == 0, "live initiative view failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "initiative", "update", init_id, "--description", "Init v2", "--format", "json" }, &ws_env)).exit_code == 0, "live initiative update failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "initiative", "add-project", init_id, pid, "--format", "json" }, &ws_env)).exit_code == 0, "live initiative add-project failed");
+        const iuc = try runCli(gpa, arena, io, base_env, bin_path, &.{ "initiative-update", "create", "--initiative-id", init_id, "--body", "Init update", "--health", "onTrack", "--format", "json" }, &ws_env);
+        try expect(iuc.exit_code == 0, "live initiative-update create failed");
+        const iu_id = getNestedStr(try parseJson(arena, iuc.stdout), &.{ "initiative_update", "id" }) orelse return error.MissingInitUpdateId;
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "initiative-update", "update", iu_id, "--body", "Init update v2", "--format", "json" }, &ws_env)).exit_code == 0, "live initiative-update update failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "initiative-update", "soft-delete", iu_id, "--yes", "--format", "json" }, &ws_env)).exit_code == 0, "live initiative-update soft-delete failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "initiative", "remove-project", init_id, pid, "--yes", "--format", "json" }, &ws_env)).exit_code == 0, "live initiative remove-project failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "initiative", "archive", init_id, "--yes", "--format", "json" }, &ws_env)).exit_code == 0, "live initiative archive failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "initiative", "unarchive", init_id, "--yes", "--format", "json" }, &ws_env)).exit_code == 0, "live initiative unarchive failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "initiative", "soft-delete", init_id, "--yes", "--format", "json" }, &ws_env)).exit_code == 0, "live initiative soft-delete failed");
+        created_init_id = null;
+
+        // Custom View CRUD + 1-RTT `views.materialize` (`view issues`)
+        var created_view_id: ?[]const u8 = null;
+        defer if (created_view_id) |vid| {
+            _ = runCli(gpa, arena, io, base_env, bin_path, &.{ "view", "delete", vid, "--yes", "--format", "json" }, &ws_env) catch {};
+        };
+        const view_name = try std.fmt.allocPrint(arena, "zig-e2e-view-{d}", .{stamp});
+        const vc = try runCli(gpa, arena, io, base_env, bin_path, &.{ "view", "create", view_name, "--filter-data", "{\"priority\":{\"eq\":2}}", "--format", "json" }, &ws_env);
+        try expect(vc.exit_code == 0, "live view create failed");
+        const view_id = getNestedStr(try parseJson(arena, vc.stdout), &.{ "view", "id" }) orelse return error.MissingViewId;
+        created_view_id = view_id;
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "view", "show", view_id, "--format", "json" }, &ws_env)).exit_code == 0, "live view show failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "view", "update", view_id, "--description", "Updated view", "--format", "json" }, &ws_env)).exit_code == 0, "live view update failed");
+        const vm = try runCli(gpa, arena, io, base_env, bin_path, &.{ "view", "issues", view_id, "--limit", "5", "--format", "json" }, &ws_env);
+        try expect(vm.exit_code == 0 and getArr(try parseJson(arena, vm.stdout), "issues") != null, "live 1-RTT view materialize failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "view", "delete", view_id, "--yes", "--format", "json" }, &ws_env)).exit_code == 0, "live view delete failed");
+        created_view_id = null;
+
         const pd = try runCli(gpa, arena, io, base_env, bin_path, &.{ "project", "soft-delete", pid, "--yes", "--format", "json" }, &ws_env);
         try expect(pd.exit_code == 0, "live project soft-delete failed");
         created_proj_id = null;
 
-        // Verify pull -> edit -> push --dry-run -> push (with --force --yes after earlier publish) -> cache gc
+        // Verify pull -> remote mutate -> push CAS conflict -> push --force --yes -> cache gc
         const p2 = try runCli(gpa, arena, io, base_env, bin_path, &.{ "pull", sid, "--format", "json" }, &ws_env);
         try expect(p2.exit_code == 0, "live second pull failed");
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "set", sid, "--priority", "1", "--format", "json" }, &ws_env)).exit_code == 0, "live remote mutate before CAS push failed");
         try writeFile(io, desc_file, "Line 1\nNEW_TOKEN\nPushed via lebop push\n");
         const push_dry = try runCli(gpa, arena, io, base_env, bin_path, &.{ "push", sid, "--dry-run", "--format", "json" }, &ws_env);
         try expect(push_dry.exit_code == 0, "live push --dry-run failed");
-        const push_ok = try runCli(gpa, arena, io, base_env, bin_path, &.{ "push", sid, "--format", "json" }, &ws_env);
-        try expect(push_ok.exit_code == 0 and getInt(try parseJson(arena, push_ok.stdout), "pushed") == 1, "live push failed");
+        const push_cas = try runCli(gpa, arena, io, base_env, bin_path, &.{ "push", sid, "--format", "json" }, &ws_env);
+        try expect(push_cas.exit_code != 0 and std.mem.find(u8, push_cas.stdout, "cas_error") != null, "live stale push must fail with cas_error");
+        const push_ok = try runCli(gpa, arena, io, base_env, bin_path, &.{ "push", sid, "--force", "--yes", "--format", "json" }, &ws_env);
+        try expect(push_ok.exit_code == 0 and getInt(try parseJson(arena, push_ok.stdout), "pushed") == 1, "live forced push failed");
         const gc_r = try runCli(gpa, arena, io, base_env, bin_path, &.{ "cache", "gc", "--dry-run", "--format", "json" }, &ws_env);
         try expect(gc_r.exit_code == 0, "live cache gc failed");
 
@@ -401,6 +524,9 @@ pub fn main(init: std.process.Init) !void {
         try expect(lc.exit_code == 0, "live label create failed");
         const lbl_id = getNestedStr(try parseJson(arena, lc.stdout), &.{ "label", "id" }) orelse return error.MissingLabelId;
         created_lbl_id = lbl_id;
+        try expect((try runCli(gpa, arena, io, base_env, bin_path, &.{ "label", "update", lbl_id, "--color", "#10B981", "--format", "json" }, &ws_env)).exit_code == 0, "live label update failed");
+        const lu_lbl = try runCli(gpa, arena, io, base_env, bin_path, &.{ "lookup", "label", lbl_name, "--team", team, "--format", "json" }, &ws_env);
+        try expect(lu_lbl.exit_code == 0 and getNestedStr(try parseJson(arena, lu_lbl.stdout), &.{ "label", "id" }) != null, "live lookup label failed");
         const ld = try runCli(gpa, arena, io, base_env, bin_path, &.{ "label", "delete", lbl_id, "--yes", "--format", "json" }, &ws_env);
         try expect(ld.exit_code == 0 and getBool(try parseJson(arena, ld.stdout), "success") == true, "live label delete failed");
         created_lbl_id = null;

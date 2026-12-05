@@ -344,7 +344,7 @@ try {
     `mirror full_content override failed: ${JSON.stringify(fullResp.json)}`,
   );
 
-  // C3b. Compact `lebop_call` unwraps cleanly into DO SQLite mirror hot path
+  // C3b. Compact `lebop_call` unwraps cleanly into DO SQLite mirror hot path + metadata cache + publish.review SQLite persistence!
   const compactMirrorResp = await rpcCall("lebop_call", {
     op: "issues.get",
     arguments: { identifier: "LEB-9999" },
@@ -354,6 +354,32 @@ try {
       compactMirrorResp.json.source === "do_sqlite_mirror" &&
       compactMirrorResp.json.issue?.metadata?.identifier === "LEB-9999",
     `compact lebop_call mirror unwrap failed: ${JSON.stringify(compactMirrorResp.json)}`,
+  );
+
+  // Compact `lebop_call` publish.review persists into `lebop_reviews` so a subsequent `publish.apply` sees it (and CAS rejects bad hash!)
+  const compactRev = await rpcCall("lebop_call", {
+    op: "publish.review",
+    arguments: {
+      changes: [{ op: "create", team_id: "00000000-0000-0000-0000-000000000001", title: "Compact reviewed title" }],
+    },
+  });
+  assert(
+    compactRev.status === 200 &&
+      typeof compactRev.json.review_id === "string" &&
+      typeof compactRev.json.content_hash === "string",
+    `compact lebop_call publish.review failed: ${JSON.stringify(compactRev.json)}`,
+  );
+  const compactBadApply = await rpcCall("lebop_call", {
+    op: "publish.apply",
+    arguments: {
+      review_id: compactRev.json.review_id,
+      content_hash: "0000badhash",
+      confirm: true,
+    },
+  });
+  assert(
+    compactBadApply.json?.error?.code === "cas_error",
+    `compact lebop_call publish.apply should hydrate saved review and reject bad hash with cas_error, got ${JSON.stringify(compactBadApply.json)}`,
   );
 
   // C4. Batched `identifiers[]` mirror hit
@@ -556,6 +582,49 @@ try {
   assert(
     remoteMirrorObj.source === "do_sqlite_mirror",
     `expected mirror hit from native --remote CLI, got ${remoteCliMirror.stdout}`,
+  );
+
+  // F2. Native stdio MCP `--profile compact --remote` proxy round-trip against workerd DO
+  const compactRemoteMcp = spawnSync(
+    binPath,
+    ["mcp", "--profile", "compact", "--remote", `${baseUrl}/mcp`, "--remote-token", localRemoteToken],
+    {
+      input: [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2024-11-05" },
+        }),
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "lebop_call",
+            arguments: { op: "issues.get", arguments: { identifier: "LEB-9999" } },
+          },
+        }),
+      ].join("\n") + "\n",
+      encoding: "utf8",
+      timeout: 20_000,
+    },
+  );
+  assert(
+    compactRemoteMcp.status === 0,
+    `native compact remote stdio MCP proxy failed: ${compactRemoteMcp.stdout} ${compactRemoteMcp.stderr}`,
+  );
+  const compactProxyLines = compactRemoteMcp.stdout
+    .trim()
+    .split("\n")
+    .filter((l) => l.trim().length > 0)
+    .map((l) => JSON.parse(l));
+  assert(
+    compactProxyLines.length === 3 &&
+      compactProxyLines[1].result?.tools?.length === 3 &&
+      JSON.parse(compactProxyLines[2].result?.content?.[0]?.text ?? "{}").source === "do_sqlite_mirror",
+    `compact remote stdio MCP proxy mismatch: ${compactRemoteMcp.stdout}`,
   );
 
   // G. Single-query DO stats() shape verification

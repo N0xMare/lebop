@@ -84,12 +84,29 @@ async function getEvents(since = 0) {
   return res.json();
 }
 
+async function getLatestEventSeq() {
+  let cursor = 0;
+  for (let page = 0; page < 100; page++) {
+    const data = await getEvents(cursor);
+    if (!Array.isArray(data.events) || data.events.length === 0) return cursor;
+    cursor = data.events[data.events.length - 1].seq;
+    if (data.events.length < 100) return cursor;
+  }
+  return cursor;
+}
+
 async function pollForEvent(sinceSeq, predicate, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
+  let cursor = sinceSeq;
   while (Date.now() < deadline) {
-    const data = await getEvents(sinceSeq);
-    const hit = data.events.find(predicate);
-    if (hit) return { hit, maxSeq: data.events[data.events.length - 1]?.seq ?? sinceSeq };
+    const data = await getEvents(cursor);
+    if (Array.isArray(data.events) && data.events.length > 0) {
+      const hit = data.events.find(predicate);
+      const tailSeq = data.events[data.events.length - 1]?.seq ?? cursor;
+      if (hit) return { hit, maxSeq: tailSeq };
+      cursor = tailSeq;
+      if (data.events.length === 100) continue;
+    }
     await Bun.sleep(500);
   }
   return null;
@@ -151,8 +168,7 @@ const badHook = await fetch(`${workerUrl}/webhooks/linear`, {
 assert(badHook.status === 401, `bad webhook expected 401, got ${badHook.status}`);
 
 // --- 3. Real Live Linear Webhook -> DO SQLite mirror hydration & update + Self-Echo suppression ---
-const baseline = await getEvents(0);
-let lastSeq = baseline.events.length > 0 ? baseline.events[baseline.events.length - 1].seq : 0;
+let lastSeq = await getLatestEventSeq();
 
 let scratchId = null;
 let scratchUuid = null;

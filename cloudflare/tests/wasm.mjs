@@ -269,12 +269,66 @@ assert(
   "expired fingerprint must return false",
 );
 
-// Verify kv_cache TTL & tag invalidation
+// Verify kv_cache TTL, tag invalidation, and clearCache()
 mirror.setCache("ws:teams.list:{}", "teams", { teams: [{ key: "LEB" }] }, 300_000, 10_000);
+mirror.setCache("ws:labels.list:{}", "labels", { labels: [] }, 300_000, 10_000);
 assert(mirror.getCache("ws:teams.list:{}", 20_000)?.teams?.length === 1, "kv_cache hit failed");
 assert(mirror.getCache("ws:teams.list:{}", 400_000) === null, "kv_cache expired read must return null");
 mirror.invalidateCacheTag("teams");
 assert(mirror.getCache("ws:teams.list:{}", 20_000) === null, "invalidateCacheTag must clear tag");
+assert(mirror.getCache("ws:labels.list:{}", 20_000) !== null, "other cache tags should survive");
+mirror.clearCache();
+assert(mirror.getCache("ws:labels.list:{}", 20_000) === null, "clearCache must clear all tags");
+
+// Verify >100-item chunked getIssuesBatch (stays safely under DO SQLite's 100-variable bind limit!)
+const bulkDb = new Database(":memory:");
+const bulkSql = {
+  exec(query, ...bindings) {
+    if (bindings.length > 100) {
+      throw new Error(`Exceeded DO SQLite 100-variable bind limit: ${bindings.length}`);
+    }
+    if (bindings.length === 0 && query.includes("CREATE TABLE")) {
+      bulkDb.exec(query);
+      return { toArray: () => [] };
+    }
+    if (query.trim().toUpperCase().startsWith("SELECT")) {
+      return { toArray: () => bulkDb.query(query).all(...bindings) };
+    }
+    bulkDb.query(query).run(...bindings);
+    return { toArray: () => [] };
+  },
+};
+const bulkMirror = new LebopSqliteMirror(bulkSql, "lebop_");
+const bulkIds = [];
+for (let i = 1; i <= 125; i++) {
+  const uid = `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
+  const ident = `LEB-${i}`;
+  bulkMirror.upsertEntity({
+    kind: "issue",
+    id: uid,
+    identifier: ident,
+    team_key: "LEB",
+    updated_at: "2026-12-04T12:00:00Z",
+    json_payload: JSON.stringify({ metadata: { identifier: ident, title: `Bulk ${i}` }, description: "" }),
+  });
+  bulkIds.push(i % 2 === 0 ? uid.toUpperCase() : ident.toLowerCase());
+}
+const bulkHits = bulkMirror.getIssuesBatch(bulkIds);
+assert(bulkHits.size === 125, `expected 125 chunked batch hits, got ${bulkHits.size}`);
+
+// Verify Wasm host health telemetry + deeply nested JSON doesn't trap or poison Wasm host
+assert(!host.isPoisoned() && host.memoryBytes() >= 256 * 1024, "host health telemetry invalid");
+let deepObj = { leaf: 1 };
+for (let d = 0; d < 75; d++) deepObj = { next: deepObj };
+const deepRes = await host.runSession({
+  op: "raw.graphql",
+  token: "lin_api_x",
+  arguments: { query: "query { viewer { id } }", variables: deepObj },
+});
+assert(
+  deepRes.isError && !host.isPoisoned(),
+  `deeply nested JSON should error cleanly without poisoning Wasm: ${JSON.stringify(deepRes)}`,
+);
 
 // Verify single-query stats() shape
 const st = mirror.stats();
