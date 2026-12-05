@@ -202,13 +202,13 @@ pub fn main(init: std.process.Init) !void {
 
     if (live) {
         const dotenv = test_util.loadDotEnvLocal(arena, io);
-        const tok1 = base_env.get("LEBOP_SANDBOX_TOKEN") orelse
-            dotenv.get("LEBOP_SANDBOX_TOKEN") orelse
-            base_env.get("LINEAR_API_KEY") orelse
-            dotenv.get("LINEAR_API_KEY") orelse
+        const tok1 = nonEmpty(base_env.get("LEBOP_SANDBOX_TOKEN")) orelse
+            nonEmpty(dotenv.get("LEBOP_SANDBOX_TOKEN")) orelse
+            nonEmpty(base_env.get("LINEAR_API_KEY")) orelse
+            nonEmpty(dotenv.get("LINEAR_API_KEY")) orelse
             return error.MissingSandboxToken;
-        const tok2 = base_env.get("LEBOP_2ND_SANDBOX_TOKEN") orelse dotenv.get("LEBOP_2ND_SANDBOX_TOKEN");
-        const team = base_env.get("LEBOP_LIVE_TEAM") orelse dotenv.get("LEBOP_LIVE_TEAM") orelse "LEB";
+        const tok2 = nonEmpty(base_env.get("LEBOP_2ND_SANDBOX_TOKEN")) orelse nonEmpty(dotenv.get("LEBOP_2ND_SANDBOX_TOKEN"));
+        const team = nonEmpty(base_env.get("LEBOP_LIVE_TEAM")) orelse nonEmpty(dotenv.get("LEBOP_LIVE_TEAM")) orelse "LEB";
 
         const live_home = try std.fmt.allocPrint(arena, "{s}/live-home", .{tmp_dir});
         try std.Io.Dir.cwd().createDirPath(io, live_home);
@@ -757,6 +757,11 @@ fn getNestedStr(root: std.json.Value, path: []const []const u8) ?[]const u8 {
 fn getNestedArr(root: std.json.Value, path: []const []const u8) ?[]const std.json.Value {
     const v = getNested(root, path) orelse return null;
     return if (v == .array) v.array.items else null;
+}
+
+fn nonEmpty(s: ?[]const u8) ?[]const u8 {
+    const val = s orelse return null;
+    return if (val.len > 0) val else null;
 }
 
 fn expect(cond: bool, msg: []const u8) !void {
