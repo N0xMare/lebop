@@ -39,6 +39,10 @@ pub fn build(b: *std.Build) void {
         .name = "lebop",
         .root_module = exe_mod,
     });
+    // Enable static PIE on Linux for ASLR hardening and clean ELF PT_LOAD layout (also fixes Rosetta-for-Linux `bss_size overflow`).
+    if (target.result.os.tag == .linux) {
+        exe.pie = true;
+    }
     b.installArtifact(exe);
 
     // 4. Freestanding WASM library target (optimized for Cloudflare Workers / Durable Objects).

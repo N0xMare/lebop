@@ -17,7 +17,7 @@
 
 | Metric | Hard CI Budget | Measured (`v0.2.0`, 108 ops / 103-tool v0.1.1 parity) |
 | :--- | :--- | :--- |
-| Native binary (`ReleaseSmall`, stripped, no unwind tables) | < 1.2 MiB | ~925 KiB (darwin-arm64) / ~855–981 KiB across 4-target matrix |
+| Native binary (`ReleaseSmall`, stripped, no unwind tables) | < 1.2 MiB | ~925 KiB (darwin-arm64) / ~925 KiB–1.06 MiB across 4-target matrix (static PIE on Linux) |
 | `lebop.opt.wasm` (`ReleaseSmall` + `wasm-opt -Oz`) | < 340 KiB raw / < 130 KiB gz | ~294 KiB raw / ~111 KiB gz (4 initial pages / 256 KiB linear memory) |
 | Cold CLI startup (`lebop --version`) | < 5 ms | ~2.1 ms median |
 | Steady MCP stdio RSS | < 10 MiB | ~2.0 MiB |
