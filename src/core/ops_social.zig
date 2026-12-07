@@ -111,8 +111,7 @@ pub noinline fn formatCommentsList(
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
     try ow.kvStr(if (is_mcp) "identifier" else "issue", ident);
     try ow.kvUsize("count", nodes.len);
     try jw.objectField("comments");
@@ -142,7 +141,7 @@ pub noinline fn formatCommentsList(
         }
     }
     try telemetry.writeMetaJson(workspace, &jw);
-    try jw.endObject();
+    try json_util.EnvelopeBuilder.end(&jw);
     return .{ .is_error = false, .json = out.written() };
 }
 
@@ -168,8 +167,7 @@ pub noinline fn formatCommentAdd(
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
     try ow.kvStr("identifier", ident);
     try jw.objectField("comment");
     try jw.beginObject();
@@ -190,7 +188,7 @@ pub noinline fn formatCommentAdd(
         }
     }
     try telemetry.writeMetaJson(workspace, &jw);
-    try jw.endObject();
+    try json_util.EnvelopeBuilder.end(&jw);
     return .{ .is_error = false, .json = out.written() };
 }
 
@@ -209,8 +207,7 @@ pub noinline fn formatSearchResult(
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
     try ow.kvStr("query", query_str);
     try ow.kvUsize("count", nodes.len);
     try jw.objectField("hits");
@@ -231,7 +228,7 @@ pub noinline fn formatSearchResult(
         try ow.kvStrArr("next", if (is_mcp) &.{ "get_issue", "fetch_linear_workspace", "list_issues" } else &.{ "show <id>", "workspace fetch /issues/<id>", "list" });
     }
     try telemetry.writeMetaJson(workspace, &jw);
-    try jw.endObject();
+    try json_util.EnvelopeBuilder.end(&jw);
     return out.written();
 }
 
@@ -285,14 +282,17 @@ pub noinline fn formatIssueHistory(
         const added = if (json_util.getArr(o, "addedLabelIds")) |a| a.len else 0;
         const removed = if (json_util.getArr(o, "removedLabelIds")) |a| a.len else 0;
         if (added > 0 or removed > 0) {
+            var rem_buf: [24]u8 = undefined;
+            var add_buf: [24]u8 = undefined;
             try rows.append(arena, .{
                 .at = at,
                 .actor = actor,
                 .kind = "labels",
-                .from = if (removed > 0) try std.fmt.allocPrint(arena, "-{d}", .{removed}) else null,
-                .to = if (added > 0) try std.fmt.allocPrint(arena, "+{d}", .{added}) else null,
+                .from = if (removed > 0) try json_util.concatSlices(arena, &.{ "-", json_util.fmtUintBuf(&rem_buf, removed) }) else null,
+                .to = if (added > 0) try json_util.concatSlices(arena, &.{ "+", json_util.fmtUintBuf(&add_buf, added) }) else null,
             });
         }
+        std.debug.assert(rows.items.len >= before_len);
         if (rows.items.len == before_len) {
             try rows.append(arena, .{ .at = at, .actor = actor, .kind = "change", .from = null, .to = null });
         }
@@ -301,8 +301,7 @@ pub noinline fn formatIssueHistory(
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
     try ow.kvStr("identifier", ident);
     try ow.kvUsize("count", rows.items.len);
     try ow.kvBool("has_more", has_more);
@@ -333,7 +332,7 @@ pub noinline fn formatIssueHistory(
         }
     }
     try telemetry.writeMetaJson(workspace, &jw);
-    try jw.endObject();
+    try json_util.EnvelopeBuilder.end(&jw);
     return .{ .is_error = false, .json = out.written() };
 }
 
@@ -362,7 +361,9 @@ fn maybePushIntDiff(
 ) !void {
     if (from == null and to == null) return;
     if (from != null and to != null and from.? == to.?) return;
-    const f_s = if (from) |v| try std.fmt.allocPrint(arena, "{d}", .{v}) else null;
-    const t_s = if (to) |v| try std.fmt.allocPrint(arena, "{d}", .{v}) else null;
+    var f_buf: [24]u8 = undefined;
+    var t_buf: [24]u8 = undefined;
+    const f_s = if (from) |v| try arena.dupe(u8, json_util.fmtIntBuf(&f_buf, v)) else null;
+    const t_s = if (to) |v| try arena.dupe(u8, json_util.fmtIntBuf(&t_buf, v)) else null;
     try rows.append(arena, .{ .at = at, .actor = actor, .kind = kind, .from = f_s, .to = t_s });
 }

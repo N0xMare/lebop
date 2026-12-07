@@ -81,20 +81,21 @@ pub fn validatePlan(arena: std.mem.Allocator, files: []const VirtualFile) !PlanV
     var slug_map = std.StringHashMapUnmanaged(usize){};
 
     for (issue_files.items) |f| {
+        std.debug.assert(f.name.len >= 3);
         const sp = yaml.splitFrontmatter(arena, f.content) catch {
-            try errs.append(arena, try std.fmt.allocPrint(arena, "{s}: invalid or missing YAML frontmatter", .{f.name}));
+            try errs.append(arena, try json_util.concatSlices(arena, &.{ f.name, ": invalid or missing YAML frontmatter" }));
             continue;
         };
         const fm = sp.frontmatter.object;
         const title = json_util.getStr(fm, "title") orelse "";
         if (title.len == 0) {
-            try errs.append(arena, try std.fmt.allocPrint(arena, "{s}: missing required frontmatter field `title`", .{f.name}));
+            try errs.append(arena, try json_util.concatSlices(arena, &.{ f.name, ": missing required frontmatter field `title`" }));
             continue;
         }
         const default_slug = f.name[0 .. f.name.len - 3];
         const slug = json_util.getStr(fm, "slug") orelse default_slug;
         if (slug_map.contains(slug)) {
-            try errs.append(arena, try std.fmt.allocPrint(arena, "{s}: duplicate issue slug `{s}`", .{ f.name, slug }));
+            try errs.append(arena, try json_util.concatSlices(arena, &.{ f.name, ": duplicate issue slug `", slug, "`" }));
             continue;
         }
         try slug_map.put(arena, slug, issues.items.len);
@@ -123,18 +124,18 @@ pub fn validatePlan(arena: std.mem.Allocator, files: []const VirtualFile) !PlanV
     for (issues.items) |iss| {
         if (iss.parent) |p| {
             if (std.mem.eql(u8, p, iss.slug)) {
-                try errs.append(arena, try std.fmt.allocPrint(arena, "{s}: issue cannot be its own parent", .{iss.file_name}));
+                try errs.append(arena, try json_util.concatSlices(arena, &.{ iss.file_name, ": issue cannot be its own parent" }));
             } else if (!slug_map.contains(p) and !graphql.isSafeIssueIdentifier(p)) {
-                try errs.append(arena, try std.fmt.allocPrint(arena, "{s}: unresolved parent ref `{s}`", .{ iss.file_name, p }));
+                try errs.append(arena, try json_util.concatSlices(arena, &.{ iss.file_name, ": unresolved parent ref `", p, "`" }));
             }
         }
         const rel_lists = [_][]const []const u8{ iss.blocks, iss.blocked_by, iss.related };
         for (rel_lists) |rlist| {
             for (rlist) |ref| {
                 if (std.mem.eql(u8, ref, iss.slug)) {
-                    try errs.append(arena, try std.fmt.allocPrint(arena, "{s}: self-relation to `{s}`", .{ iss.file_name, ref }));
+                    try errs.append(arena, try json_util.concatSlices(arena, &.{ iss.file_name, ": self-relation to `", ref, "`" }));
                 } else if (!slug_map.contains(ref) and !graphql.isSafeIssueIdentifier(ref)) {
-                    try errs.append(arena, try std.fmt.allocPrint(arena, "{s}: unresolved link ref `{s}`", .{ iss.file_name, ref }));
+                    try errs.append(arena, try json_util.concatSlices(arena, &.{ iss.file_name, ": unresolved link ref `", ref, "`" }));
                 }
             }
         }
@@ -157,18 +158,21 @@ pub fn validatePlan(arena: std.mem.Allocator, files: []const VirtualFile) !PlanV
     var order: std.ArrayList([]const u8) = .empty;
     var q_head: usize = 0;
     while (q_head < queue.items.len) : (q_head += 1) {
+        std.debug.assert(q_head < issues.items.len);
         const u = queue.items[q_head];
         const u_slug = issues.items[u].slug;
         try order.append(arena, u_slug);
         for (issues.items, 0..) |iss, v| {
             if (iss.parent) |p| {
                 if (std.mem.eql(u8, p, u_slug)) {
+                    std.debug.assert(indeg[v] > 0);
                     indeg[v] -= 1;
                     if (indeg[v] == 0) try queue.append(arena, v);
                 }
             }
         }
     }
+    std.debug.assert(order.items.len <= issues.items.len);
 
     if (order.items.len < issues.items.len) {
         try errs.append(arena, "parent cycle detected among plan issues");
@@ -179,7 +183,26 @@ pub fn validatePlan(arena: std.mem.Allocator, files: []const VirtualFile) !PlanV
     res.errors = try errs.toOwnedSlice(arena);
     res.lint_warnings = lint_total;
     res.valid = res.errors.len == 0;
+    std.debug.assert(res.valid == (res.errors.len == 0));
     return res;
+}
+
+/// Format `plan.validate` envelope JSON from `PlanValidation`.
+pub noinline fn formatValidationJson(arena: std.mem.Allocator, v: PlanValidation) ![]const u8 {
+    std.debug.assert(v.valid == (v.errors.len == 0));
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    var ow = json_util.ObjWriter.init(&jw);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
+    try ow.kvBool("valid", v.valid);
+    try ow.kvNullStr("project_name", v.project_name);
+    try ow.kvNullStr("team", v.team);
+    try ow.kvUsize("issue_count", v.issues.len);
+    try ow.kvUsize("lint_warnings", v.lint_warnings);
+    try ow.kvStrArr("topo_order", v.topo_order);
+    try ow.kvStrArr("errors", v.errors);
+    try json_util.EnvelopeBuilder.end(&jw);
+    return out.written();
 }
 
 fn isDocSkipFile(name: []const u8) bool {
@@ -217,6 +240,9 @@ test "validatePlan sorts parents topologically and catches cycles & unresolved r
     try std.testing.expectEqual(@as(usize, 2), v.topo_order.len);
     try std.testing.expectEqualStrings("epic", v.topo_order[0]);
     try std.testing.expectEqualStrings("impl", v.topo_order[1]);
+    const vjson = try formatValidationJson(arena, v);
+    try std.testing.expect(std.mem.startsWith(u8, vjson, "{\"schema_version\":2,\"ok\":true,\"valid\":true,"));
+    try std.testing.expect(std.mem.find(u8, vjson, "\"topo_order\":[\"epic\",\"impl\"]") != null);
 
     // Cycle detection
     const cyclic = [_]VirtualFile{

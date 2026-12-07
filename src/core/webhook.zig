@@ -72,56 +72,71 @@ pub const IngestRequest = struct {
     raw_body: []const u8,
 };
 
-/// Pure Sans-IO webhook verifier & normalizer.
-/// Returns JSON describing `{ok, verified, kind, action, mirror_action, entity_id, identifier, updated_at, team_key, actor_id, webhook_timestamp, fingerprint, data}`.
-pub fn ingestWebhookJson(gpa: std.mem.Allocator, req: IngestRequest) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    errdefer out.deinit();
-    var jw: std.json.Stringify = .{ .writer = &out.writer };
-    var ow = json_util.ObjWriter.init(&jw);
+pub const WebhookEvent = struct {
+    ok: bool,
+    verified: bool,
+    error_code: ?[]const u8 = null,
+    kind: WebhookEventKind = .unknown,
+    action: []const u8 = "",
+    mirror_action: MirrorAction = .ignore,
+    delivery_id: ?[]const u8 = null,
+    entity_id: ?[]const u8 = null,
+    identifier: ?[]const u8 = null,
+    team_key: ?[]const u8 = null,
+    updated_at: ?[]const u8 = null,
+    actor_id: ?[]const u8 = null,
+    webhook_timestamp: ?i64 = null,
+    fingerprint: [64]u8 = @splat(0),
+    data: ?std.json.Value = null,
+};
 
+const IngestInternal = struct {
+    event: WebhookEvent,
+    root_url: ?[]const u8 = null,
+};
+
+fn ingestWebhookInternal(arena: std.mem.Allocator, req: IngestRequest) std.mem.Allocator.Error!IngestInternal {
     if (!verifySignature(req.secret, req.raw_body, req.signature)) {
-        try jw.beginObject();
-        try ow.kvBool("ok", false);
-        try ow.kvBool("verified", false);
-        try ow.kvStr("error_code", "invalid_signature");
-        try jw.endObject();
-        return out.toOwnedSlice();
+        return .{ .event = .{
+            .ok = false,
+            .verified = false,
+            .error_code = "invalid_signature",
+        } };
     }
 
-    var parsed = json_util.parseValue(gpa, req.raw_body) catch {
-        try jw.beginObject();
-        try ow.kvBool("ok", false);
-        try ow.kvBool("verified", true);
-        try ow.kvStr("error_code", "invalid_json");
-        try jw.endObject();
-        return out.toOwnedSlice();
+    const parsed_val = json_util.parseValueLeaky(arena, req.raw_body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .event = .{
+            .ok = false,
+            .verified = true,
+            .error_code = "invalid_json",
+        } },
     };
-    defer parsed.deinit();
 
-    if (parsed.value != .object) {
-        try jw.beginObject();
-        try ow.kvBool("ok", false);
-        try ow.kvBool("verified", true);
-        try ow.kvStr("error_code", "invalid_payload");
-        try jw.endObject();
-        return out.toOwnedSlice();
+    if (parsed_val != .object) {
+        return .{ .event = .{
+            .ok = false,
+            .verified = true,
+            .error_code = "invalid_payload",
+        } };
     }
-    const obj = parsed.value.object;
+    const obj = parsed_val.object;
 
     // Replay protection against webhookTimestamp (ms) if caller supplies now_ms.
     const webhook_ts: ?i64 = if (obj.get("webhookTimestamp")) |v| json_util.parseEpochMs(v) else null;
     if (req.now_ms) |now_ms| {
         if (webhook_ts) |ts| {
-            const diff = if (now_ms >= ts) now_ms - ts else ts - now_ms;
-            if (diff > req.max_skew_ms) {
-                try jw.beginObject();
-                try ow.kvBool("ok", false);
-                try ow.kvBool("verified", true);
-                try ow.kvStr("error_code", "stale_timestamp");
-                try ow.kvInt("webhook_timestamp", ts);
-                try jw.endObject();
-                return out.toOwnedSlice();
+            const diff: i128 = if (now_ms >= ts)
+                @as(i128, now_ms) - @as(i128, ts)
+            else
+                @as(i128, ts) - @as(i128, now_ms);
+            if (diff > @as(i128, req.max_skew_ms)) {
+                return .{ .event = .{
+                    .ok = false,
+                    .verified = true,
+                    .error_code = "stale_timestamp",
+                    .webhook_timestamp = ts,
+                } };
             }
         }
     }
@@ -156,6 +171,7 @@ pub fn ingestWebhookJson(gpa: std.mem.Allocator, req: IngestRequest) ![]u8 {
         break :blk null;
     };
     const actor_id = json_util.getNestedStr(obj, "actor", "id");
+    const root_url = json_util.getStr(obj, "url");
 
     // Fingerprint for DO echo suppression: sha256(kind|action|entity_id|updated_at).
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -170,22 +186,156 @@ pub fn ingestWebhookJson(gpa: std.mem.Allocator, req: IngestRequest) ![]u8 {
     hasher.final(&digest);
     const fp_hex = std.fmt.bytesToHex(digest, .lower);
 
+    return .{
+        .event = .{
+            .ok = true,
+            .verified = true,
+            .error_code = null,
+            .kind = kind,
+            .action = action_str,
+            .mirror_action = mirror_action,
+            .delivery_id = req.delivery_id,
+            .entity_id = entity_id,
+            .identifier = identifier,
+            .team_key = team_key,
+            .updated_at = updated_at,
+            .actor_id = actor_id,
+            .webhook_timestamp = webhook_ts,
+            .fingerprint = fp_hex,
+            .data = data_val,
+        },
+        .root_url = root_url,
+    };
+}
+
+/// Pure Sans-IO typed webhook verifier & normalizer.
+/// Parses JSON directly into the caller-provided `arena` without re-stringifying.
+pub fn ingestWebhook(arena: std.mem.Allocator, req: IngestRequest) std.mem.Allocator.Error!WebhookEvent {
+    const res = try ingestWebhookInternal(arena, req);
+    return res.event;
+}
+
+/// Emit canonical issue shell matching `session.zig`'s `writeIssueMetadataJson` + `description`.
+noinline fn writeIssueShellJson(
+    io: std.json.ObjectMap,
+    root_url: ?[]const u8,
+    jw: *std.json.Stringify,
+) std.Io.Writer.Error!void {
+    const v = std.json.Value{ .object = io };
+    const desc_raw = json_util.getStr(io, "description") orelse "";
+    var desc_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(desc_raw, &desc_digest, .{});
+    const desc_hash = std.fmt.bytesToHex(desc_digest, .lower);
+
+    const ident = json_util.getStr(io, "identifier") orelse "";
+    const url = json_util.getStr(io, "url") orelse root_url orelse "";
+    const state_id = json_util.getPathStr(v, &.{ "state", "id" }) orelse json_util.getStr(io, "stateId") orelse "";
+    const state_name = json_util.getPathStr(v, &.{ "state", "name" }) orelse json_util.getStr(io, "state") orelse "";
+    const state_type = json_util.getPathStr(v, &.{ "state", "type" }) orelse "";
+    const priority = json_util.getInt(io, "priority") orelse 0;
+    const assignee = json_util.getPathStr(v, &.{ "assignee", "email" }) orelse json_util.getPathStr(v, &.{ "assignee", "name" });
+    const assignee_name = json_util.getPathStr(v, &.{ "assignee", "name" });
+
+    var ow = json_util.ObjWriter.init(jw);
+    try jw.beginObject();
+    try jw.objectField("metadata");
+    try jw.beginObject();
+    try ow.kvStr("identifier", ident);
+    try ow.kvStr("title", json_util.getStr(io, "title") orelse "");
+    try ow.kvStr("state", state_name);
+    try ow.kvInt("priority", priority);
+    try ow.kvNullInt("estimate", json_util.getInt(io, "estimate"));
+
+    try jw.objectField("labels");
+    try jw.beginArray();
+    if (io.get("labels")) |lv| {
+        const label_items: ?[]const std.json.Value = switch (lv) {
+            .array => |a| a.items,
+            .object => |lo| if (lo.get("nodes")) |nv| (if (nv == .array) nv.array.items else null) else null,
+            else => null,
+        };
+        if (label_items) |items| {
+            for (items) |item| {
+                switch (item) {
+                    .object => |lo| if (json_util.getStr(lo, "name")) |nm| try jw.write(nm),
+                    .string => |s| try jw.write(s),
+                    else => {},
+                }
+            }
+        }
+    }
+    try jw.endArray();
+
+    try ow.kvNullStr("assignee", assignee);
+    try ow.kvNullStr("due_date", json_util.getStr(io, "dueDate"));
+    try ow.kvNullStr("project", json_util.getPathStr(v, &.{ "project", "name" }));
+    try ow.kvNullStr("milestone", json_util.getPathStr(v, &.{ "projectMilestone", "name" }));
+    try ow.kvNullStr("cycle", json_util.getPathStr(v, &.{ "cycle", "name" }));
+    try ow.kvNullStr("parent", json_util.getPathStr(v, &.{ "parent", "identifier" }));
+
+    try jw.objectField("_server");
+    try jw.beginObject();
+    try ow.kvStr("id", json_util.getStr(io, "id") orelse "");
+    try ow.kvStr("identifier", ident);
+    try ow.kvStr("url", url);
+    try ow.kvStr("state_id", state_id);
+    try ow.kvStr("state_name", state_name);
+    try ow.kvStr("state_type", state_type);
+    try ow.kvOptStr("assignee_name", assignee_name);
+    try ow.kvInt("priority", priority);
+    try ow.kvStr("description_hash", &desc_hash);
+    try ow.kvStr("updated_at", json_util.getStr(io, "updatedAt") orelse "");
+    try jw.endObject();
+
+    try jw.endObject();
+    try ow.kvStr("description", desc_raw);
+    try jw.endObject();
+}
+
+/// Pure Sans-IO webhook verifier & normalizer.
+/// Returns JSON describing `{ok, verified, kind, action, mirror_action, entity_id, identifier, updated_at, team_key, actor_id, webhook_timestamp, fingerprint, data, issue_shell?}`.
+pub fn ingestWebhookJson(gpa: std.mem.Allocator, req: IngestRequest) ![]u8 {
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+
+    const res = try ingestWebhookInternal(arena_impl.allocator(), req);
+    const ev = res.event;
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    var ow = json_util.ObjWriter.init(&jw);
+
+    if (!ev.ok) {
+        try jw.beginObject();
+        try ow.kvBool("ok", false);
+        try ow.kvBool("verified", ev.verified);
+        try ow.kvStr("error_code", ev.error_code orelse "unknown");
+        try ow.kvOptInt("webhook_timestamp", ev.webhook_timestamp);
+        try jw.endObject();
+        return out.toOwnedSlice();
+    }
+
     try jw.beginObject();
     try ow.kvBool("ok", true);
     try ow.kvBool("verified", true);
-    try ow.kvStr("kind", kind.asString());
-    try ow.kvStr("action", action_str);
-    try ow.kvStr("mirror_action", mirror_action.asString());
-    try ow.kvOptStr("delivery_id", req.delivery_id);
-    try ow.kvOptStr("entity_id", entity_id);
-    try ow.kvOptStr("identifier", identifier);
-    try ow.kvOptStr("team_key", team_key);
-    try ow.kvOptStr("updated_at", updated_at);
-    try ow.kvOptStr("actor_id", actor_id);
-    try ow.kvOptInt("webhook_timestamp", webhook_ts);
-    try ow.kvStr("fingerprint", fp_hex[0..]);
-    if (data_val) |dv| {
+    try ow.kvStr("kind", ev.kind.asString());
+    try ow.kvStr("action", ev.action);
+    try ow.kvStr("mirror_action", ev.mirror_action.asString());
+    try ow.kvOptStr("delivery_id", ev.delivery_id);
+    try ow.kvOptStr("entity_id", ev.entity_id);
+    try ow.kvOptStr("identifier", ev.identifier);
+    try ow.kvOptStr("team_key", ev.team_key);
+    try ow.kvOptStr("updated_at", ev.updated_at);
+    try ow.kvOptStr("actor_id", ev.actor_id);
+    try ow.kvOptInt("webhook_timestamp", ev.webhook_timestamp);
+    try ow.kvStr("fingerprint", ev.fingerprint[0..]);
+    if (ev.data) |dv| {
         try ow.kvVal("data", dv);
+        if (ev.kind == .issue and ev.mirror_action == .upsert and dv == .object) {
+            try jw.objectField("issue_shell");
+            try writeIssueShellJson(dv.object, res.root_url, &jw);
+        }
     }
     try jw.endObject();
 
@@ -229,4 +379,106 @@ test "verifySignature and ingestWebhookJson validate HMAC and replay window" {
     });
     defer gpa.free(stale);
     try std.testing.expect(std.mem.find(u8, stale, "\"stale_timestamp\"") != null);
+}
+
+test "ingestWebhook typed API and canonical issue_shell with description_hash" {
+    const gpa = std.testing.allocator;
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const secret = "whsec_canonical_test";
+    const body =
+        \\{"action":"update","type":"Issue","url":"https://linear.app/leb/issue/LEB-99/canonical","webhookTimestamp":1700000000000,"actor":{"id":"u-9"},"data":{"id":"iss-99","identifier":"LEB-99","title":"Canonical shell","description":"hello","priority":2,"estimate":5,"dueDate":"2026-12-31","updatedAt":"2026-12-06T00:00:00.000Z","state":{"id":"st-1","name":"In Progress","type":"started"},"assignee":{"email":"ada@example.com","name":"Ada Lovelace"},"labels":[{"id":"l1","name":"bug"},{"id":"l2","name":"area:core"}],"project":{"name":"Core"},"projectMilestone":{"name":"M1"},"cycle":{"name":"Sprint 4"},"parent":{"identifier":"LEB-10"}}}
+    ;
+
+    var mac: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&mac, body, secret);
+    const sig_hex = std.fmt.bytesToHex(mac, .lower);
+
+    // 1. Typed ingestWebhook parses directly into caller arena.
+    const ev = try ingestWebhook(arena, .{
+        .secret = secret,
+        .signature = &sig_hex,
+        .delivery_id = "deliv-99",
+        .now_ms = 1700000005000,
+        .raw_body = body,
+    });
+    try std.testing.expect(ev.ok);
+    try std.testing.expect(ev.verified);
+    try std.testing.expectEqual(@as(?[]const u8, null), ev.error_code);
+    try std.testing.expectEqual(WebhookEventKind.issue, ev.kind);
+    try std.testing.expectEqual(MirrorAction.upsert, ev.mirror_action);
+    try std.testing.expectEqualStrings("update", ev.action);
+    try std.testing.expectEqualStrings("deliv-99", ev.delivery_id.?);
+    try std.testing.expectEqualStrings("iss-99", ev.entity_id.?);
+    try std.testing.expectEqualStrings("LEB-99", ev.identifier.?);
+    try std.testing.expectEqualStrings("LEB", ev.team_key.?);
+    try std.testing.expectEqualStrings("u-9", ev.actor_id.?);
+    try std.testing.expectEqual(@as(?i64, 1700000000000), ev.webhook_timestamp);
+    try std.testing.expect(ev.data != null and ev.data.? == .object);
+
+    // 2. ingestWebhookJson emits canonical issue_shell with exact SHA-256 description_hash.
+    const json_bytes = try ingestWebhookJson(gpa, .{
+        .secret = secret,
+        .signature = &sig_hex,
+        .delivery_id = "deliv-99",
+        .now_ms = 1700000005000,
+        .raw_body = body,
+    });
+    defer gpa.free(json_bytes);
+
+    var parsed = try json_util.parseValue(gpa, json_bytes);
+    defer parsed.deinit();
+    const shell = json_util.getObj(parsed.value.object, "issue_shell").?;
+    try std.testing.expectEqualStrings("hello", json_util.getStr(shell, "description").?);
+
+    const meta = json_util.getObj(shell, "metadata").?;
+    try std.testing.expectEqualStrings("LEB-99", json_util.getStr(meta, "identifier").?);
+    try std.testing.expectEqualStrings("Canonical shell", json_util.getStr(meta, "title").?);
+    try std.testing.expectEqualStrings("In Progress", json_util.getStr(meta, "state").?);
+    try std.testing.expectEqual(@as(?i64, 2), json_util.getInt(meta, "priority"));
+    try std.testing.expectEqual(@as(?i64, 5), json_util.getInt(meta, "estimate"));
+    try std.testing.expectEqualStrings("ada@example.com", json_util.getStr(meta, "assignee").?);
+    try std.testing.expectEqualStrings("2026-12-31", json_util.getStr(meta, "due_date").?);
+    try std.testing.expectEqualStrings("Core", json_util.getStr(meta, "project").?);
+    try std.testing.expectEqualStrings("M1", json_util.getStr(meta, "milestone").?);
+    try std.testing.expectEqualStrings("Sprint 4", json_util.getStr(meta, "cycle").?);
+    try std.testing.expectEqualStrings("LEB-10", json_util.getStr(meta, "parent").?);
+
+    const labels = json_util.getArr(meta, "labels").?;
+    try std.testing.expectEqual(@as(usize, 2), labels.len);
+    try std.testing.expectEqualStrings("bug", labels[0].string);
+    try std.testing.expectEqualStrings("area:core", labels[1].string);
+
+    const srv = json_util.getObj(meta, "_server").?;
+    try std.testing.expectEqualStrings("iss-99", json_util.getStr(srv, "id").?);
+    try std.testing.expectEqualStrings("LEB-99", json_util.getStr(srv, "identifier").?);
+    try std.testing.expectEqualStrings("https://linear.app/leb/issue/LEB-99/canonical", json_util.getStr(srv, "url").?);
+    try std.testing.expectEqualStrings("st-1", json_util.getStr(srv, "state_id").?);
+    try std.testing.expectEqualStrings("In Progress", json_util.getStr(srv, "state_name").?);
+    try std.testing.expectEqualStrings("started", json_util.getStr(srv, "state_type").?);
+    try std.testing.expectEqualStrings("Ada Lovelace", json_util.getStr(srv, "assignee_name").?);
+    try std.testing.expectEqual(@as(?i64, 2), json_util.getInt(srv, "priority"));
+    try std.testing.expectEqualStrings("2026-12-06T00:00:00.000Z", json_util.getStr(srv, "updated_at").?);
+    // sha256("hello") = 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+    try std.testing.expectEqualStrings(
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        json_util.getStr(srv, "description_hash").?,
+    );
+
+    // 3. Remove action must NOT emit issue_shell.
+    const rm_body =
+        \\{"action":"remove","type":"Issue","data":{"id":"iss-99","identifier":"LEB-99"}}
+    ;
+    HmacSha256.create(&mac, rm_body, secret);
+    const rm_sig = std.fmt.bytesToHex(mac, .lower);
+    const rm_json = try ingestWebhookJson(gpa, .{
+        .secret = secret,
+        .signature = &rm_sig,
+        .raw_body = rm_body,
+    });
+    defer gpa.free(rm_json);
+    try std.testing.expect(std.mem.find(u8, rm_json, "\"issue_shell\"") == null);
+    try std.testing.expect(std.mem.find(u8, rm_json, "\"mirror_action\":\"remove\"") != null);
 }

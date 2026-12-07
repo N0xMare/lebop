@@ -2,7 +2,7 @@ const std = @import("std");
 const core = @import("lebop_core");
 const native = @import("lebop_native");
 const mcp_stdio = @import("mcp_stdio.zig");
-const local_ops = @import("local_ops.zig");
+const local_ops = native.local_ops;
 const cf = @import("cli_flags.zig");
 const ju = core.json_util;
 
@@ -210,31 +210,25 @@ pub fn run(
             return out_ctx.fail(arena, try ju.errJson(arena, .validation_error, msg, null), 1);
         };
 
+        const args_val: std.json.Value = ju.parseValueLeaky(arena, parsed_cmd.args_json) catch .{ .object = .empty };
         if (core.ops.findByOpOrTool(parsed_cmd.op_name)) |spec| {
-            if (ju.parseValueLeaky(arena, parsed_cmd.args_json)) |av| {
-                if (av == .object) {
-                    if (try local_ops.tryHandleLocalOp(gpa, arena, io, env, &driver, auth, spec, av.object, false, false)) |lres| {
-                        break :blk lres;
-                    }
+            if (args_val == .object) {
+                if (try local_ops.tryHandleLocalOpFromEnviron(gpa, arena, io, env, &driver, auth, spec, args_val.object, false, false)) |lres| {
+                    break :blk lres;
                 }
-            } else |_| {}
+            }
         }
 
-        var req_out: std.Io.Writer.Allocating = .init(arena);
-        var rw: std.json.Stringify = .{ .writer = &req_out.writer };
-        var ow = ju.ObjWriter.init(&rw);
-        try rw.beginObject();
-        try ow.kvStr("op", parsed_cmd.op_name);
-        try ow.kvStr("surface", "cli");
-        try ow.kvStr("api_url", auth.api_url);
-        try ow.kvBool("omit_nulls", g.omit_nulls);
-        try ow.kvBool("actionable_next_only", g.actionable_next_only);
-        if (auth.token.len > 0) try ow.kvStr("token", auth.token);
-        try ow.kvOptStr("workspace", auth.workspace);
-        try ow.kvRaw("arguments", parsed_cmd.args_json);
-        try rw.endObject();
-
-        break :blk try driver.runSession(req_out.written());
+        break :blk try driver.runSessionTyped(.{
+            .op_name = parsed_cmd.op_name,
+            .args = args_val,
+            .token = auth.token,
+            .workspace = auth.workspace,
+            .api_url = auth.api_url,
+            .surface = .cli,
+            .omit_nulls = g.omit_nulls,
+            .actionable_next_only = g.actionable_next_only,
+        });
     };
     defer gpa.free(outcome.payload_json);
 
@@ -330,12 +324,12 @@ fn runAuthLogin(
     if (!skip_verify) {
         var drv = native.http.NativeDriver.init(gpa, io);
         defer drv.deinit();
-        const req_json = try std.fmt.allocPrint(
-            arena,
-            "{{\"op\":\"users.viewer\",\"surface\":\"cli\",\"token\":{s},\"arguments\":{{}}}}",
-            .{try ju.jsonQuote(arena, raw_tok)},
-        );
-        const vres = try drv.runSession(req_json);
+        const vres = try drv.runSessionTyped(.{
+            .op_name = "users.viewer",
+            .args = .{ .object = .empty },
+            .token = raw_tok,
+            .surface = .cli,
+        });
         defer gpa.free(vres.payload_json);
         if (vres.is_error) return out_ctx.fail(arena, vres.payload_json, 1);
         if (ju.parseValueLeaky(arena, vres.payload_json)) |v| {

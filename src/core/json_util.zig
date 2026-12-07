@@ -96,16 +96,19 @@ fn parseEpochMsStr(s: []const u8) ?i64 {
     return @intCast(mantissa);
 }
 
-const MAX_WRITE_DEPTH: usize = 64;
+pub const MAX_WRITE_DEPTH: usize = 64;
+
+pub const WriteError = std.Io.Writer.Error || error{MaxDepthExceeded};
 
 /// Serialize a `std.json.Value` without touching `std.json.Value.jsonStringify` (which would
 /// instantiate Dragonbox `f64` formatting). `.number_string` emits exact raw JSON number tokens.
-pub fn writeValue(jw: *std.json.Stringify, val: std.json.Value) anyerror!void {
+pub fn writeValue(jw: *std.json.Stringify, val: std.json.Value) WriteError!void {
     return writeValueDepth(jw, val, 0);
 }
 
-fn writeValueDepth(jw: *std.json.Stringify, val: std.json.Value, depth: usize) anyerror!void {
+fn writeValueDepth(jw: *std.json.Stringify, val: std.json.Value, depth: usize) WriteError!void {
     if (depth > MAX_WRITE_DEPTH) return error.MaxDepthExceeded;
+    std.debug.assert(depth <= MAX_WRITE_DEPTH);
     switch (val) {
         .null => try jw.write(null),
         .bool => |b| try jw.write(b),
@@ -138,7 +141,7 @@ pub fn writeValueAlloc(
     allocator: std.mem.Allocator,
     val: std.json.Value,
     options: std.json.Stringify.Options,
-) ![]u8 {
+) (std.mem.Allocator.Error || WriteError)![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     var jw: std.json.Stringify = .{ .writer = &out.writer, .options = options };
@@ -280,6 +283,15 @@ pub fn getInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
     return parseStrictInt(v);
 }
 
+/// Extract a strictly positive `usize` from an integer field, safely clamping
+/// values > `std.math.maxInt(usize)` (prevents `i64 -> u32` traps on `wasm32`).
+pub fn getPositiveUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
+    const n = getInt(obj, key) orelse return null;
+    if (n <= 0) return null;
+    const u: u64 = @intCast(n);
+    return @intCast(@min(u, @as(u64, std.math.maxInt(usize))));
+}
+
 pub fn getObj(obj: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
     const v = obj.get(key) orelse return null;
     return if (v == .object) v.object else null;
@@ -333,15 +345,80 @@ pub fn getPathStr(root: std.json.Value, keys: []const []const u8) ?[]const u8 {
 // Shared string / JSON payload builders (non-generic to curb Wasm monomorphization)
 // ---------------------------------------------------------------------------
 
-pub noinline fn concatSlices(allocator: std.mem.Allocator, parts: []const []const u8) ![]u8 {
+/// Format a signed 64-bit integer into ASCII without instantiating `std.fmt`.
+/// Handles `std.math.minInt(i64)` safely via unsigned magnitude `@abs(n)`.
+pub noinline fn fmtIntBuf(buf: *[24]u8, n: i64) []const u8 {
+    var idx: usize = buf.len;
+    const neg = n < 0;
+    var mag: u64 = @abs(n);
+    if (mag == 0) {
+        idx -= 1;
+        buf[idx] = '0';
+    } else {
+        while (mag > 0) {
+            std.debug.assert(idx > 1);
+            idx -= 1;
+            buf[idx] = @intCast('0' + (mag % 10));
+            mag /= 10;
+        }
+        if (neg) {
+            std.debug.assert(idx > 0);
+            idx -= 1;
+            buf[idx] = '-';
+        }
+    }
+    std.debug.assert(idx < buf.len);
+    return buf[idx..];
+}
+
+/// Format an unsigned 64-bit integer into ASCII without instantiating `std.fmt`.
+pub noinline fn fmtUintBuf(buf: *[24]u8, n: u64) []const u8 {
+    var idx: usize = buf.len;
+    var v: u64 = n;
+    if (v == 0) {
+        idx -= 1;
+        buf[idx] = '0';
+    } else {
+        while (v > 0) {
+            std.debug.assert(idx > 0);
+            idx -= 1;
+            buf[idx] = @intCast('0' + (v % 10));
+            v /= 10;
+        }
+    }
+    std.debug.assert(idx < buf.len);
+    return buf[idx..];
+}
+
+/// Non-generic JSON envelope helper writing `{"schema_version":N,"ok":...`
+/// left open so callers append domain fields before calling `end`.
+pub const EnvelopeBuilder = struct {
+    pub noinline fn begin(jw: *std.json.Stringify, ok: bool) std.Io.Writer.Error!void {
+        try jw.beginObject();
+        try jw.objectField("schema_version");
+        try jw.write(@as(usize, version.SCHEMA_VERSION));
+        try jw.objectField("ok");
+        try jw.write(ok);
+    }
+
+    pub noinline fn end(jw: *std.json.Stringify) std.Io.Writer.Error!void {
+        std.debug.assert(jw.indent_level > 0);
+        try jw.endObject();
+    }
+};
+
+pub noinline fn concatSlices(allocator: std.mem.Allocator, parts: []const []const u8) std.mem.Allocator.Error![]u8 {
     var total: usize = 0;
-    for (parts) |p| total += p.len;
+    for (parts) |p| {
+        total = std.math.add(usize, total, p.len) catch return error.OutOfMemory;
+    }
     const buf = try allocator.alloc(u8, total);
     var pos: usize = 0;
     for (parts) |p| {
         @memcpy(buf[pos .. pos + p.len], p);
         pos += p.len;
     }
+    std.debug.assert(pos == total);
     return buf;
 }
 
@@ -366,13 +443,10 @@ pub noinline fn errJson(
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
-    var ow = ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
-    try ow.kvBool("ok", false);
+    try EnvelopeBuilder.begin(&jw, false);
     try jw.objectField("error");
     try errors.writeErrorObjectJson(errors.make(code, msg, hint), &jw);
-    try jw.endObject();
+    try EnvelopeBuilder.end(&jw);
     return out.toOwnedSlice();
 }
 
@@ -446,4 +520,53 @@ test "json_util parses numbers losslessly without parseFloat and writes compact/
     try std.testing.expectEqual(@as(?i64, 1700000000000), parseEpochMs(.{ .number_string = "1700000000000.0" }));
     try std.testing.expectEqual(@as(?i64, 1700000000000), parseEpochMs(.{ .number_string = "1.7e12" }));
     try std.testing.expectEqual(@as(?i64, null), parseEpochMs(.{ .number_string = "not-a-num" }));
+}
+
+test "json_util fmtIntBuf, fmtUintBuf, concatSlices, EnvelopeBuilder, and writeValue max depth" {
+    const gpa = std.testing.allocator;
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    var ibuf: [24]u8 = undefined;
+    try std.testing.expectEqualStrings("0", fmtIntBuf(&ibuf, 0));
+    try std.testing.expectEqualStrings("-1", fmtIntBuf(&ibuf, -1));
+    try std.testing.expectEqualStrings("42", fmtIntBuf(&ibuf, 42));
+    try std.testing.expectEqualStrings("-9223372036854775808", fmtIntBuf(&ibuf, std.math.minInt(i64)));
+    try std.testing.expectEqualStrings("9223372036854775807", fmtIntBuf(&ibuf, std.math.maxInt(i64)));
+
+    var ubuf: [24]u8 = undefined;
+    try std.testing.expectEqualStrings("0", fmtUintBuf(&ubuf, 0));
+    try std.testing.expectEqualStrings("1", fmtUintBuf(&ubuf, 1));
+    try std.testing.expectEqualStrings("18446744073709551615", fmtUintBuf(&ubuf, std.math.maxInt(u64)));
+
+    const empty_join = try concatSlices(gpa, &.{});
+    defer gpa.free(empty_join);
+    try std.testing.expectEqualStrings("", empty_join);
+
+    const multi_join = try concatSlices(gpa, &.{ "alpha", "-", "beta", "-", "gamma" });
+    defer gpa.free(multi_join);
+    try std.testing.expectEqualStrings("alpha-beta-gamma", multi_join);
+
+    var env_out: std.Io.Writer.Allocating = .init(gpa);
+    defer env_out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &env_out.writer };
+    var ow = ObjWriter.init(&jw);
+    try EnvelopeBuilder.begin(&jw, true);
+    try ow.kvStr("team", "LEB");
+    try ow.kvUsize("count", 3);
+    try EnvelopeBuilder.end(&jw);
+    try std.testing.expectEqualStrings("{\"schema_version\":2,\"ok\":true,\"team\":\"LEB\",\"count\":3}", env_out.written());
+
+    // writeValue enforces MAX_WRITE_DEPTH with explicit WriteError.
+    var deep: std.json.Value = .{ .integer = 1 };
+    for (0..MAX_WRITE_DEPTH + 2) |_| {
+        var arr = std.json.Array.init(arena);
+        try arr.append(deep);
+        deep = .{ .array = arr };
+    }
+    var err_out: std.Io.Writer.Allocating = .init(gpa);
+    defer err_out.deinit();
+    var ejw: std.json.Stringify = .{ .writer = &err_out.writer };
+    try std.testing.expectError(error.MaxDepthExceeded, writeValue(&ejw, deep));
 }

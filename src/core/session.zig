@@ -18,6 +18,103 @@ const json_util = @import("json_util.zig");
 
 const g = graphql.minifyGql;
 
+pub const Surface = enum { cli, mcp, rpc };
+
+pub const StepError = std.mem.Allocator.Error || json_util.WriteError;
+
+/// Typed Zig-native start request for `Session.createTyped`.
+/// Ownership: scalar strings (`op_name`, `token`, `workspace`, `api_url`) are duplicated
+/// into the session's internal arena; `args` is borrowed zero-copy and its backing storage
+/// must outlive the `Session`.
+pub const StartRequest = struct {
+    op_name: []const u8,
+    args: std.json.Value = .{ .object = .empty },
+    token: []const u8 = "",
+    workspace: ?[]const u8 = null,
+    api_url: []const u8 = version.DEFAULT_LINEAR_API_URL,
+    surface: Surface = .rpc,
+    read_only_policy: bool = false,
+    omit_nulls: bool = false,
+    actionable_next_only: bool = false,
+    allow_partial_errors: bool = false,
+    now_ms: i64 = 0,
+    rng_seed: u64 = 0,
+};
+
+/// Hoisted bitmask for `fields` CSV projection (parsed once per query, matching TS `projectMirrorIssue`).
+pub const FieldMask = packed struct(u16) {
+    state_type: bool = false,
+    priority: bool = false,
+    assignee: bool = false,
+    updated_at: bool = false,
+    due_date: bool = false,
+    url: bool = false,
+    description: bool = false,
+    labels: bool = false,
+    project: bool = false,
+    estimate: bool = false,
+    milestone: bool = false,
+    cycle: bool = false,
+    parent: bool = false,
+    _pad: u3 = 0,
+
+    pub fn parse(fields_csv: ?[]const u8) FieldMask {
+        const raw = fields_csv orelse return .{ .assignee = true };
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "default")) {
+            return .{ .assignee = true };
+        }
+        if (std.mem.eql(u8, trimmed, "full") or std.mem.eql(u8, trimmed, "all")) {
+            return .{
+                .state_type = true,
+                .priority = true,
+                .assignee = true,
+                .updated_at = true,
+                .due_date = true,
+                .url = true,
+            };
+        }
+        var mask: FieldMask = .{};
+        var it = std.mem.splitScalar(u8, trimmed, ',');
+        while (it.next()) |part| {
+            const tok = std.mem.trim(u8, part, " \t");
+            if (tok.len == 0) continue;
+            if (std.mem.eql(u8, tok, "state_type")) {
+                mask.state_type = true;
+            } else if (std.mem.eql(u8, tok, "priority")) {
+                mask.priority = true;
+            } else if (std.mem.eql(u8, tok, "assignee")) {
+                mask.assignee = true;
+            } else if (std.mem.eql(u8, tok, "updated_at")) {
+                mask.updated_at = true;
+            } else if (std.mem.eql(u8, tok, "due_date")) {
+                mask.due_date = true;
+            } else if (std.mem.eql(u8, tok, "url")) {
+                mask.url = true;
+            } else if (std.mem.eql(u8, tok, "description")) {
+                mask.description = true;
+            } else if (std.mem.eql(u8, tok, "labels")) {
+                mask.labels = true;
+            } else if (std.mem.eql(u8, tok, "project")) {
+                mask.project = true;
+            } else if (std.mem.eql(u8, tok, "estimate")) {
+                mask.estimate = true;
+            } else if (std.mem.eql(u8, tok, "milestone")) {
+                mask.milestone = true;
+            } else if (std.mem.eql(u8, tok, "cycle")) {
+                mask.cycle = true;
+            } else if (std.mem.eql(u8, tok, "parent")) {
+                mask.parent = true;
+            }
+        }
+        return mask;
+    }
+
+    pub fn needsExtendedListFields(self: FieldMask) bool {
+        return self.project or self.estimate or self.milestone or self.cycle or self.parent or self.description;
+    }
+};
+
 /// Per-invocation isolated Session owning its own ArenaAllocator.
 /// Safe under concurrent Durable Object `await` interleaving.
 pub const Session = struct {
@@ -35,11 +132,15 @@ pub const Session = struct {
     omit_nulls: bool = false,
     actionable_next_only: bool = false,
     allow_partial_errors: bool = false,
+    now_ms: i64 = 0,
+    rng_seed: u64 = 0,
 
     // FSM state
     phase: Phase = .init,
     resume_phase: Phase = .await_http,
     attempt: u8 = 0,
+    step_count: u16 = 0,
+    requested_count: usize = 0,
     pending_query: ?[]const u8 = null,
     pending_variables: ?[]const u8 = null,
     pending_is_idempotent: bool = true,
@@ -58,7 +159,6 @@ pub const Session = struct {
     pull_ids: []const []const u8 = &.{},
     domain_stage: u8 = 0,
 
-    pub const Surface = enum { cli, mcp, rpc };
     const FetchKind = enum { issue, project, document };
 
     const Phase = enum {
@@ -85,7 +185,38 @@ pub const Session = struct {
         finished,
     };
 
-    pub fn create(backing: std.mem.Allocator, request_json: []const u8) !*Session {
+    /// Create a typed Zig-native Session without serializing/re-parsing start request JSON.
+    /// Scalar strings in `req` are copied into the session's arena; `req.args` is borrowed
+    /// and its backing storage must outlive this `Session`.
+    pub fn createTyped(backing: std.mem.Allocator, req: StartRequest) std.mem.Allocator.Error!*Session {
+        const self = try backing.create(Session);
+        errdefer backing.destroy(self);
+        self.* = .{
+            .backing = backing,
+            .arena_impl = std.heap.ArenaAllocator.init(backing),
+            .surface = req.surface,
+            .read_only_policy = req.read_only_policy,
+            .omit_nulls = req.omit_nulls,
+            .actionable_next_only = req.actionable_next_only,
+            .allow_partial_errors = req.allow_partial_errors,
+            .now_ms = req.now_ms,
+            .rng_seed = req.rng_seed,
+            .parsed_args = req.args,
+        };
+        errdefer self.arena_impl.deinit();
+
+        const arena = self.arena_impl.allocator();
+        self.op_name = try arena.dupe(u8, req.op_name);
+        if (req.api_url.len > 0) self.api_url = try arena.dupe(u8, req.api_url);
+        if (req.token.len > 0) self.auth_header = try graphql.formatAuthHeader(arena, req.token);
+        if (req.workspace) |ws| {
+            if (ws.len > 0) self.workspace = try arena.dupe(u8, ws);
+        }
+        self.op = ops.findByOpOrTool(self.op_name);
+        return self;
+    }
+
+    pub fn create(backing: std.mem.Allocator, request_json: []const u8) std.mem.Allocator.Error!*Session {
         const self = try backing.create(Session);
         errdefer backing.destroy(self);
         self.* = .{
@@ -105,13 +236,15 @@ pub const Session = struct {
         backing.destroy(self);
     }
 
-    fn parseStartRequest(self: *Session, arena: std.mem.Allocator, request_json: []const u8) !void {
-        // Dupe input into arena so all `.string` / `.number_string` slices inside `parsed_args`
-        // outlive the caller's temporary `request_json` buffer!
-        const owned_req = try arena.dupe(u8, request_json);
-        const parsed = json_util.parseValueLeaky(arena, owned_req) catch {
-            self.phase = .finished;
-            return;
+    fn parseStartRequest(self: *Session, arena: std.mem.Allocator, request_json: []const u8) std.mem.Allocator.Error!void {
+        // `std.json.Value.jsonParse` always copies all `.string`, `.number_string`, and object key
+        // tokens into `arena` via `.alloc_always`, so no full-buffer pre-dupe is needed.
+        const parsed = json_util.parseValueLeaky(arena, request_json) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                self.phase = .finished;
+                return;
+            },
         };
         if (parsed != .object) {
             self.phase = .finished;
@@ -135,6 +268,12 @@ pub const Session = struct {
         if (json_util.getBool(obj, "omit_nulls")) |on| self.omit_nulls = on;
         if (json_util.getBool(obj, "actionable_next_only")) |an| self.actionable_next_only = an;
         if (json_util.getBool(obj, "allow_partial_errors")) |ap| self.allow_partial_errors = ap;
+        if (obj.get("now_ms")) |nv| {
+            if (json_util.parseEpochMs(nv)) |ms| self.now_ms = ms;
+        }
+        if (obj.get("rng_seed")) |sv| {
+            if (json_util.parseStrictInt(sv)) |signed| self.rng_seed = @bitCast(signed);
+        }
 
         if (obj.get("arguments")) |av| {
             self.parsed_args = av;
@@ -142,45 +281,136 @@ pub const Session = struct {
         self.op = ops.findByOpOrTool(self.op_name);
     }
 
-    /// Advance the Step/Effect FSM and return an Effect JSON slice owned by this session's arena.
-    pub fn step(self: *Session, host_reply_json: []const u8) anyerror![]const u8 {
+    /// Advance the Step/Effect FSM with typed Zig-native inputs and return a typed `ports.Effect`.
+    /// All slices inside the returned `Effect` are owned by this session's arena until `destroy()`.
+    pub fn stepTyped(self: *Session, input: ports.StepInput) StepError!ports.Effect {
         const arena = self.arena_impl.allocator();
-        return self.stepInner(arena, host_reply_json) catch |err| switch (err) {
+        return self.stepTypedInner(arena, input) catch |err| switch (err) {
             error.MaxDepthExceeded => {
                 self.phase = .finished;
-                return self.emitError(arena, errors.make(.invalid_arguments, "JSON nesting depth exceeds maximum limit", null));
+                return self.emitErrorEffect(arena, errors.make(.invalid_arguments, "JSON nesting depth exceeds maximum limit", null));
             },
             else => return err,
         };
     }
 
-    fn stepInner(self: *Session, arena: std.mem.Allocator, host_reply_json: []const u8) anyerror![]const u8 {
+    /// Backward-compatible JSON Step ABI wrapper delegating to `stepTyped` + `ports.writeEffectJson`.
+    /// Returned Effect JSON slice is owned by this session's arena until `destroy()`.
+    pub fn step(self: *Session, host_reply_json: []const u8) StepError![]const u8 {
+        const arena = self.arena_impl.allocator();
+        const input: ports.StepInput = switch (self.phase) {
+            .init, .finished => .start,
+            .await_sleep => blk: {
+                var reply_now_ms: i64 = 0;
+                if (host_reply_json.len > 0) {
+                    if (json_util.parseValueLeaky(arena, host_reply_json)) |v| {
+                        if (v == .object) {
+                            if (v.object.get("now_ms")) |nv| {
+                                reply_now_ms = json_util.parseEpochMs(nv) orelse 0;
+                            }
+                        }
+                    } else |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => {},
+                    }
+                }
+                break :blk .{ .slept = .{ .now_ms = reply_now_ms } };
+            },
+            else => blk: {
+                const parsed_reply = self.parseFirstHttpReply(arena, host_reply_json) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        self.phase = .finished;
+                        const err_eff = try self.emitErrorEffect(arena, errors.make(.network_error, "invalid host HTTP reply envelope", null));
+                        return ports.writeEffectJson(arena, err_eff);
+                    },
+                };
+                const resps = try arena.alloc(ports.HttpResponse, 1);
+                resps[0] = parsed_reply.resp;
+                break :blk .{ .http_responses = .{ .responses = resps, .now_ms = parsed_reply.now_ms } };
+            },
+        };
+        const eff = try self.stepTyped(input);
+        return ports.writeEffectJson(arena, eff);
+    }
+
+    noinline fn stepTypedInner(self: *Session, arena: std.mem.Allocator, input: ports.StepInput) StepError!ports.Effect {
+        std.debug.assert(self.step_count <= ports.MAX_SESSION_STEPS);
+
         if (self.phase == .finished) {
-            return self.emitError(arena, errors.make(.validation_error, "session already finished", null));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "session already finished", null));
         }
 
-        const op = self.op orelse {
+        if (self.step_count >= ports.MAX_SESSION_STEPS) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(
+            return self.emitErrorEffect(arena, errors.make(
+                .validation_error,
+                "session exceeded maximum step limit",
+                "check for infinite retry loops or malformed host responses",
+            ));
+        }
+        self.step_count += 1;
+        std.debug.assert(self.step_count <= ports.MAX_SESSION_STEPS);
+
+        switch (input) {
+            .start => {},
+            .slept => |s| {
+                if (s.now_ms != 0) self.now_ms = s.now_ms;
+            },
+            .http_responses => |hr| {
+                if (hr.now_ms != 0) self.now_ms = hr.now_ms;
+            },
+        }
+
+        var op = self.op orelse {
+            self.phase = .finished;
+            return self.emitErrorEffect(arena, errors.make(
                 .not_found,
                 try json_util.concatSlices(arena, &.{ "Unknown operation: ", self.op_name }),
                 "run `lebop help` or `lebop_catalog` to list available operations",
             ));
         };
-
-        // Unwrap meta_call immediately so validation + policy run on target op.
-        if (self.phase == .init and op.id == .meta_call) {
-            return self.handleMetaCall(arena);
-        }
+        std.debug.assert(self.op != null);
 
         if (self.phase == .init) {
+            if (input != .start) {
+                self.phase = .finished;
+                return self.emitErrorEffect(arena, errors.make(.validation_error, "expected .start input for initial session step", null));
+            }
+            // Unwrap meta_call immediately so validation + policy run on target op.
+            if (op.id == .meta_call) {
+                if (try ops.validateArgs(arena, op, self.parsed_args)) |verr| {
+                    self.phase = .finished;
+                    return self.emitErrorEffect(arena, verr);
+                }
+                const obj = self.parsed_args.object;
+                const target_name = json_util.getStr(obj, "op") orelse "";
+                const target = ops.findByOpOrTool(target_name) orelse {
+                    self.phase = .finished;
+                    return self.emitErrorEffect(arena, errors.make(
+                        .not_found,
+                        try json_util.concatSlices(arena, &.{ "Unknown operation: ", target_name }),
+                        "call lebop_catalog to list available operations",
+                    ));
+                };
+                if (target.id == .meta_call) {
+                    self.phase = .finished;
+                    return self.emitErrorEffect(arena, errors.make(.validation_error, "recursive lebop_call is not allowed", null));
+                }
+                self.op = target;
+                self.op_name = target.op_name;
+                self.parsed_args = obj.get("arguments") orelse .{ .object = .empty };
+                op = target;
+            }
+            std.debug.assert(self.op != null and op.id != .meta_call);
+
             if (try ops.validateArgs(arena, op, self.parsed_args)) |verr| {
                 self.phase = .finished;
-                return self.emitError(arena, verr);
+                return self.emitErrorEffect(arena, verr);
             }
             if (self.read_only_policy and !op.safety.read_only) {
                 self.phase = .finished;
-                return self.emitError(arena, errors.make(
+                return self.emitErrorEffect(arena, errors.make(
                     .permission_error,
                     try json_util.concatSlices(arena, &.{ "operation ", op.op_name, " is blocked by read_only policy" }),
                     "request read_write capability or use a read-only operation",
@@ -218,16 +448,28 @@ pub const Session = struct {
         }
 
         if (self.phase == .await_sleep) {
+            if (input != .slept) {
+                self.phase = .finished;
+                return self.emitErrorEffect(arena, errors.make(.validation_error, "expected .slept input while awaiting sleep", null));
+            }
             return self.dispatchPendingGraphql(arena);
         }
 
-        // Parse HTTP batch reply from host: `{"responses":[{id, status, headers:[{name,value}], body, network_error?}]}`.
-        const owned_reply = try arena.dupe(u8, host_reply_json);
-        const resp = self.parseFirstHttpReply(arena, owned_reply) catch {
-            self.phase = .finished;
-            return self.emitError(arena, errors.make(.network_error, "invalid host HTTP reply envelope", null));
+        const resp = switch (input) {
+            .http_responses => |hr| blk: {
+                if (hr.responses.len == 0) {
+                    self.phase = .finished;
+                    return self.emitErrorEffect(arena, errors.make(.network_error, "empty host HTTP response batch", null));
+                }
+                break :blk hr.responses[0];
+            },
+            else => {
+                self.phase = .finished;
+                return self.emitErrorEffect(arena, errors.make(.validation_error, "expected .http_responses input while awaiting HTTP", null));
+            },
         };
 
+        self.telemetry.retry_after_seconds = null;
         if (resp.network_error) |ne| {
             return self.maybeRetryOrFail(arena, .{
                 .err = errors.make(.network_error, ne, "check your connection and retry"),
@@ -245,13 +487,17 @@ pub const Session = struct {
             return self.maybeRetryOrFail(arena, gerr);
         }
 
-        const parsed_body = json_util.parseValueLeaky(arena, resp.body) catch {
-            if (resp.status >= 400) {
-                const msg = try std.fmt.allocPrint(arena, "Linear API returned HTTP {d} with non-JSON body", .{resp.status});
-                return self.maybeRetryOrFail(arena, .{ .err = errors.make(.network_error, msg, null), .retry_class = .none });
-            }
-            self.phase = .finished;
-            return self.emitError(arena, errors.make(.network_error, "Linear API returned invalid JSON body", null));
+        const parsed_body = json_util.parseValueLeaky(arena, resp.body) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                if (resp.status >= 400) {
+                    var num_buf: [24]u8 = undefined;
+                    const msg = try json_util.concatSlices(arena, &.{ "Linear API returned HTTP ", json_util.fmtUintBuf(&num_buf, resp.status), " with non-JSON body" });
+                    return self.maybeRetryOrFail(arena, .{ .err = errors.make(.network_error, msg, null), .retry_class = .none });
+                }
+                self.phase = .finished;
+                return self.emitErrorEffect(arena, errors.make(.network_error, "Linear API returned invalid JSON body", null));
+            },
         };
 
         if (try graphql.classifyParsedBody(arena, resp.status, parsed_body)) |gerr| {
@@ -303,35 +549,10 @@ pub const Session = struct {
         };
     }
 
-    noinline fn handleMetaCall(self: *Session, arena: std.mem.Allocator) anyerror![]const u8 {
-        if (try ops.validateArgs(arena, self.op.?, self.parsed_args)) |verr| {
-            self.phase = .finished;
-            return self.emitError(arena, verr);
-        }
-        const obj = self.parsed_args.object;
-        const target_name = json_util.getStr(obj, "op") orelse "";
-        const target = ops.findByOpOrTool(target_name) orelse {
-            self.phase = .finished;
-            return self.emitError(arena, errors.make(
-                .not_found,
-                try json_util.concatSlices(arena, &.{ "Unknown operation: ", target_name }),
-                "call lebop_catalog to list available operations",
-            ));
-        };
-        if (target.id == .meta_call) {
-            self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "recursive lebop_call is not allowed", null));
-        }
-        self.op = target;
-        self.op_name = target.op_name;
-        self.parsed_args = obj.get("arguments") orelse .{ .object = .empty };
-        return self.step("");
-    }
-
-    fn requireAuth(self: *Session, arena: std.mem.Allocator) !?[]const u8 {
+    fn requireAuth(self: *Session, arena: std.mem.Allocator) StepError!?ports.Effect {
         if (self.auth_header.len == 0) {
             self.phase = .finished;
-            return try self.emitError(arena, errors.make(
+            return try self.emitErrorEffect(arena, errors.make(
                 .auth_error,
                 "no Linear credentials found",
                 "set LEBOP_SANDBOX_TOKEN / LINEAR_API_KEY or run `lebop auth login`",
@@ -347,7 +568,9 @@ pub const Session = struct {
         variables_json: ?[]const u8,
         idempotent: bool,
         next_phase: Phase,
-    ) ![]const u8 {
+    ) StepError!ports.Effect {
+        std.debug.assert(query.len > 0);
+        std.debug.assert(next_phase != .init and next_phase != .await_sleep and next_phase != .finished);
         if (try self.requireAuth(arena)) |err_eff| return err_eff;
         self.pending_query = query;
         self.pending_variables = variables_json;
@@ -356,48 +579,53 @@ pub const Session = struct {
         return self.dispatchPendingGraphql(arena);
     }
 
-    noinline fn dispatchPendingGraphql(self: *Session, arena: std.mem.Allocator) ![]const u8 {
+    noinline fn dispatchPendingGraphql(self: *Session, arena: std.mem.Allocator) StepError!ports.Effect {
+        std.debug.assert(self.pending_query != null);
+        std.debug.assert(self.auth_header.len > 0);
         const body = try graphql.buildRequestBody(arena, self.pending_query.?, self.pending_variables);
-        const headers = [_]ports.Header{
-            .{ .name = "Content-Type", .value = "application/json" },
-            .{ .name = "Accept", .value = "application/json" },
-            .{ .name = "Authorization", .value = self.auth_header },
-        };
-        const reqs = [_]ports.HttpRequest{.{
+        const headers = try arena.alloc(ports.Header, 3);
+        headers[0] = .{ .name = "Content-Type", .value = "application/json" };
+        headers[1] = .{ .name = "Accept", .value = "application/json" };
+        headers[2] = .{ .name = "Authorization", .value = self.auth_header };
+        const reqs = try arena.alloc(ports.HttpRequest, 1);
+        reqs[0] = .{
             .id = 1,
             .method = "POST",
             .url = self.api_url,
-            .headers = &headers,
+            .headers = headers,
             .body = body,
-        }};
+        };
         if (self.phase == .await_sleep) {
+            std.debug.assert(self.resume_phase != .init and self.resume_phase != .await_sleep and self.resume_phase != .finished);
             self.phase = self.resume_phase;
         }
-        return ports.writeHttpBatchEffectJson(arena, &reqs);
+        return .{ .http_batch = reqs };
     }
 
-    noinline fn maybeRetryOrFail(self: *Session, arena: std.mem.Allocator, info: graphql.GraphqlErrorInfo) ![]const u8 {
+    noinline fn maybeRetryOrFail(self: *Session, arena: std.mem.Allocator, info: graphql.GraphqlErrorInfo) StepError!ports.Effect {
+        std.debug.assert(self.phase != .init and self.phase != .await_sleep and self.phase != .finished);
         const can_retry = self.pending_is_idempotent and info.retry_class != .none and (self.attempt + 1) < rate_limit.DEFAULT_MAX_ATTEMPTS;
         if (can_retry) {
-            const delay_opt = rate_limit.computeRetryDelayMs(
+            const delay_opt = rate_limit.computeRetryDelayMsSeeded(
                 self.attempt,
                 info.retry_class == .rate_limit,
                 self.telemetry.retry_after_seconds,
+                self.rng_seed,
             );
             if (delay_opt) |delay_ms| {
                 self.attempt += 1;
                 self.resume_phase = self.phase;
                 self.phase = .await_sleep;
-                return ports.writeSleepEffectJson(arena, delay_ms);
+                return .{ .sleep_ms = delay_ms };
             }
         }
         self.phase = .finished;
-        return self.emitError(arena, info.err);
+        return self.emitErrorEffect(arena, info.err);
     }
 
     // --- Pure local ops ---
 
-    noinline fn execLintText(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn execLintText(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         self.phase = .finished;
         const text = json_util.getStr(args, "content") orelse "";
         const do_fix = json_util.getBool(args, "fix") orelse false;
@@ -428,8 +656,7 @@ pub const Session = struct {
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        try json_util.EnvelopeBuilder.begin(&jw, true);
         try ow.kvUsize("warning_count", initial_warnings.len);
         try jw.objectField("warnings");
         try writeWarningsArray(initial_warnings, &jw);
@@ -441,19 +668,18 @@ pub const Session = struct {
             try jw.objectField("remaining_warnings");
             try writeWarningsArray(final_warnings, &jw);
         }
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, false, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .done = out.written() };
     }
 
-    noinline fn execMetaCatalog(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn execMetaCatalog(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         self.phase = .finished;
         const domain_filter = json_util.getStr(args, "domain");
 
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        try json_util.EnvelopeBuilder.begin(&jw, true);
         try jw.objectField("ops");
         try jw.beginArray();
         for (&ops.ALL_OPS) |*o| {
@@ -472,15 +698,15 @@ pub const Session = struct {
             try jw.endObject();
         }
         try jw.endArray();
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, false, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .done = out.written() };
     }
 
-    noinline fn execMetaSchema(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn execMetaSchema(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         self.phase = .finished;
         const target_name = json_util.getStr(args, "op") orelse "";
         const target = ops.findByOpOrTool(target_name) orelse {
-            return self.emitError(arena, errors.make(
+            return self.emitErrorEffect(arena, errors.make(
                 .not_found,
                 try json_util.concatSlices(arena, &.{ "Unknown operation: ", target_name }),
                 "call lebop_catalog to list operations",
@@ -490,34 +716,32 @@ pub const Session = struct {
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        try json_util.EnvelopeBuilder.begin(&jw, true);
         try ow.kvStr("op", target.op_name);
         try ow.kvStr("tool", target.mcp_tool);
         try ow.kvStr("cli", target.cli_command);
         try ow.kvStr("description", target.description);
         try jw.objectField("inputSchema");
         try ops.writeInputSchemaJson(target, &jw);
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, false, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .done = out.written() };
     }
 
     // --- teams.list ---
 
-    fn startTeamsList(self: *Session, arena: std.mem.Allocator) ![]const u8 {
+    fn startTeamsList(self: *Session, arena: std.mem.Allocator) StepError!ports.Effect {
         const q = g("query ListTeams($first: Int!) { teams(first: $first) { nodes { id key name description } pageInfo { hasNextPage endCursor } } }");
         return self.startGraphql(arena, q, "{\"first\":250}", true, .await_http);
     }
 
-    noinline fn finishTeamsList(self: *Session, arena: std.mem.Allocator, parsed: std.json.Value) ![]const u8 {
+    noinline fn finishTeamsList(self: *Session, arena: std.mem.Allocator, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const nodes = getPathArr(parsed, &.{ "data", "teams", "nodes" }) orelse &.{};
 
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        try json_util.EnvelopeBuilder.begin(&jw, true);
         try jw.objectField("teams");
         try jw.beginArray();
         for (nodes) |n| {
@@ -535,32 +759,54 @@ pub const Session = struct {
             try ow.kvStrArr("next", if (self.surface == .mcp) &.{ "get_team", "list_issues" } else &.{ "list --team <key>", "show <id>" });
         }
         try self.telemetry.writeMetaJson(self.workspace, &jw);
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, false, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .done = out.written() };
     }
 
     // --- issues.get (single + batched AXI #2 + --fields + --max-bytes) ---
 
-    noinline fn startIssuesGet(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startIssuesGet(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         var ids: std.ArrayList([]const u8) = .empty;
         if (json_util.getStr(args, "identifier")) |id| {
             if (id.len > 0) try ids.append(arena, try normalizeId(arena, id));
         }
         if (json_util.getArr(args, "identifiers")) |items| {
+            if (items.len > ports.MAX_BATCH_SIZE) {
+                self.phase = .finished;
+                return self.emitErrorEffect(arena, errors.make(
+                    .validation_error,
+                    "issues.get accepts at most 50 identifiers per batch",
+                    "split identifiers[] into batches of at most 50 items",
+                ));
+            }
             for (items) |elem| {
-                if (elem == .string and elem.string.len > 0) try ids.append(arena, try normalizeId(arena, elem.string));
+                if (elem == .string and elem.string.len > 0) {
+                    if (ids.items.len >= ports.MAX_BATCH_SIZE) {
+                        self.phase = .finished;
+                        return self.emitErrorEffect(arena, errors.make(
+                            .validation_error,
+                            "issues.get accepts at most 50 identifiers per batch",
+                            "split identifiers[] into batches of at most 50 items",
+                        ));
+                    }
+                    try ids.append(arena, try normalizeId(arena, elem.string));
+                }
             }
         }
         if (ids.items.len == 0) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "identifier (or identifiers[]) is required", "pass an issue identifier like LEB-1 or UUID"));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "identifier (or identifiers[]) is required", "pass an issue identifier like LEB-1 or UUID"));
         }
+        std.debug.assert(ids.items.len <= ports.MAX_BATCH_SIZE);
         for (ids.items) |id| {
             if (!graphql.isSafeIssueIdentifier(id)) {
                 self.phase = .finished;
-                return self.emitError(arena, errors.make(.validation_error, try json_util.concatSlices(arena, &.{ "invalid issue identifier: ", id }), "expected TEAM-123 or UUID"));
+                return self.emitErrorEffect(arena, errors.make(.validation_error, try json_util.concatSlices(arena, &.{ "invalid issue identifier: ", id }), "expected TEAM-123 or UUID"));
             }
         }
+
+        self.requested_count = ids.items.len;
+        std.debug.assert(self.requested_count >= 1 and self.requested_count <= ports.MAX_BATCH_SIZE);
 
         const include_comments = json_util.getBool(args, "include_comments") orelse false;
         const include_relations = json_util.getBool(args, "include_relations") orelse (self.surface == .cli);
@@ -568,48 +814,48 @@ pub const Session = struct {
         return self.startGraphql(arena, q, null, true, .await_http);
     }
 
-    noinline fn finishIssuesGet(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    noinline fn finishIssuesGet(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const data_obj = json_util.getPathObj(parsed, &.{"data"}) orelse {
-            return self.emitError(arena, errors.make(.network_error, "missing data object in Linear response", null));
+            return self.emitErrorEffect(arena, errors.make(.network_error, "missing data object in Linear response", null));
         };
 
         const is_batch = args.get("identifiers") != null and args.get("identifier") == null;
         const full_content = json_util.getBool(args, "full_content") orelse false;
-        const max_bytes: ?usize = if (json_util.getInt(args, "max_bytes")) |n| (if (n > 0) @intCast(n) else null) else null;
+        const max_bytes: ?usize = json_util.getPositiveUsize(args, "max_bytes");
         const fields_csv = json_util.getStr(args, "fields");
+        const field_mask = FieldMask.parse(fields_csv);
 
         if (is_batch) {
+            std.debug.assert(self.requested_count <= ports.MAX_BATCH_SIZE);
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
             var ow = json_util.ObjWriter.init(&jw);
-            try jw.beginObject();
-            try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+            try json_util.EnvelopeBuilder.begin(&jw, true);
             try jw.objectField("issues");
             try jw.beginArray();
-            var idx: usize = 0;
             var count: usize = 0;
-            var alias_buf: [16]u8 = undefined;
-            while (true) : (idx += 1) {
-                const alias = std.fmt.bufPrint(&alias_buf, "a{d}", .{idx}) catch break;
-                const node = data_obj.get(alias) orelse break;
+            var alias_buf: [28]u8 = undefined;
+            for (0..self.requested_count) |idx| {
+                const alias = formatPrefixedUint(&alias_buf, "a", idx);
+                const node = data_obj.get(alias) orelse continue;
                 if (node != .object) continue;
-                try writeProjectedIssueRow(node.object, fields_csv, full_content, max_bytes, &jw);
+                try writeProjectedIssueRow(node.object, field_mask, full_content, max_bytes, &jw);
                 count += 1;
             }
             try jw.endArray();
             try ow.kvUsize("count", count);
             try self.telemetry.writeMetaJson(self.workspace, &jw);
-            try jw.endObject();
-            return ports.writeTerminalEffectJson(arena, false, out.written());
+            try json_util.EnvelopeBuilder.end(&jw);
+            return .{ .done = out.written() };
         }
 
         const node = data_obj.get("a0") orelse {
-            return self.emitError(arena, errors.make(.not_found, "issue not found", "verify the issue identifier/UUID exists"));
+            return self.emitErrorEffect(arena, errors.make(.not_found, "issue not found", "verify the issue identifier/UUID exists"));
         };
         if (node != .object) {
             const req_id = json_util.getStr(args, "identifier") orelse "unknown";
-            return self.emitError(arena, errors.make(.not_found, try json_util.concatSlices(arena, &.{ "not found: ", req_id }), "verify the issue identifier/UUID exists; run list_issues to discover issues"));
+            return self.emitErrorEffect(arena, errors.make(.not_found, try json_util.concatSlices(arena, &.{ "not found: ", req_id }), "verify the issue identifier/UUID exists; run list_issues to discover issues"));
         }
 
         const io = node.object;
@@ -624,12 +870,11 @@ pub const Session = struct {
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        try json_util.EnvelopeBuilder.begin(&jw, true);
 
         if (fields_csv != null) {
             try jw.objectField("issue");
-            try writeProjectedIssueRow(io, fields_csv, full_content, max_bytes, &jw);
+            try writeProjectedIssueRow(io, field_mask, full_content, max_bytes, &jw);
         } else {
             try jw.objectField("issue");
             try jw.beginObject();
@@ -697,16 +942,17 @@ pub const Session = struct {
             }
         }
         try self.telemetry.writeMetaJson(self.workspace, &jw);
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, false, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .done = out.written() };
     }
 
     // --- issues.list (single-trip GraphQL, no N+1) ---
 
-    noinline fn startIssuesList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startIssuesList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const limit_raw = json_util.getInt(args, "limit") orelse 50;
         const first: i64 = if (limit_raw <= 0 or limit_raw > 250) 250 else limit_raw;
         const all_teams = json_util.getBool(args, "all_teams") orelse false;
+        const field_mask = FieldMask.parse(json_util.getStr(args, "fields"));
 
         var vars_out: std.Io.Writer.Allocating = .init(arena);
         var vw: std.json.Stringify = .{ .writer = &vars_out.writer };
@@ -768,10 +1014,11 @@ pub const Session = struct {
         try vw.endObject();
         try vw.endObject();
 
-        return self.startGraphql(arena, LIST_ISSUES_QUERY, vars_out.written(), true, .await_http);
+        const query = if (field_mask.needsExtendedListFields()) LIST_ISSUES_EXTENDED_QUERY else LIST_ISSUES_QUERY;
+        return self.startGraphql(arena, query, vars_out.written(), true, .await_http);
     }
 
-    noinline fn finishIssuesList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    noinline fn finishIssuesList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const nodes = getPathArr(parsed, &.{ "data", "issues", "nodes" }) orelse &.{};
         const has_next = getPathBool(parsed, &.{ "data", "issues", "pageInfo", "hasNextPage" }) orelse false;
@@ -783,13 +1030,12 @@ pub const Session = struct {
         else
             null;
         const limit_val = json_util.getInt(args, "limit") orelse 50;
-        const fields_csv = json_util.getStr(args, "fields");
+        const field_mask = FieldMask.parse(json_util.getStr(args, "fields"));
 
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        try json_util.EnvelopeBuilder.begin(&jw, true);
         try jw.objectField("scope");
         try jw.beginObject();
         try ow.kvStr("type", if (team_upper != null) "team" else "all");
@@ -807,7 +1053,7 @@ pub const Session = struct {
         try jw.beginArray();
         for (nodes) |n| {
             if (n != .object) continue;
-            try writeProjectedIssueRow(n.object, fields_csv, false, null, &jw);
+            try writeProjectedIssueRow(n.object, field_mask, false, null, &jw);
         }
         try jw.endArray();
 
@@ -817,24 +1063,24 @@ pub const Session = struct {
             try ow.kvStrArr("next", if (self.surface == .mcp) &.{ "get_issue", "list_issues fields=full" } else &.{ "show <id>", "list --fields full" });
         }
         try self.telemetry.writeMetaJson(self.workspace, &jw);
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, false, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .done = out.written() };
     }
 
     // --- issues.update (1 RTT for direct updates including TEAM-NN; lean preflight when CAS-only!) ---
 
-    noinline fn startIssuesUpdate(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startIssuesUpdate(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const norm_id = try normalizeId(arena, json_util.getStr(args, "identifier") orelse "");
         if (!graphql.isSafeIssueIdentifier(norm_id)) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "invalid issue identifier", "expected TEAM-123 or UUID"));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "invalid issue identifier", "expected TEAM-123 or UUID"));
         }
 
         const has_patch = args.get("description_patch") != null;
         const has_desc = args.get("description") != null;
         if (has_patch and has_desc) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "cannot pass both `description` and `description_patch`", "use either full `description` or surgical `description_patch`"));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "cannot pass both `description` and `description_patch`", "use either full `description` or surgical `description_patch`"));
         }
 
         // Linear's `issueUpdate(id: String!, ...)` accepts TEAM-123 directly — skip preflight unless patching or CAS-checking!
@@ -851,10 +1097,10 @@ pub const Session = struct {
         return self.dispatchIssueUpdateMutation(arena, args, norm_id, json_util.getStr(args, "description"));
     }
 
-    noinline fn finishUpdatePreflight(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    noinline fn finishUpdatePreflight(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         const io = json_util.getPathObj(parsed, &.{ "data", "issue" }) orelse {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.not_found, "issue not found", "verify the issue identifier exists"));
+            return self.emitErrorEffect(arena, errors.make(.not_found, "issue not found", "verify the issue identifier exists"));
         };
         const uuid = json_util.getStr(io, "id") orelse "";
         const remote_updated_at = json_util.getStr(io, "updatedAt") orelse "";
@@ -863,7 +1109,7 @@ pub const Session = struct {
         if (json_util.getStr(args, "expected_updated_at")) |expected| {
             if (!std.mem.eql(u8, expected, remote_updated_at)) {
                 self.phase = .finished;
-                return self.emitError(arena, errors.make(
+                return self.emitErrorEffect(arena, errors.make(
                     .cas_error,
                     try json_util.concatSlices(arena, &.{ "stale issue: expected updatedAt=", expected, ", remote has ", remote_updated_at }),
                     "re-fetch the issue before updating",
@@ -891,7 +1137,7 @@ pub const Session = struct {
                     error.AmbiguousTarget => "description_patch `old` text matched multiple locations; provide more context or set replace_all=true",
                     error.OutOfMemory => return error.OutOfMemory,
                 };
-                return self.emitError(arena, errors.make(.validation_error, msg, "fetch latest description and adjust patch context"));
+                return self.emitErrorEffect(arena, errors.make(.validation_error, msg, "fetch latest description and adjust patch context"));
             };
         }
 
@@ -904,7 +1150,7 @@ pub const Session = struct {
         args: std.json.ObjectMap,
         target_id: []const u8,
         raw_desc: ?[]const u8,
-    ) ![]const u8 {
+    ) StepError!ports.Effect {
         var final_desc = raw_desc;
         if (raw_desc) |d| {
             if (json_util.getBool(args, "lint_fix") orelse false) {
@@ -926,36 +1172,35 @@ pub const Session = struct {
 
         if (field_count == 0) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "no update fields provided", "pass at least one field such as title, description, description_patch, priority, estimate, state_id, or due_date"));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "no update fields provided", "pass at least one field such as title, description, description_patch, priority, estimate, state_id, or due_date"));
         }
 
         const q = g("mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success issue { id identifier title priority estimate url updatedAt state { id name type } } } }");
         return self.startGraphql(arena, q, vo.written(), true, .await_update_mutation);
     }
 
-    noinline fn finishIssuesUpdate(self: *Session, arena: std.mem.Allocator, parsed: std.json.Value) ![]const u8 {
+    noinline fn finishIssuesUpdate(self: *Session, arena: std.mem.Allocator, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const upd = json_util.getPathObj(parsed, &.{ "data", "issueUpdate" }) orelse {
-            return self.emitError(arena, errors.make(.network_error, "missing issueUpdate payload", null));
+            return self.emitErrorEffect(arena, errors.make(.network_error, "missing issueUpdate payload", null));
         };
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        try json_util.EnvelopeBuilder.begin(&jw, true);
         try ow.kvBool("success", json_util.getBool(upd, "success") orelse true);
         if (upd.get("issue")) |iv| try ow.kvVal("issue", iv);
         try self.telemetry.writeMetaJson(self.workspace, &jw);
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, false, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .done = out.written() };
     }
 
     // --- plan.validate (pure Sans-IO) ---
 
-    noinline fn execPlanValidate(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn execPlanValidate(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         self.phase = .finished;
         const items = json_util.getArr(args, "files") orelse {
-            return self.emitError(arena, errors.make(.invalid_arguments, "files array is required", null));
+            return self.emitErrorEffect(arena, errors.make(.invalid_arguments, "files array is required", null));
         };
         var vfiles: std.ArrayList(plan_mod.VirtualFile) = .empty;
         for (items) |elem| {
@@ -964,17 +1209,17 @@ pub const Session = struct {
             try vfiles.append(arena, .{ .name = name, .content = json_util.getStr(elem.object, "content") orelse "" });
         }
         const res = try plan_mod.validatePlan(arena, vfiles.items);
-        return ports.writeTerminalEffectJson(arena, false, try ops_workspace.formatPlanValidationJson(arena, res));
+        return .{ .done = try plan_mod.formatValidationJson(arena, res) };
     }
 
     // --- issues.create (lean team resolve when no named lookups needed -> non-retryable issueCreate) ---
 
-    noinline fn startIssuesCreate(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startIssuesCreate(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const team = std.mem.trim(u8, json_util.getStr(args, "team") orelse "", " \t\r\n");
         const title = std.mem.trim(u8, json_util.getStr(args, "title") orelse "", " \t\r\n");
         if (team.len == 0 or title.len == 0) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "team and non-empty title are required", null));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "team and non-empty title are required", null));
         }
         const needs_meta = args.get("state") != null or args.get("project") != null or args.get("labels") != null;
         const q = if (needs_meta) ops_projects.RESOLVE_TEAM_BY_KEY_QUERY else ops_projects.RESOLVE_TEAM_ID_QUERY;
@@ -987,43 +1232,43 @@ pub const Session = struct {
         return self.startGraphql(arena, q, vo.written(), true, .await_create_team_meta);
     }
 
-    noinline fn finishCreateTeamMeta(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    noinline fn finishCreateTeamMeta(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         const built = try ops_projects.buildCreateIssueVariables(arena, args, parsed);
         if (built.err) |e| {
             self.phase = .finished;
-            return self.emitError(arena, e);
+            return self.emitErrorEffect(arena, e);
         }
         return self.startGraphql(arena, ops_projects.CREATE_ISSUE_MUTATION, built.vars_json, false, .await_create_mutation);
     }
 
-    fn finishIssuesCreate(self: *Session, arena: std.mem.Allocator, parsed: std.json.Value) ![]const u8 {
+    fn finishIssuesCreate(self: *Session, arena: std.mem.Allocator, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const formatted = try ops_projects.formatCreateIssue(arena, parsed, self.surface == .mcp, self.actionable_next_only, self.telemetry, self.workspace);
-        return ports.writeTerminalEffectJson(arena, formatted.is_error, formatted.json);
+        return if (formatted.is_error) .{ .err = formatted.json } else .{ .done = formatted.json };
     }
 
     // --- issues.archive (1 RTT! issueArchive accepts TEAM-NN directly & returns entity { id identifier }) ---
 
-    noinline fn startIssuesArchive(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startIssuesArchive(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         if (!(json_util.getBool(args, "confirm") orelse false)) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "archiving an issue requires confirm=true", "pass --yes / confirm: true to confirm archiving"));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "archiving an issue requires confirm=true", "pass --yes / confirm: true to confirm archiving"));
         }
         const norm_id = try normalizeId(arena, json_util.getStr(args, "identifier") orelse "");
         if (!graphql.isSafeIssueIdentifier(norm_id)) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "invalid issue identifier", "expected TEAM-123 or UUID"));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "invalid issue identifier", "expected TEAM-123 or UUID"));
         }
         self.resolved_issue_ident = norm_id;
         if (graphql.isUuid(norm_id)) self.resolved_issue_id = norm_id;
         return self.startGraphql(arena, ops_projects.ARCHIVE_ISSUE_MUTATION, try json_util.idVarsJson(arena, norm_id), false, .await_archive_mutation);
     }
 
-    noinline fn finishIssuesArchive(self: *Session, arena: std.mem.Allocator, parsed: std.json.Value) ![]const u8 {
+    noinline fn finishIssuesArchive(self: *Session, arena: std.mem.Allocator, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const ok = getPathBool(parsed, &.{ "data", "issueArchive", "success" }) orelse false;
         if (!ok) {
-            return self.emitError(arena, errors.make(.validation_error, "Linear failed to archive issue", null));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "Linear failed to archive issue", null));
         }
         const ent_id = json_util.getPathStr(parsed, &.{ "data", "issueArchive", "entity", "id" }) orelse self.resolved_issue_id orelse "";
         const ent_ident = json_util.getPathStr(parsed, &.{ "data", "issueArchive", "entity", "identifier" }) orelse self.resolved_issue_ident orelse "";
@@ -1031,23 +1276,22 @@ pub const Session = struct {
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        try json_util.EnvelopeBuilder.begin(&jw, true);
         try ow.kvBool("archived", true);
         try ow.kvStr("identifier", ent_ident);
         try ow.kvStr("id", ent_id);
         try self.telemetry.writeMetaJson(self.workspace, &jw);
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, false, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .done = out.written() };
     }
 
     // --- comments.list & comments.add ---
 
-    noinline fn startCommentsList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startCommentsList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const norm_id = try normalizeId(arena, json_util.getStr(args, "identifier") orelse "");
         if (!graphql.isSafeIssueIdentifier(norm_id)) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "invalid issue identifier", "expected TEAM-123 or UUID"));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "invalid issue identifier", "expected TEAM-123 or UUID"));
         }
         self.resolved_issue_ident = norm_id;
         var vo: std.Io.Writer.Allocating = .init(arena);
@@ -1061,22 +1305,22 @@ pub const Session = struct {
         return self.startGraphql(arena, ops_social.LIST_COMMENTS_QUERY, vo.written(), true, .await_http);
     }
 
-    fn finishCommentsList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    fn finishCommentsList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const req_id = self.resolved_issue_ident orelse (json_util.getStr(args, "identifier") orelse "");
         const formatted = try ops_social.formatCommentsList(arena, parsed, req_id, self.surface == .mcp, self.actionable_next_only, self.telemetry, self.workspace);
-        return ports.writeTerminalEffectJson(arena, formatted.is_error, formatted.json);
+        return if (formatted.is_error) .{ .err = formatted.json } else .{ .done = formatted.json };
     }
 
-    noinline fn startCommentsAdd(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startCommentsAdd(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const norm_id = try normalizeId(arena, json_util.getStr(args, "identifier") orelse "");
         if (!graphql.isSafeIssueIdentifier(norm_id)) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "invalid issue identifier", "expected TEAM-123 or UUID"));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "invalid issue identifier", "expected TEAM-123 or UUID"));
         }
         if (std.mem.trim(u8, json_util.getStr(args, "body") orelse "", " \t\r\n").len == 0) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "comment body cannot be empty", null));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "comment body cannot be empty", null));
         }
         self.resolved_issue_ident = norm_id;
         if (graphql.isUuid(norm_id)) {
@@ -1086,10 +1330,10 @@ pub const Session = struct {
         return self.startGraphql(arena, ops_social.RESOLVE_ISSUE_ID_QUERY, try json_util.idVarsJson(arena, norm_id), true, .await_comment_resolve);
     }
 
-    noinline fn finishCommentResolve(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    noinline fn finishCommentResolve(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         const iss = json_util.getPathObj(parsed, &.{ "data", "issue" }) orelse {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.not_found, "issue not found", "verify the issue identifier exists"));
+            return self.emitErrorEffect(arena, errors.make(.not_found, "issue not found", "verify the issue identifier exists"));
         };
         const uuid = json_util.getStr(iss, "id") orelse "";
         self.resolved_issue_id = uuid;
@@ -1097,7 +1341,7 @@ pub const Session = struct {
         return self.dispatchCreateComment(arena, args, uuid);
     }
 
-    noinline fn dispatchCreateComment(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, uuid: []const u8) ![]const u8 {
+    noinline fn dispatchCreateComment(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, uuid: []const u8) StepError!ports.Effect {
         var final_body = json_util.getStr(args, "body") orelse "";
         if (json_util.getBool(args, "lint_fix") orelse false) {
             const res = try lint.lintMarkdown(arena, final_body, true);
@@ -1117,15 +1361,15 @@ pub const Session = struct {
         return self.startGraphql(arena, ops_social.CREATE_COMMENT_MUTATION, vo.written(), false, .await_comment_mutation);
     }
 
-    fn finishCommentsAdd(self: *Session, arena: std.mem.Allocator, parsed: std.json.Value) ![]const u8 {
+    fn finishCommentsAdd(self: *Session, arena: std.mem.Allocator, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const formatted = try ops_social.formatCommentAdd(arena, parsed, self.resolved_issue_ident orelse "", self.surface == .mcp, self.actionable_next_only, self.telemetry, self.workspace);
-        return ports.writeTerminalEffectJson(arena, formatted.is_error, formatted.json);
+        return if (formatted.is_error) .{ .err = formatted.json } else .{ .done = formatted.json };
     }
 
     // --- projects.list & projects.get ---
 
-    noinline fn startProjectsList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startProjectsList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const all_teams = json_util.getBool(args, "all_teams") orelse false;
         const team = json_util.getStr(args, "team");
         const is_team_scoped = !all_teams and team != null and team.?.len > 0;
@@ -1151,36 +1395,36 @@ pub const Session = struct {
         return self.startGraphql(arena, query, vo.written(), true, .await_http);
     }
 
-    fn finishProjectsList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    fn finishProjectsList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const formatted = try ops_projects.formatProjectsList(arena, parsed, self.projects_team_label, self.projects_team_scoped, json_util.getInt(args, "limit") orelse 50, self.surface == .mcp, self.actionable_next_only, self.telemetry, self.workspace);
-        return ports.writeTerminalEffectJson(arena, formatted.is_error, formatted.json);
+        return if (formatted.is_error) .{ .err = formatted.json } else .{ .done = formatted.json };
     }
 
-    noinline fn startProjectsGet(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startProjectsGet(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const id = std.mem.trim(u8, json_util.getStr(args, "id") orelse "", " \t\r\n");
         if (id.len == 0) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "project id is required", "run list_projects to find project UUIDs"));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "project id is required", "run list_projects to find project UUIDs"));
         }
         return self.startGraphql(arena, ops_projects.GET_PROJECT_QUERY, try json_util.idVarsJson(arena, id), true, .await_http);
     }
 
-    fn finishProjectsGet(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    fn finishProjectsGet(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const full_content = json_util.getBool(args, "full_content") orelse false;
-        const max_bytes: ?usize = if (json_util.getInt(args, "max_bytes")) |n| (if (n > 0) @intCast(n) else null) else null;
+        const max_bytes: ?usize = json_util.getPositiveUsize(args, "max_bytes");
         const formatted = try ops_projects.formatProjectGet(arena, parsed, json_util.getStr(args, "id") orelse "", full_content, max_bytes, self.surface == .mcp, self.actionable_next_only, self.telemetry, self.workspace);
-        return ports.writeTerminalEffectJson(arena, formatted.is_error, formatted.json);
+        return if (formatted.is_error) .{ .err = formatted.json } else .{ .done = formatted.json };
     }
 
     // --- search.linear ---
 
-    noinline fn startSearchLinear(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startSearchLinear(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const q = std.mem.trim(u8, json_util.getStr(args, "query") orelse "", " \t\r\n");
         if (q.len == 0) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "search query cannot be empty", null));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "search query cannot be empty", null));
         }
         if (json_util.getStr(args, "team")) |t| {
             if (t.len > 0) return self.startSearchFallback(arena, args);
@@ -1195,7 +1439,7 @@ pub const Session = struct {
         return self.startGraphql(arena, ops_social.SEARCH_ISSUES_PRIMARY_QUERY, vo.written(), true, .await_search_primary);
     }
 
-    noinline fn startSearchFallback(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startSearchFallback(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const q = std.mem.trim(u8, json_util.getStr(args, "query") orelse "", " \t\r\n");
         var vo: std.Io.Writer.Allocating = .init(arena);
         var vw: std.json.Stringify = .{ .writer = &vo.writer };
@@ -1216,19 +1460,19 @@ pub const Session = struct {
         return self.startGraphql(arena, ops_social.SEARCH_ISSUES_FALLBACK_QUERY, vo.written(), true, .await_search_fallback);
     }
 
-    fn finishSearchLinear(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value, from_fallback: bool) ![]const u8 {
+    fn finishSearchLinear(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value, from_fallback: bool) StepError!ports.Effect {
         self.phase = .finished;
         const json = try ops_social.formatSearchResult(arena, parsed, json_util.getStr(args, "query") orelse "", from_fallback, self.surface == .mcp, self.actionable_next_only, self.telemetry, self.workspace);
-        return ports.writeTerminalEffectJson(arena, false, json);
+        return .{ .done = json };
     }
 
     // --- history.list ---
 
-    noinline fn startHistoryList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startHistoryList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const norm_id = try normalizeId(arena, json_util.getStr(args, "identifier") orelse "");
         if (!graphql.isSafeIssueIdentifier(norm_id)) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "invalid issue identifier", "expected TEAM-123 or UUID"));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "invalid issue identifier", "expected TEAM-123 or UUID"));
         }
         self.resolved_issue_ident = norm_id;
         var vo: std.Io.Writer.Allocating = .init(arena);
@@ -1242,15 +1486,15 @@ pub const Session = struct {
         return self.startGraphql(arena, ops_social.ISSUE_HISTORY_QUERY, vo.written(), true, .await_http);
     }
 
-    fn finishHistoryList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    fn finishHistoryList(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const formatted = try ops_social.formatIssueHistory(arena, parsed, self.resolved_issue_ident orelse (json_util.getStr(args, "identifier") orelse ""), json_util.getStr(args, "since"), self.surface == .mcp, self.actionable_next_only, self.telemetry, self.workspace);
-        return ports.writeTerminalEffectJson(arena, formatted.is_error, formatted.json);
+        return if (formatted.is_error) .{ .err = formatted.json } else .{ .done = formatted.json };
     }
 
     // --- workspace.explore & workspace.fetch ---
 
-    noinline fn startWorkspaceExplore(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startWorkspaceExplore(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const norm = try ops_workspace.normalizeWorkspacePath(arena, json_util.getStr(args, "path"));
         const target = ops_workspace.classifyExplorePath(norm);
         self.explore_norm_path = norm;
@@ -1258,20 +1502,20 @@ pub const Session = struct {
 
         if (target == .root) {
             self.phase = .finished;
-            return ports.writeTerminalEffectJson(arena, false, try ops_workspace.buildExploreRootEnvelope(arena, self.surface == .mcp));
+            return .{ .done = try ops_workspace.buildExploreRootEnvelope(arena, self.surface == .mcp) };
         }
 
         const built = try ops_workspace.buildExploreQuery(arena, target, json_util.getStr(args, "team"), json_util.getStr(args, "query"), json_util.getInt(args, "limit") orelse 50, json_util.getStr(args, "cursor"));
         return self.startGraphql(arena, built.query, built.vars_json, true, .await_workspace_explore);
     }
 
-    fn finishWorkspaceExplore(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    fn finishWorkspaceExplore(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const json = try ops_workspace.formatExploreResponse(arena, self.explore_norm_path orelse "/", self.explore_target, parsed, json_util.getStr(args, "team"), json_util.getStr(args, "query"), json_util.getInt(args, "limit") orelse 50, self.telemetry, self.workspace);
-        return ports.writeTerminalEffectJson(arena, false, json);
+        return .{ .done = json };
     }
 
-    noinline fn startWorkspaceFetch(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startWorkspaceFetch(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const norm = try ops_workspace.normalizeWorkspacePath(arena, json_util.getStr(args, "path"));
         self.fetch_norm_path = norm;
 
@@ -1279,7 +1523,7 @@ pub const Session = struct {
             const id = try normalizeId(arena, norm["/issues/".len..]);
             if (!graphql.isSafeIssueIdentifier(id)) {
                 self.phase = .finished;
-                return self.emitError(arena, errors.make(.validation_error, "invalid issue path identifier", "expected /issues/TEAM-123 or /issues/<uuid>"));
+                return self.emitErrorEffect(arena, errors.make(.validation_error, "invalid issue path identifier", "expected /issues/TEAM-123 or /issues/<uuid>"));
             }
             self.fetch_kind = .issue;
             self.fetch_item_id = id;
@@ -1290,7 +1534,7 @@ pub const Session = struct {
             const id = std.mem.trim(u8, norm["/projects/".len..], "/ \t");
             if (id.len == 0) {
                 self.phase = .finished;
-                return self.emitError(arena, errors.make(.validation_error, "missing project id in path", "use explore_linear_workspace path=/projects to find ids"));
+                return self.emitErrorEffect(arena, errors.make(.validation_error, "missing project id in path", "use explore_linear_workspace path=/projects to find ids"));
             }
             self.fetch_kind = .project;
             self.fetch_item_id = id;
@@ -1300,7 +1544,7 @@ pub const Session = struct {
             const id = std.mem.trim(u8, norm["/documents/".len..], "/ \t");
             if (id.len == 0) {
                 self.phase = .finished;
-                return self.emitError(arena, errors.make(.validation_error, "missing document id in path", "use explore_linear_workspace path=/documents to find ids"));
+                return self.emitErrorEffect(arena, errors.make(.validation_error, "missing document id in path", "use explore_linear_workspace path=/documents to find ids"));
             }
             self.fetch_kind = .document;
             self.fetch_item_id = id;
@@ -1309,35 +1553,34 @@ pub const Session = struct {
         }
 
         self.phase = .finished;
-        return self.emitError(arena, errors.make(
+        return self.emitErrorEffect(arena, errors.make(
             .validation_error,
             try json_util.concatSlices(arena, &.{ "path `", norm, "` is not a fetchable item" }),
             "call explore_linear_workspace first to discover fetchable /issues/<id>, /projects/<id>, or /documents/<id> paths",
         ));
     }
 
-    noinline fn finishWorkspaceFetch(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    noinline fn finishWorkspaceFetch(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const full_content = json_util.getBool(args, "full_content") orelse false;
-        const max_bytes: ?usize = if (json_util.getInt(args, "max_bytes")) |n| (if (n > 0) @intCast(n) else null) else null;
+        const max_bytes: ?usize = json_util.getPositiveUsize(args, "max_bytes");
         const path = self.fetch_norm_path orelse "/";
 
         if (self.fetch_kind == .project) {
             const formatted = try ops_projects.formatProjectGet(arena, parsed, self.fetch_item_id orelse "", full_content, max_bytes, self.surface == .mcp, self.actionable_next_only, self.telemetry, self.workspace);
-            return ports.writeTerminalEffectJson(arena, formatted.is_error, formatted.json);
+            return if (formatted.is_error) .{ .err = formatted.json } else .{ .done = formatted.json };
         }
 
         if (self.fetch_kind == .document) {
             const o = json_util.getPathObj(parsed, &.{ "data", "document" }) orelse {
-                return self.emitError(arena, errors.make(.not_found, "document not found", "verify the document UUID"));
+                return self.emitErrorEffect(arena, errors.make(.not_found, "document not found", "verify the document UUID"));
             };
             const applied = content_size.applyPolicy(json_util.getStr(o, "content") orelse "", full_content, max_bytes);
 
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
             var ow = json_util.ObjWriter.init(&jw);
-            try jw.beginObject();
-            try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+            try json_util.EnvelopeBuilder.begin(&jw, true);
             try ow.kvStr("path", path);
             try ow.kvStr("kind", "document");
             try jw.objectField("document");
@@ -1351,12 +1594,12 @@ pub const Session = struct {
             try jw.objectField("content");
             try writeContentMetaJson(applied, &jw);
             try self.telemetry.writeMetaJson(self.workspace, &jw);
-            try jw.endObject();
-            return ports.writeTerminalEffectJson(arena, false, out.written());
+            try json_util.EnvelopeBuilder.end(&jw);
+            return .{ .done = out.written() };
         }
 
         const io = json_util.getPathObj(parsed, &.{ "data", "item" }) orelse {
-            return self.emitError(arena, errors.make(.not_found, try json_util.concatSlices(arena, &.{ "not found: ", path }), null));
+            return self.emitErrorEffect(arena, errors.make(.not_found, try json_util.concatSlices(arena, &.{ "not found: ", path }), null));
         };
         const ident = json_util.getStr(io, "identifier") orelse "";
         const desc_raw = json_util.getStr(io, "description") orelse "";
@@ -1368,8 +1611,7 @@ pub const Session = struct {
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        try json_util.EnvelopeBuilder.begin(&jw, true);
         try ow.kvStr("path", path);
         try ow.kvStr("kind", "issue");
         try ow.kvStr("identifier", ident);
@@ -1389,34 +1631,41 @@ pub const Session = struct {
         try jw.objectField("content");
         try writeContentMetaJson(applied, &jw);
         try self.telemetry.writeMetaJson(self.workspace, &jw);
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, false, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .done = out.written() };
     }
 
     // --- pull.issues ---
 
-    noinline fn startPullIssues(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startPullIssues(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const items = json_util.getArr(args, "identifiers") orelse {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "identifiers array is required", null));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "identifiers array is required", null));
         };
         if (items.len == 0) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "at least one issue identifier is required", null));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "at least one issue identifier is required", null));
         }
         var raw_ids: std.ArrayList([]const u8) = .empty;
         for (items) |elem| {
             if (elem == .string and elem.string.len > 0) try raw_ids.append(arena, elem.string);
         }
-        const expanded = try ops_workspace.expandIdentifierRanges(arena, raw_ids.items);
-        if (expanded.len == 0 or expanded.len > 50) {
+        const expanded = ops_workspace.expandIdentifierRanges(arena, raw_ids.items) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooManyIdentifiers => {
+                self.phase = .finished;
+                return self.emitErrorEffect(arena, errors.make(.validation_error, "pull_issues accepts between 1 and 50 expanded identifiers per batch", null));
+            },
+        };
+        if (expanded.len == 0 or expanded.len > ports.MAX_BATCH_SIZE) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "pull_issues accepts between 1 and 50 expanded identifiers per batch", null));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "pull_issues accepts between 1 and 50 expanded identifiers per batch", null));
         }
+        std.debug.assert(expanded.len <= ports.MAX_BATCH_SIZE);
         for (expanded) |id| {
             if (!graphql.isSafeIssueIdentifier(id)) {
                 self.phase = .finished;
-                return self.emitError(arena, errors.make(.validation_error, try json_util.concatSlices(arena, &.{ "invalid issue identifier: ", id }), "expected TEAM-123 or UUID"));
+                return self.emitErrorEffect(arena, errors.make(.validation_error, try json_util.concatSlices(arena, &.{ "invalid issue identifier: ", id }), "expected TEAM-123 or UUID"));
             }
         }
         self.pull_ids = expanded;
@@ -1427,13 +1676,14 @@ pub const Session = struct {
         return self.startGraphql(arena, q, null, true, .await_pull_issues);
     }
 
-    noinline fn finishPullIssues(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    noinline fn finishPullIssues(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
+        std.debug.assert(self.pull_ids.len <= ports.MAX_BATCH_SIZE);
         const data_obj = json_util.getPathObj(parsed, &.{"data"}) orelse {
-            return self.emitError(arena, errors.make(.network_error, "missing data object in Linear response", null));
+            return self.emitErrorEffect(arena, errors.make(.network_error, "missing data object in Linear response", null));
         };
         const full_content = json_util.getBool(args, "full_content") orelse true;
-        const max_bytes: ?usize = if (json_util.getInt(args, "max_bytes")) |n| (if (n > 0) @intCast(n) else null) else null;
+        const max_bytes: ?usize = json_util.getPositiveUsize(args, "max_bytes");
 
         var missing: std.ArrayList([]const u8) = .empty;
         var hydrated_count: usize = 0;
@@ -1441,13 +1691,12 @@ pub const Session = struct {
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        try json_util.EnvelopeBuilder.begin(&jw, true);
         try jw.objectField("issues");
         try jw.beginArray();
-        var alias_buf: [16]u8 = undefined;
+        var alias_buf: [28]u8 = undefined;
         for (self.pull_ids, 0..) |req_id, idx| {
-            const alias = std.fmt.bufPrint(&alias_buf, "a{d}", .{idx}) catch continue;
+            const alias = formatPrefixedUint(&alias_buf, "a", idx);
             const node = data_obj.get(alias);
             if (node == null or node.? != .object) {
                 try missing.append(arena, req_id);
@@ -1491,20 +1740,20 @@ pub const Session = struct {
         try ow.kvUsize("missing_count", missing.items.len);
         try jw.endObject();
         try self.telemetry.writeMetaJson(self.workspace, &jw);
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, false, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .done = out.written() };
     }
 
     // --- cache.status ---
 
-    noinline fn startCacheStatus(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startCacheStatus(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const items = json_util.getArr(args, "cached_issues") orelse &.{};
         if (items.len == 0) {
             self.phase = .finished;
-            return ports.writeTerminalEffectJson(arena, false, "{\"schema_version\":2,\"tracked\":0,\"modified\":[],\"stale\":[],\"remote_conflicts\":[],\"clean\":[]}");
+            return .{ .done = "{\"schema_version\":2,\"ok\":true,\"tracked\":0,\"modified\":[],\"stale\":[],\"remote_conflicts\":[],\"clean\":[]}" };
         }
 
-        const cap = @min(items.len, 50);
+        const cap = @min(items.len, ports.MAX_BATCH_SIZE);
         var ids: std.ArrayList([]const u8) = .empty;
         for (items[0..cap]) |elem| {
             if (elem != .object) continue;
@@ -1514,23 +1763,24 @@ pub const Session = struct {
         }
         if (ids.items.len == 0) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "no valid identifiers in cached_issues", null));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "no valid identifiers in cached_issues", null));
         }
         self.pull_ids = ids.items;
 
         var qb: std.Io.Writer.Allocating = .init(arena);
+        var num_buf: [24]u8 = undefined;
         try qb.writer.writeAll("query CasFetch{");
         for (ids.items, 0..) |id, i| {
-            try qb.writer.print(" a{d}:issue(id:\"{s}\"){{id identifier updatedAt title state{{name}}}}", .{ i, id });
+            try writeParts(&qb.writer, &.{ " a", json_util.fmtUintBuf(&num_buf, i), ":issue(id:\"", id, "\"){id identifier updatedAt title state{name}}" });
         }
         try qb.writer.writeByte('}');
         return self.startGraphql(arena, qb.written(), null, true, .await_cache_status);
     }
 
-    noinline fn finishCacheStatus(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    noinline fn finishCacheStatus(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const data_obj = json_util.getPathObj(parsed, &.{"data"}) orelse {
-            return self.emitError(arena, errors.make(.network_error, "missing data object in CAS fetch", null));
+            return self.emitErrorEffect(arena, errors.make(.network_error, "missing data object in CAS fetch", null));
         };
 
         const items = json_util.getArr(args, "cached_issues") orelse &.{};
@@ -1540,14 +1790,14 @@ pub const Session = struct {
         var clean: std.ArrayList([]const u8) = .empty;
 
         var alias_idx: usize = 0;
-        var alias_buf: [16]u8 = undefined;
-        for (items[0..@min(items.len, 50)]) |elem| {
+        var alias_buf: [28]u8 = undefined;
+        for (items[0..@min(items.len, ports.MAX_BATCH_SIZE)]) |elem| {
             if (elem != .object) continue;
             const raw = json_util.getStr(elem.object, "identifier") orelse continue;
             const norm = try normalizeId(arena, raw);
             if (!graphql.isSafeIssueIdentifier(norm)) continue;
 
-            const alias = std.fmt.bufPrint(&alias_buf, "a{d}", .{alias_idx}) catch continue;
+            const alias = formatPrefixedUint(&alias_buf, "a", alias_idx);
             alias_idx += 1;
 
             const local_updated = json_util.getStr(elem.object, "updated_at") orelse "";
@@ -1570,21 +1820,20 @@ pub const Session = struct {
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        try json_util.EnvelopeBuilder.begin(&jw, true);
         try ow.kvUsize("tracked", alias_idx);
         try ow.kvStrArr("modified", modified.items);
         try ow.kvStrArr("stale", stale.items);
         try ow.kvStrArr("remote_conflicts", conflicts.items);
         try ow.kvStrArr("clean", clean.items);
         try self.telemetry.writeMetaJson(self.workspace, &jw);
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, false, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .done = out.written() };
     }
 
     // --- publish.review & publish.apply (1-RTT aliased GraphQL batch!) ---
 
-    noinline fn startPublishReview(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startPublishReview(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         var preflight_ids: std.ArrayList([]const u8) = .empty;
         if (json_util.getArr(args, "changes")) |items| {
             for (items) |elem| {
@@ -1599,18 +1848,38 @@ pub const Session = struct {
                                 break;
                             }
                         }
-                        if (!dup and preflight_ids.items.len < 50) try preflight_ids.append(arena, norm);
+                        if (!dup) {
+                            if (preflight_ids.items.len >= ports.MAX_BATCH_SIZE) {
+                                self.phase = .finished;
+                                return self.emitErrorEffect(arena, errors.make(
+                                    .validation_error,
+                                    "publish.review exceeds maximum of 50 unique issue targets",
+                                    "split staged changes into batches of at most 50 unique issues",
+                                ));
+                            }
+                            try preflight_ids.append(arena, norm);
+                        }
                     }
                 }
             }
+            if (items.len > ports.MAX_BATCH_SIZE) {
+                self.phase = .finished;
+                return self.emitErrorEffect(arena, errors.make(
+                    .validation_error,
+                    "publish.review accepts at most 50 changes per batch",
+                    "split staged changes into batches of at most 50 items",
+                ));
+            }
         }
+        std.debug.assert(preflight_ids.items.len <= ports.MAX_BATCH_SIZE);
         self.pull_ids = preflight_ids.items;
 
         if (preflight_ids.items.len > 0) {
             var qb: std.Io.Writer.Allocating = .init(arena);
+            var num_buf: [24]u8 = undefined;
             try qb.writer.writeAll("query PublishPreflight{");
             for (preflight_ids.items, 0..) |id, i| {
-                try qb.writer.print(" a{d}:issue(id:\"{s}\"){{id identifier title description updatedAt state{{name}}}}", .{ i, id });
+                try writeParts(&qb.writer, &.{ " a", json_util.fmtUintBuf(&num_buf, i), ":issue(id:\"", id, "\"){id identifier title description updatedAt state{name}}" });
             }
             try qb.writer.writeByte('}');
             return self.startGraphql(arena, qb.written(), null, true, .await_publish_review_preflight);
@@ -1619,14 +1888,14 @@ pub const Session = struct {
         return self.finishPublishReview(arena, args, null);
     }
 
-    noinline fn finishPublishReview(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, preflight_parsed: ?std.json.Value) ![]const u8 {
+    noinline fn finishPublishReview(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, preflight_parsed: ?std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         var remote_map = std.StringHashMapUnmanaged(std.json.ObjectMap){};
         if (preflight_parsed) |parsed| {
             if (json_util.getPathObj(parsed, &.{"data"})) |dv| {
-                var alias_buf: [16]u8 = undefined;
+                var alias_buf: [28]u8 = undefined;
                 for (self.pull_ids, 0..) |id, i| {
-                    const alias = std.fmt.bufPrint(&alias_buf, "a{d}", .{i}) catch continue;
+                    const alias = formatPrefixedUint(&alias_buf, "a", i);
                     if (dv.get(alias)) |node| {
                         if (node == .object) try remote_map.put(arena, id, node.object);
                     }
@@ -1722,8 +1991,7 @@ pub const Session = struct {
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        try json_util.EnvelopeBuilder.begin(&jw, true);
         try ow.kvStr("review_id", review_id);
         try ow.kvStr("content_hash", content_hash);
         try ow.kvBool("valid", conflict_count == 0 and plan_valid);
@@ -1738,7 +2006,7 @@ pub const Session = struct {
         try jw.endObject();
         try ow.kvRaw("items", items_out.written());
         try ow.kvVal("changes", changes_val);
-        if (plan_res_opt) |pv| try ow.kvRaw("plan_validation", try ops_workspace.formatPlanValidationJson(arena, pv));
+        if (plan_res_opt) |pv| try ow.kvRaw("plan_validation", try plan_mod.formatValidationJson(arena, pv));
         if (!self.actionable_next_only) {
             if (changes_items.len > 0) {
                 try ow.kvStrArr("next", &.{try json_util.concatSlices(arena, &.{ if (self.surface == .mcp) "publish_linear_changes" else "publish apply", " review_id=", review_id, " content_hash=", content_hash, " confirm=true" })});
@@ -1749,43 +2017,53 @@ pub const Session = struct {
             }
         }
         try self.telemetry.writeMetaJson(self.workspace, &jw);
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, false, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .done = out.written() };
     }
 
-    noinline fn startPublishApply(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startPublishApply(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         if (!(json_util.getBool(args, "confirm") orelse false)) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "publish_linear_changes requires confirm=true", "review changes first, then re-run with confirm=true"));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "publish_linear_changes requires confirm=true", "review changes first, then re-run with confirm=true"));
         }
         const review_id = json_util.getStr(args, "review_id") orelse "";
         const expected_hash = json_util.getStr(args, "content_hash") orelse "";
         const changes_v = args.get("changes") orelse {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "missing reviewed `changes` array", "pass a review_id stored by review_linear_changes or pass the reviewed changes array inline"));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "missing reviewed `changes` array", "pass a review_id stored by review_linear_changes or pass the reviewed changes array inline"));
         };
         if (changes_v != .array or changes_v.array.items.len == 0) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "changes array cannot be empty", null));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "changes array cannot be empty", null));
+        }
+        if (changes_v.array.items.len > ports.MAX_BATCH_SIZE) {
+            self.phase = .finished;
+            return self.emitErrorEffect(arena, errors.make(
+                .validation_error,
+                "publish.apply accepts at most 50 changes per batch",
+                "split changes into batches of at most 50 items",
+            ));
         }
         const actual_hash = try computeChangesHashHex(arena, changes_v);
         if (!std.mem.eql(u8, actual_hash, expected_hash)) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.cas_error, "content_hash mismatch: changes were modified after review", "re-run review_linear_changes to obtain a fresh review_id and content_hash"));
+            return self.emitErrorEffect(arena, errors.make(.cas_error, "content_hash mismatch: changes were modified after review", "re-run review_linear_changes to obtain a fresh review_id and content_hash"));
         }
         if (review_id.len == 0) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "review_id cannot be empty", null));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "review_id cannot be empty", null));
         }
 
         // Resolve any non-UUID `comment` targets in 1 aliased preflight query so `commentCreate` receives real UUIDs.
         const items = changes_v.array.items;
+        std.debug.assert(items.len <= ports.MAX_BATCH_SIZE);
         var resolve_q: std.Io.Writer.Allocating = .init(arena);
+        var num_buf: [24]u8 = undefined;
         var need_resolve = false;
         for (items, 0..) |item, i| {
             if (item != .object) {
                 self.phase = .finished;
-                return self.emitError(arena, errors.make(.validation_error, "each change item must be an object", null));
+                return self.emitErrorEffect(arena, errors.make(.validation_error, "each change item must be an object", null));
             }
             const co = item.object;
             const op_str = json_util.getStr(co, "op") orelse "update";
@@ -1795,13 +2073,13 @@ pub const Session = struct {
                     const norm = try normalizeId(arena, raw_id);
                     if (!graphql.isSafeIssueIdentifier(norm)) {
                         self.phase = .finished;
-                        return self.emitError(arena, errors.make(.invalid_arguments, "invalid comment issue identifier", null));
+                        return self.emitErrorEffect(arena, errors.make(.invalid_arguments, "invalid comment issue identifier", null));
                     }
                     if (!need_resolve) {
                         try resolve_q.writer.writeAll("query PublishCommentResolve{");
                         need_resolve = true;
                     }
-                    try resolve_q.writer.print(" c{d}:issue(id:\"{s}\"){{id}}", .{ i, norm });
+                    try writeParts(&resolve_q.writer, &.{ " c", json_util.fmtUintBuf(&num_buf, i), ":issue(id:\"", norm, "\"){id}" });
                 }
             }
         }
@@ -1813,7 +2091,7 @@ pub const Session = struct {
         return self.dispatchPublishBatch(arena, items, null);
     }
 
-    noinline fn finishPublishCommentResolve(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    noinline fn finishPublishCommentResolve(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         const items = json_util.getArr(args, "changes") orelse &.{};
         const data_obj = json_util.getPathObj(parsed, &.{"data"});
         return self.dispatchPublishBatch(arena, items, data_obj);
@@ -1824,7 +2102,8 @@ pub const Session = struct {
         arena: std.mem.Allocator,
         items: []const std.json.Value,
         resolved_comments: ?std.json.ObjectMap,
-    ) ![]const u8 {
+    ) StepError!ports.Effect {
+        std.debug.assert(items.len <= ports.MAX_BATCH_SIZE);
         // Batch ALL reviewed mutations into ONE ordered aliased GraphQL mutation (GraphQL executes root mutations serially in document order).
         var decls: std.Io.Writer.Allocating = .init(arena);
         var body_q: std.Io.Writer.Allocating = .init(arena);
@@ -1834,33 +2113,35 @@ pub const Session = struct {
         try vw.beginObject();
 
         var all_updates = true;
-        var key_buf: [16]u8 = undefined;
-        var alias_buf: [16]u8 = undefined;
+        var num_buf: [24]u8 = undefined;
+        var key_buf: [28]u8 = undefined;
+        var alias_buf: [28]u8 = undefined;
         for (items, 0..) |item, i| {
             if (item != .object) {
                 self.phase = .finished;
-                return self.emitError(arena, errors.make(.validation_error, "each change item must be an object", null));
+                return self.emitErrorEffect(arena, errors.make(.validation_error, "each change item must be an object", null));
             }
             const co = item.object;
             const op_str = json_util.getStr(co, "op") orelse "update";
             if (i > 0) try decls.writer.writeByte(',');
+            const idx_s = json_util.fmtUintBuf(&num_buf, i);
 
             if (std.mem.eql(u8, op_str, "archive")) {
                 all_updates = false;
-                try decls.writer.print("$id{d}:String!", .{i});
-                try body_q.writer.print(" m{d}:issueArchive(id:$id{d}){{success entity{{id identifier}}}}", .{ i, i });
-                const k = try std.fmt.bufPrint(&key_buf, "id{d}", .{i});
+                try writeParts(&decls.writer, &.{ "$id", idx_s, ":String!" });
+                try writeParts(&body_q.writer, &.{ " m", idx_s, ":issueArchive(id:$id", idx_s, "){success entity{id identifier}}" });
+                const k = formatPrefixedUint(&key_buf, "id", i);
                 const raw_id = json_util.getStr(co, "id") orelse json_util.getStr(co, "identifier") orelse "";
                 try vow.kvStr(k, if (raw_id.len > 0) try normalizeId(arena, raw_id) else "");
             } else if (std.mem.eql(u8, op_str, "comment")) {
                 all_updates = false;
-                try decls.writer.print("$in{d}:CommentCreateInput!", .{i});
-                try body_q.writer.print(" m{d}:commentCreate(input:$in{d}){{success comment{{id}}}}", .{ i, i });
-                const k = try std.fmt.bufPrint(&key_buf, "in{d}", .{i});
+                try writeParts(&decls.writer, &.{ "$in", idx_s, ":CommentCreateInput!" });
+                try writeParts(&body_q.writer, &.{ " m", idx_s, ":commentCreate(input:$in", idx_s, "){success comment{id}}" });
+                const k = formatPrefixedUint(&key_buf, "in", i);
                 const raw_id = json_util.getStr(co, "issue_id") orelse json_util.getStr(co, "id") orelse json_util.getStr(co, "identifier") orelse "";
                 var target_uuid = raw_id;
                 if (resolved_comments) |rc| {
-                    const calias = std.fmt.bufPrint(&alias_buf, "c{d}", .{i}) catch "";
+                    const calias = formatPrefixedUint(&alias_buf, "c", i);
                     if (json_util.getObj(rc, calias)) |cn| {
                         if (json_util.getStr(cn, "id")) |uid| {
                             if (uid.len > 0) target_uuid = uid;
@@ -1877,11 +2158,11 @@ pub const Session = struct {
                 const team_id = json_util.getStr(co, "team_id") orelse "";
                 if (team_id.len == 0) {
                     self.phase = .finished;
-                    return self.emitError(arena, errors.make(.validation_error, "publish create item requires team_id", null));
+                    return self.emitErrorEffect(arena, errors.make(.validation_error, "publish create item requires team_id", null));
                 }
-                try decls.writer.print("$in{d}:IssueCreateInput!", .{i});
-                try body_q.writer.print(" m{d}:issueCreate(input:$in{d}){{success issue{{id identifier url updatedAt}}}}", .{ i, i });
-                const k = try std.fmt.bufPrint(&key_buf, "in{d}", .{i});
+                try writeParts(&decls.writer, &.{ "$in", idx_s, ":IssueCreateInput!" });
+                try writeParts(&body_q.writer, &.{ " m", idx_s, ":issueCreate(input:$in", idx_s, "){success issue{id identifier url updatedAt}}" });
+                const k = formatPrefixedUint(&key_buf, "in", i);
                 try vw.objectField(k);
                 try vw.beginObject();
                 try vow.kvStr("teamId", team_id);
@@ -1893,12 +2174,12 @@ pub const Session = struct {
                 try vow.kvOptStr("dueDate", json_util.getStr(co, "due_date"));
                 try vw.endObject();
             } else {
-                try decls.writer.print("$id{d}:String!,$in{d}:IssueUpdateInput!", .{ i, i });
-                try body_q.writer.print(" m{d}:issueUpdate(id:$id{d},input:$in{d}){{success issue{{id identifier url updatedAt}}}}", .{ i, i, i });
-                const idk = try std.fmt.bufPrint(&key_buf, "id{d}", .{i});
+                try writeParts(&decls.writer, &.{ "$id", idx_s, ":String!,$in", idx_s, ":IssueUpdateInput!" });
+                try writeParts(&body_q.writer, &.{ " m", idx_s, ":issueUpdate(id:$id", idx_s, ",input:$in", idx_s, "){success issue{id identifier url updatedAt}}" });
+                const idk = formatPrefixedUint(&key_buf, "id", i);
                 const raw_id = json_util.getStr(co, "id") orelse json_util.getStr(co, "identifier") orelse "";
                 try vow.kvStr(idk, if (raw_id.len > 0) try normalizeId(arena, raw_id) else "");
-                const ink = try std.fmt.bufPrint(&key_buf, "in{d}", .{i});
+                const ink = formatPrefixedUint(&key_buf, "in", i);
                 try vw.objectField(ink);
                 try vw.beginObject();
                 _ = try writeIssueUpdateFields(&vow, co, json_util.getStr(co, "description"));
@@ -1911,10 +2192,10 @@ pub const Session = struct {
         return self.startGraphql(arena, query, vo.written(), all_updates, .await_publish_batch);
     }
 
-    noinline fn finishPublishBatch(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    noinline fn finishPublishBatch(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         const data_obj = json_util.getPathObj(parsed, &.{"data"}) orelse {
-            return self.emitError(arena, errors.make(.network_error, "missing data object in publish batch response", null));
+            return self.emitErrorEffect(arena, errors.make(.network_error, "missing data object in publish batch response", null));
         };
         const items = json_util.getArr(args, "changes") orelse &.{};
 
@@ -1923,11 +2204,11 @@ pub const Session = struct {
         var row = json_util.ObjWriter.init(&rjw);
         var applied_count: usize = 0;
         try rjw.beginArray();
-        var alias_buf: [16]u8 = undefined;
+        var alias_buf: [28]u8 = undefined;
         for (items, 0..) |item, i| {
             const co = item.object;
             const op_str = json_util.getStr(co, "op") orelse "update";
-            const alias = std.fmt.bufPrint(&alias_buf, "m{d}", .{i}) catch continue;
+            const alias = formatPrefixedUint(&alias_buf, "m", i);
             const mval = data_obj.get(alias);
             const ok = if (mval != null and mval.? == .object) (json_util.getBool(mval.?.object, "success") orelse false) else false;
             if (ok) applied_count += 1;
@@ -1945,30 +2226,29 @@ pub const Session = struct {
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        try json_util.EnvelopeBuilder.begin(&jw, true);
         try ow.kvStr("review_id", json_util.getStr(args, "review_id") orelse "");
         try ow.kvStr("content_hash", json_util.getStr(args, "content_hash") orelse "");
         try ow.kvUsize("applied", applied_count);
         try ow.kvRaw("results", results_out.written());
         try self.telemetry.writeMetaJson(self.workspace, &jw);
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, false, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .done = out.written() };
     }
 
     // --- Unified Domain Operations (84 ops via ops_domain.zig) ---
 
-    fn startDomainOp(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    fn startDomainOp(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const act = try ops_domain.start(arena, self.op.?.id, args, self.surface == .mcp, self.workspace);
         return self.applyDomainAction(arena, act);
     }
 
-    fn finishDomainOp(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) ![]const u8 {
+    fn finishDomainOp(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap, parsed: std.json.Value) StepError!ports.Effect {
         const act = try ops_domain.finish(arena, self.op.?.id, self.domain_stage, args, parsed, self.surface == .mcp, self.telemetry, self.workspace);
         return self.applyDomainAction(arena, act);
     }
 
-    fn applyDomainAction(self: *Session, arena: std.mem.Allocator, act: ops_domain.DomainAction) ![]const u8 {
+    fn applyDomainAction(self: *Session, arena: std.mem.Allocator, act: ops_domain.DomainAction) StepError!ports.Effect {
         switch (act) {
             .graphql => |req| {
                 self.domain_stage = req.stage;
@@ -1976,37 +2256,36 @@ pub const Session = struct {
             },
             .done => |d| {
                 self.phase = .finished;
-                return ports.writeTerminalEffectJson(arena, d.is_error, d.json);
+                return if (d.is_error) .{ .err = d.json } else .{ .done = d.json };
             },
         }
     }
 
     // --- raw.graphql ---
 
-    noinline fn startRawGraphql(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    noinline fn startRawGraphql(self: *Session, arena: std.mem.Allocator, args: std.json.ObjectMap) StepError!ports.Effect {
         const query = json_util.getStr(args, "query") orelse "";
         const kind = classifyGraphqlOp(query);
         if (kind == .mutation) {
             if (!(json_util.getBool(args, "allow_mutation") orelse false) or !(json_util.getBool(args, "confirm") orelse false)) {
                 self.phase = .finished;
-                return self.emitError(arena, errors.make(.validation_error, "raw GraphQL mutations require both allow_mutation=true and confirm=true", "prefer first-class verbs, or pass --allow-mutation --yes / allow_mutation: true, confirm: true"));
+                return self.emitErrorEffect(arena, errors.make(.validation_error, "raw GraphQL mutations require both allow_mutation=true and confirm=true", "prefer first-class verbs, or pass --allow-mutation --yes / allow_mutation: true, confirm: true"));
             }
         } else if (kind != .query) {
             self.phase = .finished;
-            return self.emitError(arena, errors.make(.validation_error, "raw GraphQL requires a query or explicitly allowed mutation", "provide a GraphQL query or mutation document"));
+            return self.emitErrorEffect(arena, errors.make(.validation_error, "raw GraphQL requires a query or explicitly allowed mutation", "provide a GraphQL query or mutation document"));
         }
 
         const vars_json: ?[]const u8 = if (args.get("variables")) |vv| try json_util.writeValueAlloc(arena, vv, .{}) else null;
         return self.startGraphql(arena, query, vars_json, kind == .query, .await_http);
     }
 
-    noinline fn finishRawGraphql(self: *Session, arena: std.mem.Allocator, parsed: std.json.Value) ![]const u8 {
+    noinline fn finishRawGraphql(self: *Session, arena: std.mem.Allocator, parsed: std.json.Value) StepError!ports.Effect {
         self.phase = .finished;
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        try json_util.EnvelopeBuilder.begin(&jw, true);
         try ow.kvVal("data", json_util.getPathVal(parsed, &.{"data"}) orelse .null);
         if (self.allow_partial_errors) {
             if (json_util.getPathVal(parsed, &.{"errors"})) |errs| {
@@ -2016,28 +2295,38 @@ pub const Session = struct {
             }
         }
         try self.telemetry.writeMetaJson(self.workspace, &jw);
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, false, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .done = out.written() };
     }
 
     // --- Error formatting & reply parsing ---
 
-    noinline fn emitError(self: *Session, arena: std.mem.Allocator, err: errors.LebopError) ![]const u8 {
+    noinline fn emitErrorEffect(self: *Session, arena: std.mem.Allocator, err: errors.LebopError) StepError!ports.Effect {
         var out: std.Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         var ow = json_util.ObjWriter.init(&jw);
-        try jw.beginObject();
-        try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
-        if (self.surface != .mcp) try ow.kvBool("ok", false);
+        if (self.surface != .mcp) {
+            try json_util.EnvelopeBuilder.begin(&jw, false);
+        } else {
+            try jw.beginObject();
+            try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+        }
         try jw.objectField("error");
         try errors.writeErrorObjectJson(err, &jw);
-        try jw.endObject();
-        return ports.writeTerminalEffectJson(arena, true, out.written());
+        try json_util.EnvelopeBuilder.end(&jw);
+        return .{ .err = out.written() };
     }
 
-    noinline fn parseFirstHttpReply(_: *Session, arena: std.mem.Allocator, reply_json: []const u8) !ports.HttpResponse {
+    const ParsedHttpReply = struct {
+        resp: ports.HttpResponse,
+        now_ms: i64 = 0,
+    };
+
+    noinline fn parseFirstHttpReply(_: *Session, arena: std.mem.Allocator, reply_json: []const u8) !ParsedHttpReply {
+        // `std.json.Value.jsonParse` always allocates `.string`/`.number_string` slices into `arena`.
         const parsed = try json_util.parseValueLeaky(arena, reply_json);
         if (parsed != .object) return error.InvalidReply;
+        const now_ms: i64 = if (parsed.object.get("now_ms")) |nv| json_util.parseEpochMs(nv) orelse 0 else 0;
         const responses = json_util.getArr(parsed.object, "responses") orelse return error.InvalidReply;
         if (responses.len == 0 or responses[0] != .object) return error.InvalidReply;
         const fo = responses[0].object;
@@ -2050,13 +2339,18 @@ pub const Session = struct {
                 try hdrs.append(arena, .{ .name = n, .value = json_util.getStr(he.object, "value") orelse "" });
             }
         }
+        const raw_id = json_util.getInt(fo, "id") orelse 1;
+        if (raw_id < 0 or raw_id > std.math.maxInt(u32)) return error.InvalidReply;
         const status_i = json_util.getInt(fo, "status") orelse 0;
         return .{
-            .id = @intCast(json_util.getInt(fo, "id") orelse 1),
-            .status = if (status_i >= 0 and status_i <= 65535) @intCast(status_i) else 0,
-            .headers = hdrs.items,
-            .body = json_util.getStr(fo, "body") orelse "",
-            .network_error = json_util.getStr(fo, "network_error"),
+            .resp = .{
+                .id = @intCast(raw_id),
+                .status = if (status_i >= 0 and status_i <= 65535) @intCast(status_i) else 0,
+                .headers = hdrs.items,
+                .body = json_util.getStr(fo, "body") orelse "",
+                .network_error = json_util.getStr(fo, "network_error"),
+            },
+            .now_ms = now_ms,
         };
     }
 };
@@ -2113,6 +2407,37 @@ const LIST_ISSUES_QUERY = g(
     \\}
 );
 
+const LIST_ISSUES_EXTENDED_QUERY = g(
+    \\query ListIssuesExtended($filter: IssueFilter, $first: Int!, $after: String, $includeArchived: Boolean) {
+    \\  issues(filter: $filter, first: $first, after: $after, includeArchived: $includeArchived) {
+    \\    nodes {
+    \\      identifier title description priority estimate updatedAt url dueDate
+    \\      state { name type }
+    \\      assignee { name email }
+    \\      project { name }
+    \\      projectMilestone { name }
+    \\      cycle { name }
+    \\      parent { identifier }
+    \\      labels { nodes { name } }
+    \\    }
+    \\    pageInfo { hasNextPage endCursor }
+    \\  }
+    \\}
+);
+
+noinline fn writeParts(w: *std.Io.Writer, parts: []const []const u8) std.Io.Writer.Error!void {
+    for (parts) |p| try w.writeAll(p);
+}
+
+noinline fn formatPrefixedUint(buf: *[28]u8, prefix: []const u8, n: usize) []const u8 {
+    std.debug.assert(prefix.len <= 4);
+    var num_buf: [24]u8 = undefined;
+    const digits = json_util.fmtUintBuf(&num_buf, n);
+    @memcpy(buf[0..prefix.len], prefix);
+    @memcpy(buf[prefix.len .. prefix.len + digits.len], digits);
+    return buf[0 .. prefix.len + digits.len];
+}
+
 noinline fn buildAliasedIssueQuery(
     arena: std.mem.Allocator,
     op_label: []const u8,
@@ -2120,26 +2445,19 @@ noinline fn buildAliasedIssueQuery(
     include_comments: bool,
     include_relations: bool,
 ) ![]const u8 {
+    std.debug.assert(ids.len > 0 and ids.len <= ports.MAX_BATCH_SIZE);
     var qb: std.Io.Writer.Allocating = .init(arena);
-    try qb.writer.writeAll("query ");
-    try qb.writer.writeAll(op_label);
-    try qb.writer.writeByte('{');
+    var num_buf: [24]u8 = undefined;
+    try writeParts(&qb.writer, &.{ "query ", op_label, "{" });
     for (ids, 0..) |id, i| {
-        try qb.writer.print(" a{d}:issue(id:\"{s}\"){{...IssueFields", .{ i, id });
+        try writeParts(&qb.writer, &.{ " a", json_util.fmtUintBuf(&num_buf, i), ":issue(id:\"", id, "\"){...IssueFields" });
         if (include_comments) try qb.writer.writeAll(" ...CommentFields");
         if (include_relations) try qb.writer.writeAll(" ...RelationFields");
         try qb.writer.writeByte('}');
     }
-    try qb.writer.writeAll("} ");
-    try qb.writer.writeAll(ISSUE_FIELDS_FRAGMENT);
-    if (include_comments) {
-        try qb.writer.writeByte(' ');
-        try qb.writer.writeAll(COMMENT_FIELDS_FRAGMENT);
-    }
-    if (include_relations) {
-        try qb.writer.writeByte(' ');
-        try qb.writer.writeAll(RELATION_FIELDS_FRAGMENT);
-    }
+    try writeParts(&qb.writer, &.{ "} ", ISSUE_FIELDS_FRAGMENT });
+    if (include_comments) try writeParts(&qb.writer, &.{ " ", COMMENT_FIELDS_FRAGMENT });
+    if (include_relations) try writeParts(&qb.writer, &.{ " ", RELATION_FIELDS_FRAGMENT });
     return qb.written();
 }
 
@@ -2174,14 +2492,12 @@ fn writeIssueUpdateFields(ow: *json_util.ObjWriter, args: std.json.ObjectMap, fi
 
 noinline fn writeProjectedIssueRow(
     io: std.json.ObjectMap,
-    fields_csv: ?[]const u8,
+    mask: FieldMask,
     full_content: bool,
     max_bytes: ?usize,
     jw: *std.json.Stringify,
 ) !void {
     const v = std.json.Value{ .object = io };
-    const is_full = if (fields_csv) |f| (std.mem.eql(u8, f, "full") or std.mem.eql(u8, f, "all")) else false;
-    const is_default = fields_csv == null or std.mem.eql(u8, fields_csv.?, "default");
     var ow = json_util.ObjWriter.init(jw);
 
     try jw.beginObject();
@@ -2189,31 +2505,41 @@ noinline fn writeProjectedIssueRow(
     try ow.kvStr("title", json_util.getStr(io, "title") orelse "");
     try ow.kvStr("state", json_util.getPathStr(v, &.{ "state", "name" }) orelse "");
 
-    if (is_full or fieldRequested(fields_csv, "state_type")) try ow.kvStr("state_type", json_util.getPathStr(v, &.{ "state", "type" }) orelse "");
-    if (is_full or fieldRequested(fields_csv, "priority")) try ow.kvInt("priority", json_util.getInt(io, "priority") orelse 0);
-    if (is_default or is_full or fieldRequested(fields_csv, "assignee")) {
+    if (mask.state_type) try ow.kvStr("state_type", json_util.getPathStr(v, &.{ "state", "type" }) orelse "");
+    if (mask.priority) try ow.kvInt("priority", json_util.getInt(io, "priority") orelse 0);
+    if (mask.assignee) {
         const aname = json_util.getPathStr(v, &.{ "assignee", "name" });
         const aemail = json_util.getPathStr(v, &.{ "assignee", "email" });
         const chosen = if (aname != null and aname.?.len > 0) aname else if (aemail != null and aemail.?.len > 0) aemail else null;
         try ow.kvNullStr("assignee", chosen);
     }
-    if (is_full or fieldRequested(fields_csv, "updated_at")) try ow.kvStr("updated_at", json_util.getStr(io, "updatedAt") orelse "");
-    if (is_full or fieldRequested(fields_csv, "due_date")) try ow.kvNullStr("due_date", json_util.getStr(io, "dueDate"));
-    if (is_full or fieldRequested(fields_csv, "url")) try ow.kvStr("url", json_util.getStr(io, "url") orelse "");
-    if (fieldRequested(fields_csv, "description")) {
+    if (mask.updated_at) try ow.kvStr("updated_at", json_util.getStr(io, "updatedAt") orelse "");
+    if (mask.due_date) try ow.kvNullStr("due_date", json_util.getStr(io, "dueDate"));
+    if (mask.url) try ow.kvStr("url", json_util.getStr(io, "url") orelse "");
+    if (mask.labels) {
+        try jw.objectField("labels");
+        try jw.beginArray();
+        if (getPathArr(v, &.{ "labels", "nodes" })) |lnodes| {
+            for (lnodes) |ln| {
+                if (ln == .object) {
+                    if (json_util.getStr(ln.object, "name")) |nm| try jw.write(nm);
+                } else if (ln == .string) {
+                    try jw.write(ln.string);
+                }
+            }
+        }
+        try jw.endArray();
+    }
+    if (mask.project) try ow.kvNullStr("project", json_util.getPathStr(v, &.{ "project", "name" }));
+    if (mask.estimate) try ow.kvNullInt("estimate", json_util.getInt(io, "estimate"));
+    if (mask.milestone) try ow.kvNullStr("milestone", json_util.getPathStr(v, &.{ "projectMilestone", "name" }));
+    if (mask.cycle) try ow.kvNullStr("cycle", json_util.getPathStr(v, &.{ "cycle", "name" }));
+    if (mask.parent) try ow.kvNullStr("parent", json_util.getPathStr(v, &.{ "parent", "identifier" }));
+    if (mask.description) {
         const applied = content_size.applyPolicy(json_util.getStr(io, "description") orelse "", full_content, max_bytes);
         try ow.kvStr("description", applied.value);
     }
     try jw.endObject();
-}
-
-fn fieldRequested(csv: ?[]const u8, needle: []const u8) bool {
-    const s = csv orelse return false;
-    var it = std.mem.splitScalar(u8, s, ',');
-    while (it.next()) |raw| {
-        if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t"), needle)) return true;
-    }
-    return false;
 }
 
 noinline fn writeIssueMetadataJson(
@@ -2591,11 +2917,13 @@ test "Session Wave C: partial batch errors, publish mixed batch + comment UUID r
         ;
         const changes_val = try json_util.parseValueLeaky(arena, changes_json);
         const chash = try computeChangesHashHex(arena, changes_val);
-        const req = try std.fmt.allocPrint(
-            arena,
-            "{{\"op\":\"publish.apply\",\"token\":\"lin_api_x\",\"arguments\":{{\"review_id\":\"pub_test\",\"content_hash\":\"{s}\",\"confirm\":true,\"changes\":{s}}}}}",
-            .{ chash, changes_json },
-        );
+        const req = try json_util.concatSlices(arena, &.{
+            "{\"op\":\"publish.apply\",\"token\":\"lin_api_x\",\"arguments\":{\"review_id\":\"pub_test\",\"content_hash\":\"",
+            chash,
+            "\",\"confirm\":true,\"changes\":",
+            changes_json,
+            "}}",
+        });
         const s = try Session.create(gpa, req);
         defer s.destroy();
         // Stage 1: resolves non-UUID comment target `LEB-1`
@@ -2664,5 +2992,92 @@ test "Session Wave C: partial batch errors, publish mixed batch + comment UUID r
         defer sls.destroy();
         const els = try sls.step("");
         try std.testing.expect(std.mem.find(u8, els, "eqIgnoreCase") != null);
+    }
+}
+
+test "Session create/step zero-dupe freed-buffer safety, typed API, FieldMask parity, and safe id bounds" {
+    const gpa = std.testing.allocator;
+
+    // 1. Freed & poisoned input buffers remain 100% safe after create() and step() (no redundant arena.dupe).
+    {
+        const req_buf = try gpa.dupe(u8,
+            \\{"op":"teams.list","token":"lin_api_freed","workspace":"ws-freed","arguments":{}}
+        );
+        const s = try Session.create(gpa, req_buf);
+        defer s.destroy();
+        @memset(req_buf, 0xAA);
+        gpa.free(req_buf);
+
+        const e1 = try s.step("");
+        try std.testing.expect(std.mem.find(u8, e1, "\"kind\":\"http_batch\"") != null);
+        try std.testing.expect(std.mem.find(u8, e1, "lin_api_freed") != null);
+
+        const reply_buf = try gpa.dupe(u8,
+            \\{"responses":[{"id":1,"status":200,"headers":[],"body":"{\"data\":{\"teams\":{\"nodes\":[{\"id\":\"t1\",\"key\":\"FREED\",\"name\":\"Safe\",\"description\":null}]}}}"}]}
+        );
+        const e2 = try s.step(reply_buf);
+        @memset(reply_buf, 0xBB);
+        gpa.free(reply_buf);
+        try std.testing.expect(std.mem.find(u8, e2, "\"key\":\"FREED\"") != null);
+        try std.testing.expect(std.mem.find(u8, e2, "\"ok\":true") != null);
+    }
+
+    // 2. Untrusted out-of-range HTTP response id rejects cleanly without @intCast panic.
+    for ([_][]const u8{
+        \\{"responses":[{"id":-1,"status":200,"headers":[],"body":"{}"}]}
+        ,
+        \\{"responses":[{"id":999999999999,"status":200,"headers":[],"body":"{}"}]}
+    }) |bad_reply| {
+        const s = try Session.create(gpa,
+            \\{"op":"teams.list","token":"lin_api_x","arguments":{}}
+        );
+        defer s.destroy();
+        _ = try s.step("");
+        const err_eff = try s.step(bad_reply);
+        try std.testing.expect(std.mem.find(u8, err_eff, "\"kind\":\"error\"") != null);
+        try std.testing.expect(std.mem.find(u8, err_eff, "invalid host HTTP reply envelope") != null);
+    }
+
+    // 3. Session.createTyped + stepTyped with FieldMask extra fields (labels, project, estimate, milestone, cycle, parent).
+    {
+        var args_parsed = try json_util.parseValue(gpa,
+            \\{"identifiers":["LEB-1"],"fields":"identifier,title,state,labels,project,estimate,milestone,cycle,parent,description"}
+        );
+        defer args_parsed.deinit();
+
+        const s = try Session.createTyped(gpa, .{
+            .op_name = "issues.get",
+            .args = args_parsed.value,
+            .token = "lin_api_typed",
+            .workspace = "acme",
+            .surface = .mcp,
+            .now_ms = 1_700_000_000_000,
+            .rng_seed = 42,
+        });
+        defer s.destroy();
+
+        const eff1 = try s.stepTyped(.start);
+        try std.testing.expect(eff1 == .http_batch);
+        try std.testing.expectEqual(@as(usize, 1), eff1.http_batch.len);
+        try std.testing.expectEqualStrings("POST", eff1.http_batch[0].method);
+
+        const body =
+            \\{"data":{"a0":{"id":"u1","identifier":"LEB-1","title":"Typed","description":"Body","priority":2,"estimate":5,"url":"https://linear.app/x","updatedAt":"2026-12-06T00:00:00Z","state":{"id":"s1","name":"In Progress","type":"started"},"labels":{"nodes":[{"name":"bug"},{"name":"core"}]},"project":{"name":"V2"},"projectMilestone":{"name":"M1"},"cycle":{"name":"Sprint 9"},"parent":{"identifier":"LEB-0"}}}}
+        ;
+        const eff2 = try s.stepTyped(.{
+            .http_responses = .{
+                .responses = &.{.{ .id = 1, .status = 200, .body = body }},
+                .now_ms = 1_700_000_000_500,
+            },
+        });
+        try std.testing.expect(eff2 == .done);
+        try std.testing.expectEqual(@as(i64, 1_700_000_000_500), s.now_ms);
+        try std.testing.expect(std.mem.find(u8, eff2.done, "\"labels\":[\"bug\",\"core\"]") != null);
+        try std.testing.expect(std.mem.find(u8, eff2.done, "\"project\":\"V2\"") != null);
+        try std.testing.expect(std.mem.find(u8, eff2.done, "\"estimate\":5") != null);
+        try std.testing.expect(std.mem.find(u8, eff2.done, "\"milestone\":\"M1\"") != null);
+        try std.testing.expect(std.mem.find(u8, eff2.done, "\"cycle\":\"Sprint 9\"") != null);
+        try std.testing.expect(std.mem.find(u8, eff2.done, "\"parent\":\"LEB-0\"") != null);
+        try std.testing.expect(std.mem.find(u8, eff2.done, "\"description\":\"Body\"") != null);
     }
 }

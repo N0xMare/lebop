@@ -1,8 +1,11 @@
 const std = @import("std");
 
+pub const MAX_DEPTH: u16 = 64;
+
 pub const ParseError = error{
     InvalidYaml,
     UnsupportedSyntax,
+    MaxDepthExceeded,
     OutOfMemory,
 };
 
@@ -62,7 +65,7 @@ pub fn parse(arena: std.mem.Allocator, input: []const u8) ParseError!std.json.Va
     p.skipIgnorable();
     if (p.idx >= p.lines.len) return .{ .object = .empty };
     const indent = countIndent(p.lines[p.idx]);
-    return p.parseBlock(indent);
+    return p.parseBlock(indent, 0);
 }
 
 const Parser = struct {
@@ -76,29 +79,44 @@ const Parser = struct {
             if (trimmed.len == 0 or trimmed[0] == '#') continue;
             break;
         }
+        std.debug.assert(self.idx <= self.lines.len);
     }
 
-    fn parseBlock(self: *Parser, min_indent: usize) ParseError!std.json.Value {
+    fn parseBlock(self: *Parser, min_indent: usize, depth: u16) ParseError!std.json.Value {
+        if (depth >= MAX_DEPTH) return error.MaxDepthExceeded;
+        std.debug.assert(depth < MAX_DEPTH);
+
         self.skipIgnorable();
         if (self.idx >= self.lines.len) return .null;
+        std.debug.assert(self.idx < self.lines.len);
         const line = self.lines[self.idx];
         const indent = countIndent(line);
+        std.debug.assert(indent <= line.len);
         if (indent < min_indent) return .null;
         const content = line[indent..];
 
-        if (std.mem.startsWith(u8, content, "- ") or std.mem.eql(u8, std.mem.trimEnd(u8, content, " \t"), "-")) {
-            return self.parseSequence(indent);
+        if (content.len > 0 and (content[0] == '[' or content[0] == '{')) {
+            self.idx += 1;
+            return parseFlowValue(self.arena, stripInlineComment(content), depth);
         }
-        return self.parseMapping(indent);
+        if (std.mem.startsWith(u8, content, "- ") or std.mem.eql(u8, std.mem.trimEnd(u8, content, " \t"), "-")) {
+            return self.parseSequence(indent, depth);
+        }
+        return self.parseMapping(indent, depth);
     }
 
-    fn parseSequence(self: *Parser, seq_indent: usize) ParseError!std.json.Value {
+    fn parseSequence(self: *Parser, seq_indent: usize, depth: u16) ParseError!std.json.Value {
+        if (depth >= MAX_DEPTH) return error.MaxDepthExceeded;
+        std.debug.assert(depth < MAX_DEPTH);
+
         var arr = std.json.Array.init(self.arena);
         while (true) {
             self.skipIgnorable();
             if (self.idx >= self.lines.len) break;
+            std.debug.assert(self.idx < self.lines.len);
             const line = self.lines[self.idx];
             const indent = countIndent(line);
+            std.debug.assert(indent <= line.len);
             if (indent < seq_indent) break;
             if (indent != seq_indent) return error.InvalidYaml;
 
@@ -110,26 +128,27 @@ const Parser = struct {
             self.idx += 1;
 
             if (rest.len == 0 or rest[0] == '#') {
-                const nested = try self.parseBlock(seq_indent + 1);
+                const nested = try self.parseBlock(seq_indent + 1, depth + 1);
                 try arr.append(nested);
             } else if (rest[0] == '{' or rest[0] == '[') {
-                try arr.append(try parseFlowValue(self.arena, stripInlineComment(rest)));
+                try arr.append(try parseFlowValue(self.arena, stripInlineComment(rest), depth + 1));
             } else if (findKeyColon(rest) != null) {
                 // Inline map item inside sequence (`- from: a\n  to: b`)
                 const item_indent = seq_indent + 2;
                 var map: std.json.ObjectMap = .empty;
-                try self.insertKeyValue(&map, rest, item_indent);
+                try self.insertKeyValue(&map, rest, item_indent, depth + 1);
                 while (true) {
                     self.skipIgnorable();
                     if (self.idx >= self.lines.len) break;
                     const nl = self.lines[self.idx];
                     const ni = countIndent(nl);
+                    std.debug.assert(ni <= nl.len);
                     if (ni < item_indent) break;
                     if (ni != item_indent) return error.InvalidYaml;
                     const nc = nl[ni..];
                     if (std.mem.startsWith(u8, nc, "- ")) break;
                     self.idx += 1;
-                    try self.insertKeyValue(&map, nc, item_indent);
+                    try self.insertKeyValue(&map, nc, item_indent, depth + 1);
                 }
                 try arr.append(.{ .object = map });
             } else {
@@ -139,26 +158,35 @@ const Parser = struct {
         return .{ .array = arr };
     }
 
-    fn parseMapping(self: *Parser, map_indent: usize) ParseError!std.json.Value {
+    fn parseMapping(self: *Parser, map_indent: usize, depth: u16) ParseError!std.json.Value {
+        if (depth >= MAX_DEPTH) return error.MaxDepthExceeded;
+        std.debug.assert(depth < MAX_DEPTH);
+
         var map: std.json.ObjectMap = .empty;
         while (true) {
             self.skipIgnorable();
             if (self.idx >= self.lines.len) break;
+            std.debug.assert(self.idx < self.lines.len);
             const line = self.lines[self.idx];
             const indent = countIndent(line);
+            std.debug.assert(indent <= line.len);
             if (indent < map_indent) break;
             if (indent != map_indent) return error.InvalidYaml;
 
             const content = line[indent..];
             if (std.mem.startsWith(u8, content, "- ")) break;
             self.idx += 1;
-            try self.insertKeyValue(&map, content, map_indent);
+            try self.insertKeyValue(&map, content, map_indent, depth);
         }
         return .{ .object = map };
     }
 
-    fn insertKeyValue(self: *Parser, map: *std.json.ObjectMap, line: []const u8, cur_indent: usize) ParseError!void {
+    fn insertKeyValue(self: *Parser, map: *std.json.ObjectMap, line: []const u8, cur_indent: usize, depth: u16) ParseError!void {
+        if (depth >= MAX_DEPTH) return error.MaxDepthExceeded;
+        std.debug.assert(depth < MAX_DEPTH);
+
         const colon = findKeyColon(line) orelse return error.InvalidYaml;
+        std.debug.assert(colon < line.len);
         const raw_key = std.mem.trim(u8, line[0..colon], " \t");
         if (raw_key.len == 0) return error.InvalidYaml;
         const key = try unquoteKey(self.arena, raw_key);
@@ -168,9 +196,10 @@ const Parser = struct {
             self.skipIgnorable();
             if (self.idx < self.lines.len) {
                 const ni = countIndent(self.lines[self.idx]);
+                std.debug.assert(ni <= self.lines[self.idx].len);
                 const nc = self.lines[self.idx][ni..];
                 if (ni > cur_indent or (ni == cur_indent and std.mem.startsWith(u8, nc, "- "))) {
-                    const child = try self.parseBlock(ni);
+                    const child = try self.parseBlock(ni, depth + 1);
                     try map.put(self.arena, key, child);
                     return;
                 }
@@ -192,7 +221,7 @@ const Parser = struct {
         const clean = stripInlineComment(val_raw);
         if (clean.len > 0 and (clean[0] == '&' or clean[0] == '*')) return error.UnsupportedSyntax;
         const val = if (clean.len > 0 and (clean[0] == '[' or clean[0] == '{'))
-            try parseFlowValue(self.arena, clean)
+            try parseFlowValue(self.arena, clean, depth + 1)
         else
             try parseScalar(self.arena, clean);
         try map.put(self.arena, key, val);
@@ -224,7 +253,10 @@ const Parser = struct {
     }
 };
 
-fn parseFlowValue(arena: std.mem.Allocator, raw: []const u8) ParseError!std.json.Value {
+fn parseFlowValue(arena: std.mem.Allocator, raw: []const u8, depth: u16) ParseError!std.json.Value {
+    if (depth >= MAX_DEPTH) return error.MaxDepthExceeded;
+    std.debug.assert(depth < MAX_DEPTH);
+
     const s = std.mem.trim(u8, raw, " \t");
     if (s.len < 2) return error.InvalidYaml;
 
@@ -233,11 +265,11 @@ fn parseFlowValue(arena: std.mem.Allocator, raw: []const u8) ParseError!std.json
         var arr = std.json.Array.init(arena);
         const inner = std.mem.trim(u8, s[1 .. s.len - 1], " \t");
         if (inner.len == 0) return .{ .array = arr };
-        const parts = try splitTopLevel(arena, inner, ',');
+        const parts = try splitTopLevel(arena, inner, ',', depth);
         for (parts) |part| {
             const p = std.mem.trim(u8, part, " \t");
             if (p.len == 0) continue;
-            const v = if (p[0] == '[' or p[0] == '{') try parseFlowValue(arena, p) else try parseScalar(arena, p);
+            const v = if (p[0] == '[' or p[0] == '{') try parseFlowValue(arena, p, depth + 1) else try parseScalar(arena, p);
             try arr.append(v);
         }
         return .{ .array = arr };
@@ -248,15 +280,16 @@ fn parseFlowValue(arena: std.mem.Allocator, raw: []const u8) ParseError!std.json
         var map: std.json.ObjectMap = .empty;
         const inner = std.mem.trim(u8, s[1 .. s.len - 1], " \t");
         if (inner.len == 0) return .{ .object = map };
-        const parts = try splitTopLevel(arena, inner, ',');
+        const parts = try splitTopLevel(arena, inner, ',', depth);
         for (parts) |part| {
             const p = std.mem.trim(u8, part, " \t");
             if (p.len == 0) continue;
             const colon = findKeyColon(p) orelse return error.InvalidYaml;
+            std.debug.assert(colon < p.len);
             const key = try unquoteKey(arena, std.mem.trim(u8, p[0..colon], " \t"));
             const vr = std.mem.trim(u8, p[colon + 1 ..], " \t");
             const v = if (vr.len > 0 and (vr[0] == '[' or vr[0] == '{'))
-                try parseFlowValue(arena, vr)
+                try parseFlowValue(arena, vr, depth + 1)
             else
                 try parseScalar(arena, vr);
             try map.put(arena, key, v);
@@ -267,9 +300,10 @@ fn parseFlowValue(arena: std.mem.Allocator, raw: []const u8) ParseError!std.json
     return error.InvalidYaml;
 }
 
-fn splitTopLevel(arena: std.mem.Allocator, s: []const u8, delim: u8) ![]const []const u8 {
+fn splitTopLevel(arena: std.mem.Allocator, s: []const u8, delim: u8, base_depth: u16) ParseError![]const []const u8 {
+    std.debug.assert(base_depth < MAX_DEPTH);
     var parts: std.ArrayList([]const u8) = .empty;
-    var depth: usize = 0;
+    var local_depth: usize = 0;
     var in_single = false;
     var in_double = false;
     var start: usize = 0;
@@ -293,14 +327,17 @@ fn splitTopLevel(arena: std.mem.Allocator, s: []const u8, delim: u8) ![]const []
         } else if (ch == '\'') {
             in_single = true;
         } else if (ch == '[' or ch == '{') {
-            depth += 1;
+            local_depth += 1;
+            if (@as(usize, base_depth) + local_depth >= MAX_DEPTH) return error.MaxDepthExceeded;
         } else if (ch == ']' or ch == '}') {
-            if (depth > 0) depth -= 1;
-        } else if (ch == delim and depth == 0) {
+            if (local_depth > 0) local_depth -= 1;
+        } else if (ch == delim and local_depth == 0) {
+            std.debug.assert(start <= i);
             try parts.append(arena, s[start..i]);
             start = i + 1;
         }
     }
+    std.debug.assert(start <= s.len);
     try parts.append(arena, s[start..]);
     return parts.toOwnedSlice(arena);
 }
@@ -624,4 +661,62 @@ test "YAML double-quoted unescape handles escapes, Unicode surrogate pairs, inva
     try std.testing.expectError(error.InvalidYaml, parse(arena, "bad: \"\\uD83D\\u0041\""));
     try std.testing.expectError(error.InvalidYaml, parse(arena, "bad: \"a\x01b\""));
     try std.testing.expectError(error.InvalidYaml, parse(arena, "bad: \"a\"b\""));
+}
+
+test "YAML parser enforces MAX_DEPTH on deeply nested flow arrays, flow objects, and block structures" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    // 1. Deeply nested flow array (128 levels deep) — top-level and under a key.
+    var deep_arr: std.ArrayList(u8) = .empty;
+    for (0..128) |_| try deep_arr.append(arena, '[');
+    try deep_arr.append(arena, '1');
+    for (0..128) |_| try deep_arr.append(arena, ']');
+    try std.testing.expectError(error.MaxDepthExceeded, parse(arena, deep_arr.items));
+
+    var keyed_arr: std.ArrayList(u8) = .empty;
+    try keyed_arr.appendSlice(arena, "x: ");
+    try keyed_arr.appendSlice(arena, deep_arr.items);
+    try std.testing.expectError(error.MaxDepthExceeded, parse(arena, keyed_arr.items));
+
+    // 2. Deeply nested flow object (128 levels deep) — both valid `{a: {a: ...}}` and `{{{{...}}}}`.
+    var deep_obj: std.ArrayList(u8) = .empty;
+    for (0..128) |_| try deep_obj.appendSlice(arena, "{a: ");
+    try deep_obj.append(arena, '1');
+    for (0..128) |_| try deep_obj.append(arena, '}');
+    try std.testing.expectError(error.MaxDepthExceeded, parse(arena, deep_obj.items));
+
+    var raw_braces: std.ArrayList(u8) = .empty;
+    for (0..128) |_| try raw_braces.append(arena, '{');
+    for (0..128) |_| try raw_braces.append(arena, '}');
+    try std.testing.expectError(error.MaxDepthExceeded, parse(arena, raw_braces.items));
+
+    // 3. Deeply nested block mapping (80 levels deep).
+    var deep_block_map: std.ArrayList(u8) = .empty;
+    for (0..80) |lvl| {
+        for (0..lvl * 2) |_| try deep_block_map.append(arena, ' ');
+        try deep_block_map.appendSlice(arena, "k:\n");
+    }
+    for (0..80 * 2) |_| try deep_block_map.append(arena, ' ');
+    try deep_block_map.appendSlice(arena, "leaf: 1\n");
+    try std.testing.expectError(error.MaxDepthExceeded, parse(arena, deep_block_map.items));
+
+    // 4. Deeply nested block sequence (80 levels deep).
+    var deep_block_seq: std.ArrayList(u8) = .empty;
+    for (0..80) |lvl| {
+        for (0..lvl * 2) |_| try deep_block_seq.append(arena, ' ');
+        try deep_block_seq.appendSlice(arena, "-\n");
+    }
+    for (0..80 * 2) |_| try deep_block_seq.append(arena, ' ');
+    try deep_block_seq.appendSlice(arena, "- 1\n");
+    try std.testing.expectError(error.MaxDepthExceeded, parse(arena, deep_block_seq.items));
+
+    // 5. Reasonable nesting depth (16 levels) still parses cleanly.
+    var ok_arr: std.ArrayList(u8) = .empty;
+    for (0..16) |_| try ok_arr.append(arena, '[');
+    try ok_arr.append(arena, '7');
+    for (0..16) |_| try ok_arr.append(arena, ']');
+    const parsed_ok = try parse(arena, ok_arr.items);
+    try std.testing.expect(parsed_ok == .array);
 }

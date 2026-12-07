@@ -1,10 +1,12 @@
 /**
  * Thin TypeScript host bridge for `lebop.wasm` (`wasm32-freestanding`).
  *
- * Bridges the 7 exported C-ABI symbols:
+ * Bridges the core C-ABI symbols:
  *   lebop_alloc, lebop_free, lebop_manifest,
  *   lebop_session_start, lebop_session_step, lebop_session_destroy,
  *   lebop_ingest_webhook
+ * plus optional zero-escape raw-body fast paths when exported:
+ *   lebop_session_step_http, lebop_ingest_webhook_raw
  *
  * Safe for concurrent Durable Object requests: each `runSession` call gets an
  * isolated Zig `ArenaAllocator` handle destroyed deterministically in `finally`.
@@ -17,8 +19,23 @@ export interface LebopWasmExports {
   lebop_manifest(ptr: number, len: number): bigint;
   lebop_session_start(ptr: number, len: number): number;
   lebop_session_step(handle: number, replyPtr: number, replyLen: number): bigint;
+  lebop_session_step_http?: (
+    handle: number,
+    reqId: number,
+    status: number,
+    headersPtr: number,
+    headersLen: number,
+    bodyPtr: number,
+    bodyLen: number,
+  ) => bigint;
   lebop_session_destroy(handle: number): void;
   lebop_ingest_webhook(ptr: number, len: number): bigint;
+  lebop_ingest_webhook_raw?: (
+    metaPtr: number,
+    metaLen: number,
+    bodyPtr: number,
+    bodyLen: number,
+  ) => bigint;
 }
 
 export interface HttpEffectRequest {
@@ -52,6 +69,7 @@ export interface SessionRunOptions {
 export interface SessionRunResult {
   isError: boolean;
   payload: Record<string, unknown>;
+  payloadRaw?: string;
 }
 
 export interface WebhookIngestResult {
@@ -70,15 +88,60 @@ export interface WebhookIngestResult {
   webhook_timestamp?: number;
   fingerprint?: string;
   data?: Record<string, unknown>;
+  issue_shell?: Record<string, unknown>;
 }
+
+type PendingStepInput =
+  | { kind: "json"; text: string }
+  | {
+      kind: "raw_http";
+      reqId: number;
+      status: number;
+      headersJson: string;
+      bodyBytes: Uint8Array;
+    };
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+const DONE_EFFECT_PREFIX = '{"kind":"done","payload":';
+const ERROR_EFFECT_PREFIX = '{"kind":"error","payload":';
 
 function unpackSlice(packed: bigint): { ptr: number; len: number } {
   const ptr = Number((packed >> 32n) & 0xffffffffn);
   const len = Number(packed & 0xffffffffn);
   return { ptr, len };
+}
+
+function isCapturedHeader(name: string): boolean {
+  return (
+    name.startsWith("x-ratelimit-") ||
+    name === "x-complexity" ||
+    name === "retry-after" ||
+    name === "content-type"
+  );
+}
+
+function tryExtractTerminalEffect(effectText: string): SessionRunResult | null {
+  let isError: boolean;
+  let prefixLen: number;
+  if (effectText.startsWith(DONE_EFFECT_PREFIX) && effectText.endsWith("}")) {
+    isError = false;
+    prefixLen = DONE_EFFECT_PREFIX.length;
+  } else if (effectText.startsWith(ERROR_EFFECT_PREFIX) && effectText.endsWith("}")) {
+    isError = true;
+    prefixLen = ERROR_EFFECT_PREFIX.length;
+  } else {
+    return null;
+  }
+
+  const payloadRaw = effectText.slice(prefixLen, -1);
+  try {
+    const payload = JSON.parse(payloadRaw) as Record<string, unknown>;
+    return { isError, payload, payloadRaw };
+  } catch {
+    return null;
+  }
 }
 
 export class LebopWasmHost {
@@ -95,6 +158,13 @@ export class LebopWasmHost {
 
   memoryBytes(): number {
     return this.exports.memory.buffer.byteLength;
+  }
+
+  hasRawFastPath(): { http: boolean; webhook: boolean } {
+    return {
+      http: typeof this.exports.lebop_session_step_http === "function",
+      webhook: typeof this.exports.lebop_ingest_webhook_raw === "function",
+    };
   }
 
   static async instantiate(
@@ -174,6 +244,41 @@ export class LebopWasmHost {
     event_header?: string;
     now_ms?: number;
   }): WebhookIngestResult {
+    const rawFn = this.exports.lebop_ingest_webhook_raw;
+    if (typeof rawFn === "function") {
+      if (this.poisoned) throw new WebAssembly.RuntimeError("lebop Wasm instance is poisoned");
+      const metaJson = JSON.stringify({
+        secret: req.secret,
+        signature: req.signature,
+        ...(req.delivery_id !== undefined ? { delivery_id: req.delivery_id } : {}),
+        ...(req.event_header !== undefined ? { event_header: req.event_header } : {}),
+        ...(req.now_ms !== undefined ? { now_ms: req.now_ms } : {}),
+      });
+      const metaSlice = this.writeBytes(encoder.encode(metaJson));
+      try {
+        const bodySlice = this.writeBytes(encoder.encode(req.raw_body));
+        try {
+          const packed = rawFn(metaSlice.ptr, metaSlice.len, bodySlice.ptr, bodySlice.len);
+          if (packed === 0n) throw new Error("lebop_ingest_webhook_raw returned null");
+          const out = unpackSlice(packed);
+          try {
+            return JSON.parse(this.readString(out)) as WebhookIngestResult;
+          } finally {
+            if (!this.poisoned) this.freeBytes(out);
+          }
+        } finally {
+          if (!this.poisoned) this.freeBytes(bodySlice);
+        }
+      } catch (err) {
+        if (err instanceof WebAssembly.RuntimeError) {
+          this.poisoned = true;
+        }
+        throw err;
+      } finally {
+        if (!this.poisoned) this.freeBytes(metaSlice);
+      }
+    }
+
     return this.callJsonExport<WebhookIngestResult>(
       JSON.stringify(req),
       (ptr, len) => this.exports.lebop_ingest_webhook(ptr, len),
@@ -185,6 +290,10 @@ export class LebopWasmHost {
     if (this.poisoned) throw new WebAssembly.RuntimeError("lebop Wasm instance is poisoned");
     const fetchFn = opts.fetchImpl ?? fetch;
     const sleepFn = opts.sleepImpl ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    const stepHttpFn =
+      typeof this.exports.lebop_session_step_http === "function"
+        ? this.exports.lebop_session_step_http
+        : null;
 
     const startPayload = JSON.stringify({
       op: opts.op,
@@ -211,22 +320,57 @@ export class LebopWasmHost {
     if (handle === 0) throw new Error("lebop_session_start failed");
 
     try {
-      let hostReply = "";
+      let nextInput: PendingStepInput = { kind: "json", text: "" };
       for (let guard = 0; guard < 64; guard++) {
-        const replySlice =
-          hostReply.length > 0 ? this.writeBytes(encoder.encode(hostReply)) : { ptr: 0, len: 0 };
         let effectText = "";
-        try {
-          const packed = this.exports.lebop_session_step(handle, replySlice.ptr, replySlice.len);
-          if (packed === 0n) throw new Error("lebop_session_step returned null");
-          // Effect slice lives in the Session's arena; read immediately (do NOT lebop_free).
-          effectText = this.readString(unpackSlice(packed));
-        } catch (err) {
-          if (err instanceof WebAssembly.RuntimeError) this.poisoned = true;
-          throw err;
-        } finally {
-          if (!this.poisoned) this.freeBytes(replySlice);
+        if (nextInput.kind === "raw_http" && stepHttpFn) {
+          const headersSlice =
+            nextInput.headersJson.length > 0
+              ? this.writeBytes(encoder.encode(nextInput.headersJson))
+              : { ptr: 0, len: 0 };
+          try {
+            const bodySlice = this.writeBytes(nextInput.bodyBytes);
+            try {
+              const packed = stepHttpFn(
+                handle,
+                nextInput.reqId,
+                nextInput.status,
+                headersSlice.ptr,
+                headersSlice.len,
+                bodySlice.ptr,
+                bodySlice.len,
+              );
+              if (packed === 0n) throw new Error("lebop_session_step_http returned null");
+              // Effect slice lives in the Session's arena; read immediately (do NOT lebop_free).
+              effectText = this.readString(unpackSlice(packed));
+            } finally {
+              if (!this.poisoned) this.freeBytes(bodySlice);
+            }
+          } catch (err) {
+            if (err instanceof WebAssembly.RuntimeError) this.poisoned = true;
+            throw err;
+          } finally {
+            if (!this.poisoned) this.freeBytes(headersSlice);
+          }
+        } else {
+          const hostReply = nextInput.kind === "json" ? nextInput.text : "";
+          const replySlice =
+            hostReply.length > 0 ? this.writeBytes(encoder.encode(hostReply)) : { ptr: 0, len: 0 };
+          try {
+            const packed = this.exports.lebop_session_step(handle, replySlice.ptr, replySlice.len);
+            if (packed === 0n) throw new Error("lebop_session_step returned null");
+            // Effect slice lives in the Session's arena; read immediately (do NOT lebop_free).
+            effectText = this.readString(unpackSlice(packed));
+          } catch (err) {
+            if (err instanceof WebAssembly.RuntimeError) this.poisoned = true;
+            throw err;
+          } finally {
+            if (!this.poisoned) this.freeBytes(replySlice);
+          }
         }
+
+        const fastTerminal = tryExtractTerminalEffect(effectText);
+        if (fastTerminal) return fastTerminal;
 
         const effect = JSON.parse(effectText) as SessionEffect;
         if (effect.kind === "done") return { isError: false, payload: effect.payload };
@@ -234,11 +378,55 @@ export class LebopWasmHost {
 
         if (effect.kind === "sleep") {
           await sleepFn(Math.max(1, Math.min(effect.duration_ms, 60_000)));
-          hostReply = "";
+          nextInput = { kind: "json", text: "" };
           continue;
         }
 
         if (effect.kind === "http_batch") {
+          // Single-request zero-escape fast path (covers ~99% of Linear GraphQL calls).
+          if (stepHttpFn && effect.requests.length === 1) {
+            const req = effect.requests[0]!;
+            try {
+              const headers = new Headers();
+              for (const h of req.headers) headers.set(h.name, h.value);
+              const res = await fetchFn(req.url, {
+                method: req.method,
+                headers,
+                body: req.body,
+              });
+              const capturedPairs: Array<[string, string]> = [];
+              res.headers.forEach((value, name) => {
+                if (isCapturedHeader(name)) {
+                  capturedPairs.push([name, value]);
+                }
+              });
+              const bodyBytes = new Uint8Array(await res.arrayBuffer());
+              nextInput = {
+                kind: "raw_http",
+                reqId: req.id,
+                status: res.status,
+                headersJson: capturedPairs.length > 0 ? JSON.stringify(capturedPairs) : "",
+                bodyBytes,
+              };
+            } catch (err) {
+              nextInput = {
+                kind: "json",
+                text: JSON.stringify({
+                  responses: [
+                    {
+                      id: req.id,
+                      status: 0,
+                      headers: [],
+                      body: "",
+                      network_error: err instanceof Error ? err.message : String(err),
+                    },
+                  ],
+                }),
+              };
+            }
+            continue;
+          }
+
           const responses = await Promise.all(
             effect.requests.map(async (req) => {
               try {
@@ -251,12 +439,7 @@ export class LebopWasmHost {
                 });
                 const captured: Array<{ name: string; value: string }> = [];
                 res.headers.forEach((value, name) => {
-                  if (
-                    name.startsWith("x-ratelimit-") ||
-                    name === "x-complexity" ||
-                    name === "retry-after" ||
-                    name === "content-type"
-                  ) {
+                  if (isCapturedHeader(name)) {
                     captured.push({ name, value });
                   }
                 });
@@ -273,7 +456,7 @@ export class LebopWasmHost {
               }
             }),
           );
-          hostReply = JSON.stringify({ responses });
+          nextInput = { kind: "json", text: JSON.stringify({ responses }) };
           continue;
         }
 

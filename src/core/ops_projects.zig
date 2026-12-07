@@ -224,8 +224,7 @@ pub noinline fn formatCreateIssue(
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
     try ow.kvVal("issue", iss.?);
     if (!actionable_next_only) {
         if (is_mcp) {
@@ -238,7 +237,7 @@ pub noinline fn formatCreateIssue(
         }
     }
     try telemetry.writeMetaJson(workspace, &jw);
-    try jw.endObject();
+    try json_util.EnvelopeBuilder.end(&jw);
     return .{ .is_error = false, .json = out.written() };
 }
 
@@ -253,6 +252,7 @@ pub noinline fn formatProjectsList(
     telemetry: rate_limit.RateLimitTelemetry,
     workspace: ?[]const u8,
 ) !struct { is_error: bool, json: []const u8 } {
+    std.debug.assert(team_label.len > 0);
     const conn = if (is_team_scoped) blk: {
         const tnodes = getPathArr(parsed, &.{ "data", "teams", "nodes" }) orelse &.{};
         if (tnodes.len == 0 or tnodes[0] != .object) {
@@ -268,8 +268,7 @@ pub noinline fn formatProjectsList(
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
     try ow.kvStr("team", team_label);
     try ow.kvUsize("count", nodes.len);
     try ow.kvInt("limit", limit_val);
@@ -300,7 +299,7 @@ pub noinline fn formatProjectsList(
         try ow.kvStrArr("next", if (is_mcp) &.{ "get_project", "list_issues", "fetch_linear_workspace" } else &.{ "project view <id>", "workspace fetch /projects/<id>" });
     }
     try telemetry.writeMetaJson(workspace, &jw);
-    try jw.endObject();
+    try json_util.EnvelopeBuilder.end(&jw);
     return .{ .is_error = false, .json = out.written() };
 }
 
@@ -329,8 +328,7 @@ pub noinline fn formatProjectGet(
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
     try jw.objectField("project");
     try jw.beginObject();
     try ow.kvStr("id", json_util.getStr(o, "id") orelse "");
@@ -372,7 +370,7 @@ pub noinline fn formatProjectGet(
         }
     }
     try telemetry.writeMetaJson(workspace, &jw);
-    try jw.endObject();
+    try json_util.EnvelopeBuilder.end(&jw);
     return .{ .is_error = false, .json = out.written() };
 }
 

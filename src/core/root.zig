@@ -16,14 +16,15 @@ pub const webhook = @import("webhook.zig");
 pub const ports = @import("ports.zig");
 pub const toon = @import("toon.zig");
 pub const ops = @import("ops.zig");
-pub const ops_parity_specs = @import("ops_parity_specs.zig");
-pub const ops_social = @import("ops_social.zig");
-pub const ops_projects = @import("ops_projects.zig");
-pub const ops_workspace = @import("ops_workspace.zig");
-pub const ops_domain = @import("ops_domain.zig");
 pub const session = @import("session.zig");
 pub const mcp_proto = @import("mcp_proto.zig");
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("ops_parity_specs.zig");
+    _ = @import("ops_social.zig");
+    _ = @import("ops_projects.zig");
+    _ = @import("ops_workspace.zig");
+    _ = @import("ops_domain.zig");
+    _ = @import("dst_test.zig");
 }

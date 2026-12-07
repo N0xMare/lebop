@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -9,6 +9,7 @@ import { LebopSqliteMirror } from "../src/sqlite_mirror.ts";
 const cfDir = resolve(import.meta.dir, "..");
 const rootDir = resolve(cfDir, "..");
 const binPath = resolve(rootDir, "zig-out/bin/lebop");
+const envWasmSrc = process.env.LEBOP_WASM_PATH ? resolve(process.env.LEBOP_WASM_PATH) : null;
 const optWasmSrc = resolve(rootDir, "zig-out/wasm/lebop.opt.wasm");
 const rawWasmSrc = resolve(rootDir, "zig-out/wasm/lebop.wasm");
 const wasmDestDir = resolve(cfDir, "wasm");
@@ -16,6 +17,10 @@ const wasmDest = resolve(wasmDestDir, "lebop.wasm");
 
 function assert(cond, msg) {
   if (!cond) throw new Error(`workerd E2E assertion failed: ${msg}`);
+}
+
+function sha256(text) {
+  return createHash("sha256").update(text).digest("hex");
 }
 
 // 0. Fast SQLite unit assertions for LebopSqliteMirror (indexed getIssue, consumeSelfEcho, kv_cache, single-query stats)
@@ -80,12 +85,27 @@ function assert(cond, msg) {
       st.pending_reviews === 0,
     `stats() shape mismatch: ${JSON.stringify(st)}`,
   );
+
+  // Lease TTL clamping & persistent rate-limit read/write round-trip
+  const maxLease = mirror.claimLease("LEB-MAX", "h1", 999_999_999_999, 1_000);
+  const minLease = mirror.claimLease("LEB-MIN", "h1", -5, 1_000);
+  assert(maxLease.expires_at === 1_000 + 3_600_000, "max lease TTL should clamp to 3_600_000");
+  assert(minLease.expires_at === 1_000 + 1_000, "min lease TTL should clamp to 1_000");
+  mirror.recordRateLimit("acme", { requests_remaining: 1, requests_reset_ms: 9_000 }, 5_000);
+  const rlRec = mirror.getRateLimit("acme");
+  assert(
+    rlRec?.state?.requests_remaining === 1 && rlRec.updated_at === 5_000,
+    `getRateLimit mismatch: ${JSON.stringify(rlRec)}`,
+  );
   db.close();
 }
 
 // 1. Copy compiled WASM into cloudflare/wasm/lebop.wasm for Wrangler bundling.
 mkdirSync(wasmDestDir, { recursive: true });
-copyFileSync(existsSync(optWasmSrc) ? optWasmSrc : rawWasmSrc, wasmDest);
+const wasmSource = envWasmSrc ?? (existsSync(optWasmSrc) ? optWasmSrc : rawWasmSrc);
+if (wasmSource !== wasmDest) {
+  copyFileSync(wasmSource, wasmDest);
+}
 
 // 2. Write ephemeral gitignored .dev.vars with sandbox Linear token + local random test secrets.
 const envLocal = loadDotEnv(resolve(rootDir, ".env.local"));
@@ -195,7 +215,9 @@ async function mcpCall(payload, extraHeaders = {}) {
 try {
   const health = await waitForHealth();
   assert(
-    health.ok === true && health.service === "lebop-workspace-do",
+    health.ok === true &&
+      health.service === "lebop-workspace-do" &&
+      health.wasm_instantiations === 0,
     `unexpected health: ${JSON.stringify(health)}`,
   );
 
@@ -251,11 +273,13 @@ try {
   });
   assert(okHookResp.status === 200, `expected 200 on valid webhook, got ${okHookResp.status}`);
   const okHookJson = await okHookResp.json();
+  const expectedLongDescHash = sha256(longDesc);
   assert(
     okHookJson.ok === true &&
       okHookJson.verified === true &&
       okHookJson.identifier === "LEB-9999" &&
-      !okHookJson.suppressed_echo,
+      !okHookJson.suppressed_echo &&
+      okHookJson.issue_shell?.metadata?._server?.description_hash === expectedLongDescHash,
     `unexpected webhook result: ${JSON.stringify(okHookJson)}`,
   );
 
@@ -282,17 +306,50 @@ try {
   );
   assert(hook2.status === 200 && hook2.json.verified === true, "second webhook failed");
 
+  // Populate a third mirrored issue with underscore + digit team key (`ENG_2-77`) to verify Zig/TS identifier parity
+  const hookEng2 = await sendSignedWebhook(
+    {
+      action: "update",
+      type: "Issue",
+      webhookTimestamp: Date.now(),
+      actor: { id: "human-1" },
+      data: {
+        id: "77777777-7777-4777-8777-777777777779",
+        identifier: "ENG_2-77",
+        title: "Underscore/Digit Team Key Mirror Issue",
+        description: "Matches graphql.zig isSafeIssueIdentifier",
+        priority: 2,
+        state: { id: "st-1", name: "Todo", type: "unstarted" },
+        updatedAt: new Date().toISOString(),
+        team: { key: "ENG_2" },
+      },
+    },
+    "Issue",
+    "deliv-workerd-eng2",
+  );
+  assert(hookEng2.status === 200 && hookEng2.json.verified === true, "ENG_2-77 webhook failed");
+
   // C. Verify hot DO SQLite mirror reads (<5ms, zero Linear network call!):
-  //    - standard lookup, case-insensitive lookup (`leb-9999`), fields projection, max_bytes cap,
-  //      full_content override, batched `identifiers[]`, and `workspace.fetch /issues/leb-9999`!
+  //    - standard lookup (verifying canonical description_hash), case-insensitive lookup (`leb-9999`),
+  //      fields projection, max_bytes cap, full_content override, batched `identifiers[]`,
+  //      and `workspace.fetch /issues/leb-9999` + `/issues/ENG_2-77`!
   const tMirror0 = performance.now();
   const mirrorResp = await rpcCall("issues.get", { identifier: "LEB-9999" });
   const mirrorMs = Number((performance.now() - tMirror0).toFixed(2));
   assert(mirrorResp.status === 200, `mirror read failed: ${mirrorResp.status}`);
   assert(
     mirrorResp.json.source === "do_sqlite_mirror" &&
-      mirrorResp.json.issue?.metadata?.identifier === "LEB-9999",
-    `expected do_sqlite_mirror hit, got ${JSON.stringify(mirrorResp.json)}`,
+      mirrorResp.json.issue?.metadata?.identifier === "LEB-9999" &&
+      mirrorResp.json.issue?.metadata?._server?.description_hash === expectedLongDescHash,
+    `expected do_sqlite_mirror hit with canonical description_hash, got ${JSON.stringify(mirrorResp.json)}`,
+  );
+
+  const eng2FetchResp = await rpcCall("workspace.fetch", { path: "/issues/ENG_2-77" });
+  assert(
+    eng2FetchResp.status === 200 &&
+      eng2FetchResp.json.source === "do_sqlite_mirror" &&
+      eng2FetchResp.json.identifier === "ENG_2-77",
+    `workspace.fetch /issues/ENG_2-77 should hit mirror: ${JSON.stringify(eng2FetchResp.json)}`,
   );
 
   // C1. Case-insensitive indexed lookup (`leb-9999` -> `LEB-9999`)
@@ -470,16 +527,22 @@ try {
     `expected fresh:true on teams.list to bypass metadata cache, got ${JSON.stringify(mcpTeamsFresh.json)}`,
   );
 
-  // D2. Metadata TTL cache webhook invalidation (`list_projects` -> cache hit -> Project webhook -> live miss!)
-  const proj1 = await rpcCall("projects.list", { team });
+  // D2. Metadata TTL cache + manifest-derived alias resolution + webhook invalidation
+  //     (`list_projects` -> `projects.list` cache hit -> Project webhook -> live miss + `get_viewer` alias!)
+  const proj1 = await rpcCall("list_projects", { team });
   assert(
     proj1.status === 200 && proj1.json.source !== "do_sqlite_cache",
-    `1st projects.list failed: ${JSON.stringify(proj1.json)}`,
+    `1st list_projects failed: ${JSON.stringify(proj1.json)}`,
   );
   const proj2 = await rpcCall("projects.list", { team });
   assert(
     proj2.status === 200 && proj2.json.source === "do_sqlite_cache",
-    `2nd projects.list expected cache hit, got ${JSON.stringify(proj2.json)}`,
+    `projects.list expected manifest-alias cache hit after list_projects, got ${JSON.stringify(proj2.json)}`,
+  );
+  const viewerAlias = await rpcCall("get_viewer", {});
+  assert(
+    viewerAlias.status === 200 && viewerAlias.json.ok === true && viewerAlias.json.viewer?.id,
+    `get_viewer manifest alias failed: ${JSON.stringify(viewerAlias.json)}`,
   );
   const projWebhook = await sendSignedWebhook(
     {
@@ -627,16 +690,101 @@ try {
     `compact remote stdio MCP proxy mismatch: ${compactRemoteMcp.stdout}`,
   );
 
-  // G. Single-query DO stats() shape verification
+  // G. TigerStyle HTTP boundary hardening (malformed JSON -> 400, oversized MCP batch -> -32600,
+  //    oversized >4 MiB payload -> 413, lease TTL clamping [1_000, 3_600_000])
+  const badRpcResp = await fetch(`${baseUrl}/rpc`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${localRemoteToken}` },
+    body: "{malformed-json",
+  });
+  const badRpcJson = await badRpcResp.json();
+  assert(
+    badRpcResp.status === 400 && badRpcJson.error?.code === "validation_error",
+    `expected 400 validation_error on malformed /rpc JSON, got ${badRpcResp.status} ${JSON.stringify(badRpcJson)}`,
+  );
+
+  const badLeaseResp = await fetch(`${baseUrl}/leases`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${localRemoteToken}` },
+    body: "{malformed-json",
+  });
+  const badLeaseJson = await badLeaseResp.json();
+  assert(
+    badLeaseResp.status === 400 && badLeaseJson.error?.code === "validation_error",
+    `expected 400 validation_error on malformed /leases JSON, got ${badLeaseResp.status} ${JSON.stringify(badLeaseJson)}`,
+  );
+
+  const oversizedBatch = await mcpCall(
+    Array.from({ length: 21 }, (_, idx) => ({ jsonrpc: "2.0", id: idx + 1, method: "ping" })),
+  );
+  assert(
+    oversizedBatch.status === 400 && oversizedBatch.json.error?.code === -32600,
+    `expected 400 -32600 on 21-item MCP batch, got ${oversizedBatch.status} ${JSON.stringify(oversizedBatch.json)}`,
+  );
+
+  const hugeBodyResp = await fetch(`${baseUrl}/rpc`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${localRemoteToken}` },
+    body: "x".repeat(4 * 1024 * 1024 + 128),
+  });
+  assert(
+    hugeBodyResp.status === 413,
+    `expected 413 on >4 MiB /rpc body, got ${hugeBodyResp.status}`,
+  );
+
+  const tLease0 = Date.now();
+  const leaseMaxResp = await fetch(`${baseUrl}/leases`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${localRemoteToken}` },
+    body: JSON.stringify({ entity_id: "LEASE-MAX", holder_id: "h1", ttl_ms: 999999999999 }),
+  });
+  const leaseMaxJson = await leaseMaxResp.json();
+  const maxDelta = (leaseMaxJson.lease?.expires_at ?? 0) - tLease0;
+  assert(
+    leaseMaxResp.status === 200 &&
+      leaseMaxJson.lease?.acquired === true &&
+      maxDelta >= 3_590_000 &&
+      maxDelta <= 3_605_000,
+    `expected max lease TTL clamped to 3_600_000, got delta=${maxDelta} ${JSON.stringify(leaseMaxJson)}`,
+  );
+
+  const tLease1 = Date.now();
+  const leaseMinResp = await fetch(`${baseUrl}/leases`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${localRemoteToken}` },
+    body: JSON.stringify({ entity_id: "LEASE-MIN", holder_id: "h1", ttl_ms: -5 }),
+  });
+  const leaseMinJson = await leaseMinResp.json();
+  const minDelta = (leaseMinJson.lease?.expires_at ?? 0) - tLease1;
+  assert(
+    leaseMinResp.status === 200 &&
+      leaseMinJson.lease?.acquired === true &&
+      minDelta >= 500 &&
+      minDelta <= 5_000,
+    `expected min lease TTL clamped to 1_000, got delta=${minDelta} ${JSON.stringify(leaseMinJson)}`,
+  );
+
+  const badTtlResp = await fetch(`${baseUrl}/leases`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${localRemoteToken}` },
+    body: JSON.stringify({ entity_id: "LEASE-BAD", holder_id: "h1", ttl_ms: "forever" }),
+  });
+  assert(
+    badTtlResp.status === 400,
+    `expected 400 on non-number ttl_ms, got ${badTtlResp.status}`,
+  );
+
+  // H. Single-query DO stats() shape + single cold-start Wasm instantiation verification
   const finalHealth = await (await fetch(`${baseUrl}/health`)).json();
   assert(
-    typeof finalHealth.stats?.entities === "number" &&
-      finalHealth.stats.entities >= 2 &&
+    finalHealth.wasm_instantiations === 1 &&
+      typeof finalHealth.stats?.entities === "number" &&
+      finalHealth.stats.entities >= 3 &&
       typeof finalHealth.stats?.active_leases === "number" &&
       typeof finalHealth.stats?.events === "number" &&
-      finalHealth.stats.events >= 3 &&
+      finalHealth.stats.events >= 4 &&
       typeof finalHealth.stats?.pending_reviews === "number",
-    `unexpected finalHealth.stats shape: ${JSON.stringify(finalHealth.stats)}`,
+    `unexpected finalHealth shape or wasm_instantiations (${finalHealth.wasm_instantiations}): ${JSON.stringify(finalHealth)}`,
   );
 
   console.log(
@@ -644,14 +792,19 @@ try {
       {
         ok: true,
         workerd_do_healthy: true,
+        wasm_instantiations: finalHealth.wasm_instantiations,
         webhook_hmac_verified: true,
+        canonical_issue_shell_verified: true,
         do_sqlite_mirror_read_ms: mirrorMs,
         case_insensitive_mirror_verified: true,
         mirror_fields_and_max_bytes_verified: true,
         mirror_batch_and_workspace_fetch_verified: true,
         fresh_bypass_verified: true,
         metadata_cache_and_webhook_invalidation_verified: true,
+        manifest_alias_resolution_verified: true,
         parallel_readonly_batch_verified: true,
+        boundary_hardening_verified: true,
+        lease_ttl_clamping_verified: true,
         workerd_live_mcp_teams: teamsPayload1.teams.length,
         read_only_policy_enforced: true,
         native_cli_remote_roundtrip_passed: true,

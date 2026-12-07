@@ -568,7 +568,7 @@ const BASE_OPS = [_]OpSpec{
         .id = .lint_text,
         .op_name = "lint.text",
         .domain = "lint",
-        .cli_command = "lint",
+        .cli_command = "lint --text",
         .mcp_tool = "lint_text",
         .title = "Lint markdown for Linear renderer quirks",
         .description = "Checks Linear renderer quirks (L001/L002/L003/L005/L006) and optionally applies fixpoint safe rewrites.",
@@ -927,6 +927,39 @@ const BASE_OPS = [_]OpSpec{
 
 pub const ALL_OPS = BASE_OPS ++ @import("ops_parity_specs.zig").PARITY_OPS;
 
+comptime {
+    @setEvalBranchQuota(500_000);
+    std.debug.assert(ALL_OPS.len <= std.math.maxInt(u8));
+    const op_count = @typeInfo(OpId).@"enum".field_names.len;
+    std.debug.assert(ALL_OPS.len == op_count);
+
+    var seen_id: [op_count]bool = @splat(false);
+    for (ALL_OPS, 0..) |op, i| {
+        const slot = @backingInt(op.id);
+        std.debug.assert(!seen_id[slot]);
+        seen_id[slot] = true;
+
+        std.debug.assert(op.op_name.len > 0);
+        std.debug.assert(op.cli_command.len > 0);
+        if (op.id != .notifications_list) {
+            std.debug.assert(op.mcp_tool.len > 0);
+        }
+
+        for (ALL_OPS[0..i]) |prev| {
+            std.debug.assert(!std.mem.eql(u8, prev.op_name, op.op_name));
+            std.debug.assert(!std.mem.eql(u8, prev.cli_command, op.cli_command));
+            if (op.mcp_tool.len > 0) {
+                std.debug.assert(!std.mem.eql(u8, prev.mcp_tool, op.mcp_tool));
+                std.debug.assert(!std.mem.eql(u8, prev.op_name, op.mcp_tool));
+            }
+            if (prev.mcp_tool.len > 0) {
+                std.debug.assert(!std.mem.eql(u8, prev.mcp_tool, op.op_name));
+            }
+        }
+    }
+    for (seen_id) |present| std.debug.assert(present);
+}
+
 const OP_INDEX_MAP = blk: {
     @setEvalBranchQuota(50_000);
     var count: usize = 3;
@@ -934,26 +967,28 @@ const OP_INDEX_MAP = blk: {
         count += 1;
         if (op.mcp_tool.len > 0 and !std.mem.eql(u8, op.mcp_tool, op.op_name)) count += 1;
     }
-    var kvs: [count]struct { []const u8, usize } = undefined;
+    var kvs: [count]struct { []const u8, u8 } = undefined;
     var n: usize = 0;
-    var viewer_idx: usize = 0;
-    var rel_idx: usize = 0;
-    var plan_idx: usize = 0;
+    var viewer_idx: u8 = 0;
+    var rel_idx: u8 = 0;
+    var plan_idx: u8 = 0;
     for (ALL_OPS, 0..) |op, idx| {
-        kvs[n] = .{ op.op_name, idx };
+        const idx_u8: u8 = @intCast(idx);
+        kvs[n] = .{ op.op_name, idx_u8 };
         n += 1;
         if (op.mcp_tool.len > 0 and !std.mem.eql(u8, op.mcp_tool, op.op_name)) {
-            kvs[n] = .{ op.mcp_tool, idx };
+            kvs[n] = .{ op.mcp_tool, idx_u8 };
             n += 1;
         }
-        if (op.id == .users_viewer) viewer_idx = idx;
-        if (op.id == .relations_create) rel_idx = idx;
-        if (op.id == .plan_validate) plan_idx = idx;
+        if (op.id == .users_viewer) viewer_idx = idx_u8;
+        if (op.id == .relations_create) rel_idx = idx_u8;
+        if (op.id == .plan_validate) plan_idx = idx_u8;
     }
     kvs[n] = .{ "get_viewer", viewer_idx };
     kvs[n + 1] = .{ "create_relation", rel_idx };
     kvs[n + 2] = .{ "validate_plan", plan_idx };
-    break :blk std.StaticStringMap(usize).initComptime(kvs);
+    std.debug.assert(n + 3 == count);
+    break :blk std.StaticStringMap(u8).initComptime(kvs);
 };
 
 pub fn findByOpOrTool(name: []const u8) ?*const OpSpec {
@@ -1156,14 +1191,15 @@ pub fn validateArgs(
                     try pushFieldIssue(arena, &issues, f.name, "invalid_type", "Expected integer");
                     continue;
                 };
+                var num_buf: [24]u8 = undefined;
                 if (f.bounds.minVal()) |mn| {
                     if (n < mn) {
-                        try pushFieldIssue(arena, &issues, f.name, "too_small", try std.fmt.allocPrint(arena, "Number must be >= {d}", .{mn}));
+                        try pushFieldIssue(arena, &issues, f.name, "too_small", try json_util.concatSlices(arena, &.{ "Number must be >= ", json_util.fmtIntBuf(&num_buf, mn) }));
                     }
                 }
                 if (f.bounds.maxVal()) |mx| {
                     if (n > mx) {
-                        try pushFieldIssue(arena, &issues, f.name, "too_big", try std.fmt.allocPrint(arena, "Number must be <= {d}", .{mx}));
+                        try pushFieldIssue(arena, &issues, f.name, "too_big", try json_util.concatSlices(arena, &.{ "Number must be <= ", json_util.fmtIntBuf(&num_buf, mx) }));
                     }
                 }
             },

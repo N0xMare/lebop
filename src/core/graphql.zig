@@ -81,6 +81,7 @@ pub fn buildRequestBody(
     query: []const u8,
     variables_raw_json: ?[]const u8,
 ) ![]u8 {
+    std.debug.assert(query.len > 0);
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     var jw: std.json.Stringify = .{ .writer = &out.writer };
@@ -124,7 +125,8 @@ pub fn classifyHttpStatus(allocator: std.mem.Allocator, status: u16) !?GraphqlEr
         };
     }
     if (status >= 500) {
-        const msg = try std.fmt.allocPrint(allocator, "Linear API transient HTTP {d}", .{status});
+        var num_buf: [24]u8 = undefined;
+        const msg = try json_util.concatSlices(allocator, &.{ "Linear API transient HTTP ", json_util.fmtUintBuf(&num_buf, status) });
         return .{
             .err = errors.make(.network_error, msg, "check your connection and retry"),
             .retry_class = .transient,
@@ -141,14 +143,16 @@ pub fn classifyParsedBody(
 ) !?GraphqlErrorInfo {
     if (parsed_val != .object) {
         if (status >= 400) {
-            const msg = try std.fmt.allocPrint(allocator, "Linear API returned HTTP {d}", .{status});
+            var num_buf: [24]u8 = undefined;
+            const msg = try json_util.concatSlices(allocator, &.{ "Linear API returned HTTP ", json_util.fmtUintBuf(&num_buf, status) });
             return .{ .err = errors.make(.validation_error, msg, null), .retry_class = .none };
         }
         return null;
     }
     const errs_val = parsed_val.object.get("errors") orelse {
         if (status >= 400) {
-            const msg = try std.fmt.allocPrint(allocator, "Linear API returned HTTP {d}", .{status});
+            var num_buf: [24]u8 = undefined;
+            const msg = try json_util.concatSlices(allocator, &.{ "Linear API returned HTTP ", json_util.fmtUintBuf(&num_buf, status) });
             return .{ .err = errors.make(.validation_error, msg, null), .retry_class = .none };
         }
         return null;
@@ -204,7 +208,8 @@ pub fn classifyResponseError(
     if (try classifyHttpStatus(allocator, status)) |info| return info;
     var parsed = json_util.parseValue(allocator, body) catch {
         if (status >= 400) {
-            const msg = try std.fmt.allocPrint(allocator, "Linear API returned HTTP {d} with non-JSON body", .{status});
+            var num_buf: [24]u8 = undefined;
+            const msg = try json_util.concatSlices(allocator, &.{ "Linear API returned HTTP ", json_util.fmtUintBuf(&num_buf, status), " with non-JSON body" });
             return .{ .err = errors.make(.network_error, msg, null), .retry_class = .none };
         }
         return null;

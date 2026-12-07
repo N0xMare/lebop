@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 // @ts-ignore Wrangler CompiledWasm module (see wrangler.jsonc rules)
 import lebopWasmModule from "../wasm/lebop.wasm";
 import {
+  type EntityUpsertRow,
   type LeaseResult,
   LebopSqliteMirror,
   type MirrorEventRow,
@@ -55,6 +56,7 @@ export interface LebopRuntime {
     defaultProfile?: "compact" | "core" | "full",
   ): Promise<{ status: number; body: string }>;
   stats(): { entities: number; active_leases: number; events: number; pending_reviews: number };
+  wasmInstantiations?(): number;
 }
 
 // --- Module-scope singletons & caches (shared across all DOs in the isolate) ---
@@ -62,16 +64,27 @@ export interface LebopRuntime {
 const DEFAULT_CONTENT_MAX_BYTES = 65_536;
 const METADATA_CACHE_TTL_MS = 300_000;
 const RATE_LIMIT_WRITE_INTERVAL_MS = 30_000;
-const SAFE_ISSUE_IDENT_RE = /^[A-Za-z][A-Za-z0-9]*-\d+$/;
+const MAX_RATE_LIMIT_DELAY_MS = 60_000;
+const DEFAULT_429_COOLDOWN_MS = 5_000;
+const MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB
+const MAX_MCP_BATCH = 20;
+const MAX_MCP_BATCH_CONCURRENCY = 4;
+const SAFE_ISSUE_IDENT_RE = /^[A-Za-z0-9_]+-\d+$/;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 const MAX_WASM_MEMORY_BYTES = 32 * 1024 * 1024;
 
+interface OpRegistry {
+  toolToOp: Map<string, string>;
+  readOnlyOps: Set<string>;
+  localOnlyOps: Set<string>;
+}
+
 const manifestCache = new Map<string, Record<string, unknown>>();
 let cachedServerVersion: string | null = null;
-let readOnlyToolSet: Set<string> | null = null;
+let cachedOpRegistry: OpRegistry | null = null;
 
 let cachedWsSecretsRaw: string | null = null;
 let cachedWsSecretsMap: Record<string, WorkspaceCredentialEntry> | null = null;
@@ -82,73 +95,111 @@ let cachedExpectedAuthDigest: Promise<Uint8Array> | null = null;
 function createHostManager(): {
   getHost: () => Promise<LebopWasmHost>;
   resetHost: () => void;
+  getInstantiationCount: () => number;
 } {
   let hostPromise: Promise<LebopWasmHost> | null = null;
+  let instantiationCount = 0;
   const resetHost = () => {
     hostPromise = null;
   };
   const getHost = async (): Promise<LebopWasmHost> => {
-    if (hostPromise) {
+    while (hostPromise) {
+      const prev = hostPromise;
       try {
-        const existing = await hostPromise;
+        const existing = await prev;
         if (!existing.isPoisoned() && existing.memoryBytes() <= MAX_WASM_MEMORY_BYTES) {
           return existing;
         }
       } catch {
-        // Re-instantiate below.
+        // Re-instantiate below if this promise is still current.
       }
-      hostPromise = null;
+      if (hostPromise === prev) {
+        hostPromise = null;
+      }
     }
-    hostPromise = LebopWasmHost.instantiate(lebopWasmModule).catch((err) => {
-      hostPromise = null;
+    instantiationCount += 1;
+    const created = LebopWasmHost.instantiate(lebopWasmModule).catch((err) => {
+      if (hostPromise === created) {
+        hostPromise = null;
+      }
       throw err;
     });
-    return hostPromise;
+    hostPromise = created;
+    return created;
   };
-  return { getHost, resetHost };
+  return { getHost, resetHost, getInstantiationCount: () => instantiationCount };
 }
 
 async function loadCachedManifest(
   profile: "compact" | "core" | "full",
-  getHost?: () => Promise<LebopWasmHost>,
+  getHost: () => Promise<LebopWasmHost>,
 ): Promise<Record<string, unknown>> {
   let cached = manifestCache.get(profile);
   if (!cached) {
-    const host = getHost ? await getHost() : await LebopWasmHost.instantiate(lebopWasmModule);
+    const host = await getHost();
     cached = host.manifest(profile);
     manifestCache.set(profile, cached);
   }
   return cached;
 }
 
-async function getServerVersion(): Promise<string> {
+async function getServerVersion(getHost: () => Promise<LebopWasmHost>): Promise<string> {
   if (cachedServerVersion) return cachedServerVersion;
-  const manifest = await loadCachedManifest("compact");
+  for (const existing of manifestCache.values()) {
+    if (typeof existing.version === "string" && existing.version.length > 0) {
+      cachedServerVersion = existing.version;
+      return cachedServerVersion;
+    }
+  }
+  const manifest = await loadCachedManifest("compact", getHost);
   cachedServerVersion =
     typeof manifest.version === "string" && manifest.version.length > 0
       ? manifest.version
-      : "0.2.0";
+      : "0.2.1";
   return cachedServerVersion;
 }
 
-async function getReadOnlyToolSet(): Promise<Set<string>> {
-  if (readOnlyToolSet) return readOnlyToolSet;
-  const full = await loadCachedManifest("full");
-  const tools = Array.isArray(full.tools) ? full.tools : [];
-  const set = new Set<string>();
-  for (const t of tools) {
-    const rec = t as { name?: string; annotations?: { readOnlyHint?: boolean } };
-    if (
-      rec.name &&
-      rec.name !== "lebop_call" &&
-      rec.name !== "meta.call" &&
-      rec.annotations?.readOnlyHint === true
-    ) {
-      set.add(rec.name);
+async function getOpRegistry(getHost: () => Promise<LebopWasmHost>): Promise<OpRegistry> {
+  if (cachedOpRegistry) return cachedOpRegistry;
+  const full = await loadCachedManifest("full", getHost);
+  const toolToOp = new Map<string, string>();
+  const rawAliases = full.op_aliases;
+  if (rawAliases && typeof rawAliases === "object" && !Array.isArray(rawAliases)) {
+    for (const [alias, canonical] of Object.entries(rawAliases as Record<string, unknown>)) {
+      if (typeof canonical === "string" && canonical.length > 0) {
+        toolToOp.set(alias, canonical);
+      }
     }
   }
-  readOnlyToolSet = set;
-  return set;
+
+  const readOnlyOps = new Set<string>(["meta.catalog", "meta.schema"]);
+  const localOnlyOps = new Set<string>(["meta.catalog", "meta.schema"]);
+  const tools = Array.isArray(full.tools) ? full.tools : [];
+  for (const t of tools) {
+    const rec = t as {
+      name?: string;
+      annotations?: { readOnlyHint?: boolean; openWorldHint?: boolean };
+    };
+    if (!rec.name) continue;
+    const canonical = toolToOp.get(rec.name) ?? rec.name;
+    if (
+      canonical !== "meta.call" &&
+      rec.name !== "lebop_call" &&
+      rec.annotations?.readOnlyHint === true
+    ) {
+      readOnlyOps.add(canonical);
+    }
+    if (rec.annotations?.openWorldHint === false) {
+      localOnlyOps.add(canonical);
+    }
+  }
+
+  cachedOpRegistry = { toolToOp, readOnlyOps, localOnlyOps };
+  return cachedOpRegistry;
+}
+
+function resolveCanonicalOp(name: string, toolToOp: Map<string, string>): string {
+  return toolToOp.get(name) ?? name;
 }
 
 function parseWorkspaceSecrets(raw: string): Record<string, WorkspaceCredentialEntry> | null {
@@ -190,51 +241,30 @@ async function timingSafeVerifyBearer(authHeader: string, token: string): Promis
   return diff === 0;
 }
 
-// --- Domain metadata cache & invalidation maps ---
+// --- Domain metadata cache & invalidation maps (strictly keyed by canonical Zig `op_name`) ---
 
-const CACHEABLE_METADATA_OPS: Record<string, { canonical: string; tag: string }> = {
-  "teams.list": { canonical: "teams.list", tag: "teams" },
-  list_teams: { canonical: "teams.list", tag: "teams" },
-  "teams.get": { canonical: "teams.get", tag: "teams" },
-  get_team: { canonical: "teams.get", tag: "teams" },
-  "teams.workflow_states": { canonical: "teams.workflow_states", tag: "workflow_states" },
-  "workflow_states.list": { canonical: "teams.workflow_states", tag: "workflow_states" },
-  list_workflow_states: { canonical: "teams.workflow_states", tag: "workflow_states" },
-  "projects.list": { canonical: "projects.list", tag: "projects" },
-  list_projects: { canonical: "projects.list", tag: "projects" },
-  "projects.get": { canonical: "projects.get", tag: "projects" },
-  get_project: { canonical: "projects.get", tag: "projects" },
-  "labels.list": { canonical: "labels.list", tag: "labels" },
-  list_labels: { canonical: "labels.list", tag: "labels" },
-  "documents.get": { canonical: "documents.get", tag: "documents" },
-  get_document: { canonical: "documents.get", tag: "documents" },
+const CACHEABLE_METADATA_OPS: Record<string, string> = {
+  "teams.list": "teams",
+  "teams.get": "teams",
+  "teams.workflow_states": "workflow_states",
+  "projects.list": "projects",
+  "projects.get": "projects",
+  "labels.list": "labels",
+  "documents.get": "documents",
 };
 
 const MUTATION_CACHE_INVALIDATIONS: Record<string, string[]> = {
   "projects.create": ["projects", "teams"],
-  create_project: ["projects", "teams"],
   "projects.update": ["projects", "teams"],
-  update_project: ["projects", "teams"],
   "projects.delete": ["projects", "teams"],
-  soft_delete_project: ["projects", "teams"],
-  delete_project: ["projects", "teams"],
   "labels.create": ["labels", "teams"],
-  create_label: ["labels", "teams"],
   "labels.update": ["labels", "teams"],
-  update_label: ["labels", "teams"],
   "labels.delete": ["labels", "teams"],
-  delete_label: ["labels", "teams"],
   "documents.create": ["documents"],
-  create_document: ["documents"],
   "documents.update": ["documents"],
-  update_document: ["documents"],
   "documents.delete": ["documents"],
-  soft_delete_document: ["documents"],
-  delete_document: ["documents"],
   "publish.apply": ["projects", "labels", "documents", "workflow_states", "teams"],
-  publish_linear_changes: ["projects", "labels", "documents", "workflow_states", "teams"],
   "plan.apply": ["projects", "labels", "documents", "teams"],
-  plan_apply: ["projects", "labels", "documents", "teams"],
 };
 
 const WEBHOOK_CACHE_INVALIDATIONS: Record<string, string[]> = {
@@ -254,22 +284,36 @@ function errorPayload(code: string, message: string, hint?: string): Record<stri
   };
 }
 
-function upsertMirrorIssue(
-  mirror: LebopSqliteMirror,
+function isSafeIssueIdentifier(s: string): boolean {
+  return s.length > 0 && s.length <= 64 && SAFE_ISSUE_IDENT_RE.test(s);
+}
+
+function toMirrorIssueRow(
   issueObj: Record<string, unknown> | undefined,
-): void {
+): EntityUpsertRow | null {
   const srv = (issueObj?.metadata as { _server?: Record<string, unknown> } | undefined)?._server;
-  if (!srv || typeof srv.id !== "string" || srv.id.length === 0) return;
+  if (!srv || typeof srv.id !== "string" || srv.id.length === 0) return null;
   const ident = typeof srv.identifier === "string" ? srv.identifier : null;
   const teamKey = ident?.includes("-") ? ident.split("-")[0] : null;
-  mirror.upsertEntity({
+  return {
     kind: "issue",
     id: srv.id,
     identifier: ident,
     team_key: teamKey,
     updated_at: typeof srv.updated_at === "string" ? srv.updated_at : null,
     json_payload: JSON.stringify(issueObj),
-  });
+  };
+}
+
+function upsertMirrorIssue(
+  mirror: LebopSqliteMirror,
+  issueObj: Record<string, unknown> | undefined,
+  nowMs?: number,
+): void {
+  const row = toMirrorIssueRow(issueObj);
+  if (!row) return;
+  if (nowMs !== undefined) row.nowMs = nowMs;
+  mirror.upsertEntity(row);
 }
 
 function isResponseTruncated(payload: Record<string, unknown>): boolean {
@@ -443,7 +487,7 @@ function normalizeIssueFetchPath(rawPath: string): string | null {
   }
   if (!s) return null;
   if (!s.startsWith("/")) {
-    if (UUID_RE.test(s) || SAFE_ISSUE_IDENT_RE.test(s)) {
+    if (UUID_RE.test(s) || isSafeIssueIdentifier(s)) {
       return UUID_RE.test(s) ? s : s.toUpperCase();
     }
     s = `/${s}`;
@@ -453,7 +497,7 @@ function normalizeIssueFetchPath(rawPath: string): string | null {
   const candidate = trimmed.slice("/issues/".length);
   if (!candidate || candidate.includes("/")) return null;
   if (UUID_RE.test(candidate)) return candidate;
-  if (SAFE_ISSUE_IDENT_RE.test(candidate)) return candidate.toUpperCase();
+  if (isSafeIssueIdentifier(candidate)) return candidate.toUpperCase();
   return null;
 }
 
@@ -480,11 +524,203 @@ function stableArgsKey(args: Record<string, unknown>): string {
   return JSON.stringify(filtered);
 }
 
-function extractRateLimitRemaining(meta: unknown): number | null {
-  if (!meta || typeof meta !== "object") return null;
-  const rl = (meta as { rate_limit?: { requests?: { remaining?: unknown } } }).rate_limit;
-  const rem = rl?.requests?.remaining;
-  return typeof rem === "number" ? rem : null;
+// --- Cross-request DO rate-limit governor helpers (persisted in `lebop_rate_limits`) ---
+
+interface WorkspaceRateLimitState {
+  requests_remaining: number | null;
+  requests_reset_ms: number | null;
+  complexity_remaining: number | null;
+  complexity_reset_ms: number | null;
+  cooldown_until_ms: number;
+  writtenAt: number;
+  lastWrittenRemaining: number | null;
+  lastWrittenCooldownUntil: number;
+}
+
+function readFiniteNumber(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+function parseGovernorState(
+  raw: Record<string, unknown> | null,
+  updatedAt: number,
+): WorkspaceRateLimitState {
+  if (!raw) {
+    return {
+      requests_remaining: null,
+      requests_reset_ms: null,
+      complexity_remaining: null,
+      complexity_reset_ms: null,
+      cooldown_until_ms: 0,
+      writtenAt: 0,
+      lastWrittenRemaining: null,
+      lastWrittenCooldownUntil: 0,
+    };
+  }
+  const rl = (
+    raw.rate_limit && typeof raw.rate_limit === "object" ? raw.rate_limit : null
+  ) as Record<string, unknown> | null;
+  const reqWin = (rl?.requests && typeof rl.requests === "object" ? rl.requests : null) as Record<
+    string,
+    unknown
+  > | null;
+  const cmpWin = (
+    rl?.complexity && typeof rl.complexity === "object" ? rl.complexity : null
+  ) as Record<string, unknown> | null;
+
+  const requestsRemaining =
+    readFiniteNumber(raw.requests_remaining) ?? readFiniteNumber(reqWin?.remaining);
+  const requestsResetMs =
+    readFiniteNumber(raw.requests_reset_ms) ?? readFiniteNumber(reqWin?.reset_epoch_ms);
+  const complexityRemaining =
+    readFiniteNumber(raw.complexity_remaining) ?? readFiniteNumber(cmpWin?.remaining);
+  const complexityResetMs =
+    readFiniteNumber(raw.complexity_reset_ms) ?? readFiniteNumber(cmpWin?.reset_epoch_ms);
+  const cooldownUntilMs = Math.max(0, readFiniteNumber(raw.cooldown_until_ms) ?? 0);
+
+  return {
+    requests_remaining: requestsRemaining,
+    requests_reset_ms: requestsResetMs,
+    complexity_remaining: complexityRemaining,
+    complexity_reset_ms: complexityResetMs,
+    cooldown_until_ms: cooldownUntilMs,
+    writtenAt: updatedAt,
+    lastWrittenRemaining: requestsRemaining,
+    lastWrittenCooldownUntil: cooldownUntilMs,
+  };
+}
+
+function updateGovernorFromMeta(gov: WorkspaceRateLimitState, meta: unknown): void {
+  if (!meta || typeof meta !== "object") return;
+  const rl = (meta as { rate_limit?: Record<string, unknown> }).rate_limit;
+  if (!rl || typeof rl !== "object") return;
+
+  const reqWin = rl.requests as Record<string, unknown> | undefined;
+  if (reqWin && typeof reqWin === "object") {
+    const rem = readFiniteNumber(reqWin.remaining);
+    const rst = readFiniteNumber(reqWin.reset_epoch_ms);
+    if (rem !== null) gov.requests_remaining = rem;
+    if (rst !== null) gov.requests_reset_ms = rst;
+  }
+  const cmpWin = rl.complexity as Record<string, unknown> | undefined;
+  if (cmpWin && typeof cmpWin === "object") {
+    const rem = readFiniteNumber(cmpWin.remaining);
+    const rst = readFiniteNumber(cmpWin.reset_epoch_ms);
+    if (rem !== null) gov.complexity_remaining = rem;
+    if (rst !== null) gov.complexity_reset_ms = rst;
+  }
+}
+
+function computePreFlightDelayMs(gov: WorkspaceRateLimitState, nowMs: number): number {
+  let waitMs = 0;
+  if (gov.cooldown_until_ms > nowMs) {
+    waitMs = Math.max(waitMs, Math.min(gov.cooldown_until_ms - nowMs, MAX_RATE_LIMIT_DELAY_MS));
+  }
+  if (
+    gov.requests_remaining !== null &&
+    gov.requests_remaining <= 1 &&
+    gov.requests_reset_ms !== null &&
+    gov.requests_reset_ms > nowMs
+  ) {
+    const diff = gov.requests_reset_ms - nowMs;
+    if (diff <= MAX_RATE_LIMIT_DELAY_MS) {
+      waitMs = Math.max(waitMs, diff);
+    }
+  }
+  if (
+    gov.complexity_remaining !== null &&
+    gov.complexity_remaining <= 1 &&
+    gov.complexity_reset_ms !== null &&
+    gov.complexity_reset_ms > nowMs
+  ) {
+    const diff = gov.complexity_reset_ms - nowMs;
+    if (diff <= MAX_RATE_LIMIT_DELAY_MS) {
+      waitMs = Math.max(waitMs, diff);
+    }
+  }
+  return Math.max(0, Math.min(Math.floor(waitMs), MAX_RATE_LIMIT_DELAY_MS));
+}
+
+function serializeGovernorState(
+  gov: WorkspaceRateLimitState,
+  meta?: unknown,
+): Record<string, unknown> {
+  const base =
+    meta && typeof meta === "object" && !Array.isArray(meta)
+      ? { ...(meta as Record<string, unknown>) }
+      : {};
+  return {
+    ...base,
+    requests_remaining: gov.requests_remaining,
+    requests_reset_ms: gov.requests_reset_ms,
+    complexity_remaining: gov.complexity_remaining,
+    complexity_reset_ms: gov.complexity_reset_ms,
+    cooldown_until_ms: gov.cooldown_until_ms,
+  };
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = nextIndex++;
+      if (idx >= items.length) return;
+      results[idx] = await fn(items[idx]!, idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+async function readBoundedText(
+  request: Request,
+  maxBytes = MAX_REQUEST_BODY_BYTES,
+): Promise<{ ok: true; text: string } | { ok: false; status: 413 }> {
+  const clHeader = request.headers.get("Content-Length");
+  if (clHeader !== null) {
+    const cl = Number(clHeader);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      return { ok: false, status: 413 };
+    }
+  }
+  if (!request.body) {
+    return { ok: true, text: "" };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, status: 413 };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (chunks.length === 0) return { ok: true, text: "" };
+  if (chunks.length === 1) {
+    return { ok: true, text: textDecoder.decode(chunks[0]) };
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: textDecoder.decode(merged) };
 }
 
 /**
@@ -495,12 +731,25 @@ function extractRateLimitRemaining(meta: unknown): number | null {
 export function createLebopRuntime(
   sql: SqlStorageLike,
   env: LebopEnv,
-  opts: { workspaceSlug?: string; tablePrefix?: string; mirror?: LebopSqliteMirror } = {},
+  opts: {
+    workspaceSlug?: string;
+    tablePrefix?: string;
+    mirror?: LebopSqliteMirror;
+    transactionSync?: <T>(fn: () => T) => T;
+    fetchImpl?: typeof fetch;
+    sleepImpl?: (ms: number) => Promise<void>;
+    nowImpl?: () => number;
+  } = {},
 ): LebopRuntime {
   const mirror = opts.mirror ?? new LebopSqliteMirror(sql, opts.tablePrefix ?? "lebop_");
-  const { getHost, resetHost } = createHostManager();
+  const { getHost, resetHost, getInstantiationCount } = createHostManager();
   let workspace = opts.workspaceSlug ?? env.LEBOP_DEFAULT_WORKSPACE ?? "default";
-  const rateLimitWriteState = new Map<string, { writtenAt: number; remaining: number | null }>();
+  const rateLimitGovernors = new Map<string, WorkspaceRateLimitState>();
+  const nowImpl = opts.nowImpl ?? (() => Date.now());
+  const sleepImpl =
+    opts.sleepImpl ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const runInTransaction = <T>(fn: () => T): T =>
+    opts.transactionSync ? opts.transactionSync(fn) : fn();
 
   const resolveCreds = (ws: string): { apiKey: string; webhookSecret: string } => {
     if (env.LINEAR_WORKSPACE_SECRETS_JSON) {
@@ -519,30 +768,68 @@ export function createLebopRuntime(
     };
   };
 
-  const maybeRecordRateLimit = (ws: string, meta: unknown): void => {
-    if (!meta) return;
-    const now = Date.now();
-    const remaining = extractRateLimitRemaining(meta);
-    const prev = rateLimitWriteState.get(ws);
+  const getGovernorState = (ws: string): WorkspaceRateLimitState => {
+    let gov = rateLimitGovernors.get(ws);
+    if (!gov) {
+      const persisted = mirror.getRateLimit(ws);
+      gov = parseGovernorState(persisted?.state ?? null, persisted?.updated_at ?? 0);
+      rateLimitGovernors.set(ws, gov);
+    }
+    return gov;
+  };
+
+  const persistRateLimit = (
+    ws: string,
+    gov: WorkspaceRateLimitState,
+    meta: unknown,
+    now: number,
+    force = false,
+  ): void => {
+    const remaining = gov.requests_remaining;
     const shouldWrite =
-      !prev ||
-      now - prev.writtenAt >= RATE_LIMIT_WRITE_INTERVAL_MS ||
-      (remaining !== null && remaining < 100) ||
-      (remaining !== null && prev.remaining !== null && Math.abs(prev.remaining - remaining) >= 50);
+      force ||
+      gov.writtenAt === 0 ||
+      now - gov.writtenAt >= RATE_LIMIT_WRITE_INTERVAL_MS ||
+      (remaining !== null && remaining <= 100) ||
+      (gov.complexity_remaining !== null && gov.complexity_remaining <= 100) ||
+      gov.cooldown_until_ms !== gov.lastWrittenCooldownUntil ||
+      (remaining !== null &&
+        gov.lastWrittenRemaining !== null &&
+        Math.abs(gov.lastWrittenRemaining - remaining) >= 50);
     if (!shouldWrite) return;
-    rateLimitWriteState.set(ws, { writtenAt: now, remaining });
-    mirror.recordRateLimit(ws, meta, now);
+    gov.writtenAt = now;
+    gov.lastWrittenRemaining = remaining;
+    gov.lastWrittenCooldownUntil = gov.cooldown_until_ms;
+    mirror.recordRateLimit(ws, serializeGovernorState(gov, meta), now);
+  };
+
+  const recordCooldown = (ws: string, delayMs: number, now: number): void => {
+    const bounded = Math.max(0, Math.min(Math.floor(delayMs), MAX_RATE_LIMIT_DELAY_MS));
+    if (bounded <= 0) return;
+    const gov = getGovernorState(ws);
+    const until = now + bounded;
+    if (until > gov.cooldown_until_ms) {
+      gov.cooldown_until_ms = until;
+      persistRateLimit(ws, gov, undefined, now, true);
+    }
   };
 
   const enforceAllowlist = (
     op: string,
     args: Record<string, unknown>,
+    toolToOp: Map<string, string>,
     policy?: CallerPolicy,
   ): SessionRunResult | null => {
     if (!policy?.allowed_ops || policy.allowed_ops.length === 0) return null;
+    const canonicalOuter = resolveCanonicalOp(op, toolToOp);
     const effectiveOp =
-      (op === "lebop_call" || op === "meta.call") && typeof args.op === "string" ? args.op : op;
-    if (!policy.allowed_ops.includes(effectiveOp)) {
+      canonicalOuter === "meta.call" && typeof args.op === "string" ? args.op : op;
+    const canonicalEffective = resolveCanonicalOp(effectiveOp, toolToOp);
+    const allowed = policy.allowed_ops.some(
+      (entry) =>
+        entry === effectiveOp || resolveCanonicalOp(entry, toolToOp) === canonicalEffective,
+    );
+    if (!allowed) {
       return {
         isError: true,
         payload: errorPayload(
@@ -559,29 +846,44 @@ export function createLebopRuntime(
       if (workspaceSlug) workspace = workspaceSlug;
     },
 
+    wasmInstantiations() {
+      return getInstantiationCount();
+    },
+
     async listTools(profile = "core", policy) {
       const manifest = await loadCachedManifest(profile, getHost);
       if (!policy?.read_only && !policy?.allowed_ops) return manifest;
+      const opReg = policy.allowed_ops ? await getOpRegistry(getHost) : null;
       const tools = Array.isArray(manifest.tools) ? manifest.tools : [];
       const filtered = tools.filter((t) => {
         const rec = t as { name?: string; annotations?: { readOnlyHint?: boolean } };
         if (policy.read_only && rec.annotations?.readOnlyHint !== true) return false;
-        if (policy.allowed_ops && rec.name && !policy.allowed_ops.includes(rec.name)) return false;
+        if (policy.allowed_ops && rec.name) {
+          const canonical = opReg ? resolveCanonicalOp(rec.name, opReg.toolToOp) : rec.name;
+          const ok = policy.allowed_ops.some(
+            (entry) =>
+              entry === rec.name ||
+              (opReg ? resolveCanonicalOp(entry, opReg.toolToOp) === canonical : false),
+          );
+          if (!ok) return false;
+        }
         return true;
       });
       return { ...manifest, tools: filtered };
     },
 
     async invoke(rawOp, rawArgs = {}, policy) {
-      const blocked = enforceAllowlist(rawOp, rawArgs, policy);
+      const opRegistry = await getOpRegistry(getHost);
+      const blocked = enforceAllowlist(rawOp, rawArgs, opRegistry.toolToOp, policy);
       if (blocked) return blocked;
 
       // Unwrap valid `lebop_call` / `meta.call` calls so `--profile compact` gets full DO SQLite mirror,
       // metadata TTL caching, `publish.review`/`publish.apply` persistence, UUID pre-resolution,
       // mirror invalidation, and self-echo fingerprinting parity.
       let op = rawOp;
+      let canonicalOp = resolveCanonicalOp(rawOp, opRegistry.toolToOp);
       let args: Record<string, unknown> = rawArgs;
-      if (rawOp === "lebop_call" || rawOp === "meta.call") {
+      if (canonicalOp === "meta.call") {
         const outerKeysValid = Object.keys(rawArgs).every(
           (k) => k === "op" || k === "arguments" || k === "workspace",
         );
@@ -590,15 +892,19 @@ export function createLebopRuntime(
         const innerArgsValid =
           innerArgs === undefined ||
           (innerArgs !== null && typeof innerArgs === "object" && !Array.isArray(innerArgs));
+        const innerCanonical =
+          typeof innerOp === "string" && innerOp.length > 0
+            ? resolveCanonicalOp(innerOp, opRegistry.toolToOp)
+            : "";
         if (
           outerKeysValid &&
           typeof innerOp === "string" &&
           innerOp.length > 0 &&
-          innerOp !== "meta.call" &&
-          innerOp !== "lebop_call" &&
+          innerCanonical !== "meta.call" &&
           innerArgsValid
         ) {
           op = innerOp;
+          canonicalOp = innerCanonical;
           args = {
             ...(typeof rawArgs.workspace === "string" && rawArgs.workspace.length > 0
               ? { workspace: rawArgs.workspace }
@@ -621,7 +927,7 @@ export function createLebopRuntime(
       if (
         !fresh &&
         sameWorkspace &&
-        (op === "issues.get" || op === "get_issue") &&
+        canonicalOp === "issues.get" &&
         !args.include_comments &&
         !args.include_relations
       ) {
@@ -662,7 +968,8 @@ export function createLebopRuntime(
         } else if (
           args.identifier === undefined &&
           Array.isArray(args.identifiers) &&
-          args.identifiers.length > 0
+          args.identifiers.length > 0 &&
+          args.identifiers.length <= 50
         ) {
           const reqIds = args.identifiers.filter(
             (id): id is string => typeof id === "string" && id.length > 0,
@@ -691,11 +998,11 @@ export function createLebopRuntime(
         }
       }
 
-      // 2. Hot DO SQLite mirror path for `workspace.fetch` / `fetch_linear_workspace` on `/issues/<id>` or bare `TEAM-NN`.
+      // 2. Hot DO SQLite mirror path for `workspace.fetch` on `/issues/<id>` or bare `TEAM-NN`.
       if (
         !fresh &&
         sameWorkspace &&
-        (op === "workspace.fetch" || op === "fetch_linear_workspace") &&
+        canonicalOp === "workspace.fetch" &&
         typeof args.path === "string"
       ) {
         const issueId = normalizeIssueFetchPath(args.path);
@@ -732,13 +1039,13 @@ export function createLebopRuntime(
         }
       }
 
-      // 3. Slow-changing metadata TTL cache (5 min) keyed by `${effectiveWs}:${canonical}:${stableArgsKey}`.
-      const metaCacheSpec = CACHEABLE_METADATA_OPS[op];
-      const metaCacheKey = metaCacheSpec
-        ? `${effectiveWs}:${metaCacheSpec.canonical}:${stableArgsKey(args)}`
+      // 3. Slow-changing metadata TTL cache (5 min) keyed by `${effectiveWs}:${canonicalOp}:${stableArgsKey}`.
+      const metaCacheTag = CACHEABLE_METADATA_OPS[canonicalOp];
+      const metaCacheKey = metaCacheTag
+        ? `${effectiveWs}:${canonicalOp}:${stableArgsKey(args)}`
         : null;
       if (metaCacheKey && !fresh) {
-        const cachedPayload = mirror.getCache(metaCacheKey);
+        const cachedPayload = mirror.getCache(metaCacheKey, nowImpl());
         if (cachedPayload) {
           return {
             isError: false,
@@ -755,23 +1062,18 @@ export function createLebopRuntime(
       // Strip DO-only `fresh` flag on ops whose Zig schema does not declare `fresh` (strict key validation).
       if (
         typeof effectiveArgs.fresh === "boolean" &&
-        (metaCacheSpec !== undefined ||
-          op === "workspace.fetch" ||
-          op === "fetch_linear_workspace")
+        (metaCacheTag !== undefined || canonicalOp === "workspace.fetch")
       ) {
         delete effectiveArgs.fresh;
       }
 
       // Auto-hydrate `cache.status` from hot DO SQLite mirror when caller omits `cached_issues`.
-      if (
-        (op === "cache.status" || op === "cache_status") &&
-        effectiveArgs.cached_issues === undefined
-      ) {
+      if (canonicalOp === "cache.status" && effectiveArgs.cached_issues === undefined) {
         effectiveArgs.cached_issues = mirror.listMirrorSnapshots();
       }
 
       // Auto-hydrate `publish.apply` changes from DO SQLite `lebop_reviews` when caller passes `review_id` only.
-      if (!policy?.read_only && (op === "publish.apply" || op === "publish_linear_changes")) {
+      if (!policy?.read_only && canonicalOp === "publish.apply") {
         const rid = typeof effectiveArgs.review_id === "string" ? effectiveArgs.review_id : "";
         if (rid) {
           const saved = mirror.getReview(rid);
@@ -795,18 +1097,13 @@ export function createLebopRuntime(
 
       // DO-side identifier -> UUID pre-resolution (skips Stage 1 RESOLVE_ISSUE_ID_QUERY -> 1 RTT instead of 2!).
       if (sameWorkspace) {
-        if (
-          op === "comments.add" ||
-          op === "add_comment" ||
-          op === "attachments.link_url" ||
-          op === "link_url_to_issue"
-        ) {
+        if (canonicalOp === "comments.add" || canonicalOp === "attachments.link_url") {
           const ident = effectiveArgs.identifier;
           if (typeof ident === "string" && ident.length > 0 && !UUID_RE.test(ident)) {
             const uuid = mirror.resolveIssueUuid(ident);
             if (uuid) effectiveArgs.identifier = uuid;
           }
-        } else if (op === "issues.bulk_update" || op === "bulk_update_issues") {
+        } else if (canonicalOp === "issues.bulk_update") {
           if (Array.isArray(effectiveArgs.identifiers)) {
             effectiveArgs.identifiers = effectiveArgs.identifiers.map((item) => {
               if (typeof item === "string" && item.length > 0 && !UUID_RE.test(item)) {
@@ -815,7 +1112,7 @@ export function createLebopRuntime(
               return item;
             });
           }
-        } else if (op === "relations.create" || op === "add_relation") {
+        } else if (canonicalOp === "relations.create") {
           for (const key of ["identifier", "target", "issue_id", "related_issue_id"] as const) {
             const val = effectiveArgs[key];
             if (typeof val === "string" && val.length > 0 && !UUID_RE.test(val)) {
@@ -826,8 +1123,23 @@ export function createLebopRuntime(
         }
       }
 
+      // 4. Cross-request DO rate governor pre-flight pacing (hydrated from `lebop_rate_limits`).
+      if (!opRegistry.localOnlyOps.has(canonicalOp)) {
+        const gov = getGovernorState(effectiveWs);
+        const preDelay = computePreFlightDelayMs(gov, nowImpl());
+        if (preDelay > 0) {
+          await sleepImpl(preDelay);
+        }
+      }
+
       const host = await getHost();
       const creds = resolveCreds(effectiveWs);
+      const sessionSleepImpl = async (ms: number): Promise<void> => {
+        const bounded = Math.max(1, Math.min(Math.floor(ms), MAX_RATE_LIMIT_DELAY_MS));
+        recordCooldown(effectiveWs, bounded, nowImpl());
+        await sleepImpl(bounded);
+      };
+
       let res: SessionRunResult;
       try {
         res = await host.runSession({
@@ -837,39 +1149,58 @@ export function createLebopRuntime(
           workspace: effectiveWs,
           surface: policy?.surface ?? "rpc",
           read_only: policy?.read_only ?? false,
+          fetchImpl: opts.fetchImpl,
+          sleepImpl: sessionSleepImpl,
         });
       } catch (err) {
         if (host.isPoisoned()) resetHost();
         throw err;
       }
 
-      // Record throttled rate-limit telemetry, write-through mirror/metadata caches, reviews, and self-echo fingerprints.
-      if (!res.isError) {
+      // Record rate-limit telemetry / cooldowns, write-through mirror/metadata caches, reviews, and self-echo fingerprints.
+      if (res.isError) {
+        const errCode = (res.payload.error as { code?: unknown } | undefined)?.code;
+        if (errCode === "rate_limit_error" || errCode === "rate_limited") {
+          recordCooldown(effectiveWs, DEFAULT_429_COOLDOWN_MS, nowImpl());
+        }
+      } else {
+        const now = nowImpl();
         const meta = (res.payload._meta as { linear_api?: unknown } | undefined)?.linear_api;
-        if (meta) maybeRecordRateLimit(effectiveWs, meta);
-
-        if (metaCacheSpec && metaCacheKey) {
-          mirror.setCache(metaCacheKey, metaCacheSpec.tag, res.payload, METADATA_CACHE_TTL_MS);
+        if (meta) {
+          const gov = getGovernorState(effectiveWs);
+          updateGovernorFromMeta(gov, meta);
+          persistRateLimit(effectiveWs, gov, meta, now);
         }
 
-        if (op === "issues.get" || op === "get_issue") {
+        if (metaCacheTag && metaCacheKey) {
+          mirror.setCache(metaCacheKey, metaCacheTag, res.payload, METADATA_CACHE_TTL_MS, now);
+        }
+
+        if (canonicalOp === "issues.get") {
           if (sameWorkspace && !isResponseTruncated(res.payload)) {
-            upsertMirrorIssue(mirror, res.payload.issue as Record<string, unknown> | undefined);
+            upsertMirrorIssue(mirror, res.payload.issue as Record<string, unknown> | undefined, now);
             if (Array.isArray(res.payload.issues)) {
+              const rows: EntityUpsertRow[] = [];
               for (const raw of res.payload.issues) {
-                upsertMirrorIssue(mirror, raw as Record<string, unknown> | undefined);
+                const row = toMirrorIssueRow(raw as Record<string, unknown> | undefined);
+                if (row) rows.push(row);
+              }
+              if (rows.length > 0) {
+                runInTransaction(() => {
+                  mirror.upsertEntities(rows, now);
+                });
               }
             }
           }
-        } else if (op === "workspace.fetch" || op === "fetch_linear_workspace") {
+        } else if (canonicalOp === "workspace.fetch") {
           if (
             sameWorkspace &&
             res.payload.kind === "issue" &&
             !isResponseTruncated(res.payload)
           ) {
-            upsertMirrorIssue(mirror, res.payload.issue as Record<string, unknown> | undefined);
+            upsertMirrorIssue(mirror, res.payload.issue as Record<string, unknown> | undefined, now);
           }
-        } else if (op === "pull.issues" || op === "pull_issues") {
+        } else if (canonicalOp === "pull.issues") {
           if (
             sameWorkspace &&
             args.full_content !== false &&
@@ -877,22 +1208,29 @@ export function createLebopRuntime(
             !isResponseTruncated(res.payload)
           ) {
             const issuesArr = Array.isArray(res.payload.issues) ? res.payload.issues : [];
+            const rows: EntityUpsertRow[] = [];
             for (const raw of issuesArr) {
               const rec = raw as Record<string, unknown> | undefined;
               if (rec && !isCachedIssueTruncated(rec)) {
-                upsertMirrorIssue(mirror, rec);
+                const row = toMirrorIssueRow(rec);
+                if (row) rows.push(row);
               }
             }
+            if (rows.length > 0) {
+              runInTransaction(() => {
+                mirror.upsertEntities(rows, now);
+              });
+            }
           }
-        } else if (op === "issues.update" || op === "update_issue") {
+        } else if (canonicalOp === "issues.update") {
           const issueObj = res.payload.issue as Record<string, unknown> | undefined;
           if (issueObj && typeof issueObj.id === "string") {
             mirror.removeEntity("issue", issueObj.id);
             const updatedAt = typeof issueObj.updatedAt === "string" ? issueObj.updatedAt : "";
             const fp = await sha256Hex(`issue|update|${issueObj.id}|${updatedAt}`);
-            mirror.recordMutationFingerprint(issueObj.id, fp);
+            mirror.recordMutationFingerprint(issueObj.id, fp, 120_000, now);
           }
-        } else if (op === "issues.bulk_update" || op === "bulk_update_issues") {
+        } else if (canonicalOp === "issues.bulk_update") {
           const issuesArr = Array.isArray(res.payload.issues) ? res.payload.issues : [];
           for (const raw of issuesArr) {
             const rec = raw as { id?: unknown };
@@ -908,23 +1246,28 @@ export function createLebopRuntime(
               }
             }
           }
-        } else if (op === "issues.create" || op === "create_issue") {
+        } else if (canonicalOp === "issues.create") {
           const issueObj = res.payload.issue as Record<string, unknown> | undefined;
           if (issueObj && typeof issueObj.id === "string") {
             const updatedAt = typeof issueObj.updatedAt === "string" ? issueObj.updatedAt : "";
             const fpExact = await sha256Hex(`issue|create|${issueObj.id}|${updatedAt}`);
             const fpId = await sha256Hex(`issue|create|${issueObj.id}`);
-            mirror.recordMutationFingerprint(issueObj.id, fpExact);
-            mirror.recordMutationFingerprint(issueObj.id, fpId, 30_000);
+            mirror.recordMutationFingerprint(issueObj.id, fpExact, 120_000, now);
+            mirror.recordMutationFingerprint(issueObj.id, fpId, 30_000, now);
           }
-        } else if (op === "issues.archive" || op === "archive_issue") {
+        } else if (canonicalOp === "issues.archive") {
           const id = typeof res.payload.id === "string" ? res.payload.id : "";
           if (id) {
             mirror.removeEntity("issue", id);
-            mirror.recordMutationFingerprint(id, await sha256Hex(`issue|remove|${id}`), 30_000);
-            mirror.recordMutationFingerprint(id, await sha256Hex(`issue|archive|${id}`), 30_000);
+            mirror.recordMutationFingerprint(id, await sha256Hex(`issue|remove|${id}`), 30_000, now);
+            mirror.recordMutationFingerprint(
+              id,
+              await sha256Hex(`issue|archive|${id}`),
+              30_000,
+              now,
+            );
           }
-        } else if (op === "comments.add" || op === "add_comment") {
+        } else if (canonicalOp === "comments.add") {
           const commentObj = res.payload.comment as Record<string, unknown> | undefined;
           if (commentObj && typeof commentObj.id === "string") {
             const updatedAt =
@@ -936,23 +1279,26 @@ export function createLebopRuntime(
             mirror.recordMutationFingerprint(
               commentObj.id,
               await sha256Hex(`comment|create|${commentObj.id}|${updatedAt}`),
+              120_000,
+              now,
             );
             mirror.recordMutationFingerprint(
               commentObj.id,
               await sha256Hex(`comment|create|${commentObj.id}`),
               30_000,
+              now,
             );
           }
-        } else if (op === "publish.review" || op === "review_linear_changes") {
+        } else if (canonicalOp === "publish.review") {
           const rid = typeof res.payload.review_id === "string" ? res.payload.review_id : "";
           const chash =
             typeof res.payload.content_hash === "string" ? res.payload.content_hash : "";
           if (rid && chash && res.payload.changes !== undefined) {
-            mirror.saveReview(rid, chash, JSON.stringify(res.payload.changes));
+            mirror.saveReview(rid, chash, JSON.stringify(res.payload.changes), now);
           }
-        } else if (op === "publish.apply" || op === "publish_linear_changes") {
+        } else if (canonicalOp === "publish.apply") {
           const rid = typeof res.payload.review_id === "string" ? res.payload.review_id : "";
-          if (rid) mirror.markReviewApplied(rid);
+          if (rid) mirror.markReviewApplied(rid, now);
           const resultsArr = Array.isArray(res.payload.results) ? res.payload.results : [];
           for (const item of resultsArr) {
             const rec = item as { identifier?: unknown };
@@ -963,10 +1309,10 @@ export function createLebopRuntime(
         }
 
         // Invalidate affected metadata cache tags on local mutations (and clear cache on raw GraphQL mutations).
-        if ((op === "raw.graphql" || op === "raw_graphql") && args.allow_mutation === true) {
+        if (canonicalOp === "raw.graphql" && args.allow_mutation === true) {
           mirror.clearCache();
         } else {
-          const tagsToInvalidate = MUTATION_CACHE_INVALIDATIONS[op];
+          const tagsToInvalidate = MUTATION_CACHE_INVALIDATIONS[canonicalOp];
           if (tagsToInvalidate) {
             for (const tag of tagsToInvalidate) mirror.invalidateCacheTag(tag);
           }
@@ -977,7 +1323,7 @@ export function createLebopRuntime(
     },
 
     claimLease(entityId, holderId, ttlMs) {
-      return mirror.claimLease(entityId, holderId, ttlMs);
+      return mirror.claimLease(entityId, holderId, ttlMs, nowImpl());
     },
 
     releaseLease(entityId, holderId) {
@@ -995,6 +1341,7 @@ export function createLebopRuntime(
       const signature = headers.get("Linear-Signature") ?? "";
       const deliveryId = headers.get("Linear-Delivery") ?? undefined;
       const eventHeader = headers.get("Linear-Event") ?? undefined;
+      const now = nowImpl();
 
       const host = await getHost();
       let parsed: WebhookIngestResult;
@@ -1005,7 +1352,7 @@ export function createLebopRuntime(
           raw_body: rawBody,
           delivery_id: deliveryId,
           event_header: eventHeader,
-          now_ms: Date.now(),
+          now_ms: now,
         });
       } catch (err) {
         if (host.isPoisoned()) resetHost();
@@ -1015,13 +1362,13 @@ export function createLebopRuntime(
       if (!parsed.ok || !parsed.verified) return parsed;
 
       // Self-echo suppression for agent-authored mutations (exact timestamp match + unique create/archive fallback).
-      if (parsed.fingerprint && mirror.consumeSelfEcho(parsed.fingerprint)) {
+      if (parsed.fingerprint && mirror.consumeSelfEcho(parsed.fingerprint, now)) {
         return { ...parsed, suppressed_echo: true };
       }
       if (parsed.kind && parsed.entity_id) {
         if (parsed.action === "create" || parsed.action === "remove") {
           const fallbackFp = await sha256Hex(`${parsed.kind}|${parsed.action}|${parsed.entity_id}`);
-          if (mirror.consumeSelfEcho(fallbackFp)) {
+          if (mirror.consumeSelfEcho(fallbackFp, now)) {
             return { ...parsed, suppressed_echo: true };
           }
         } else if (
@@ -1031,7 +1378,7 @@ export function createLebopRuntime(
           (parsed.data as Record<string, unknown>).archivedAt
         ) {
           const archiveFp = await sha256Hex(`issue|archive|${parsed.entity_id}`);
-          if (mirror.consumeSelfEcho(archiveFp)) {
+          if (mirror.consumeSelfEcho(archiveFp, now)) {
             mirror.removeEntity("issue", parsed.entity_id);
             return { ...parsed, suppressed_echo: true };
           }
@@ -1044,16 +1391,20 @@ export function createLebopRuntime(
           if (parsed.kind === "issue" && dataRec.archivedAt) {
             mirror.removeEntity("issue", parsed.entity_id);
           } else {
+            // Consume canonical `issue_shell` emitted directly by Zig `webhook.zig` (single source of truth).
             const normalizedPayload =
-              parsed.kind === "issue" ? normalizeWebhookIssueShell(dataRec) : dataRec;
-            mirror.upsertEntity({
-              kind: parsed.kind,
-              id: parsed.entity_id,
-              identifier: parsed.identifier ?? null,
-              team_key: parsed.team_key ?? null,
-              updated_at: parsed.updated_at ?? null,
-              json_payload: JSON.stringify(normalizedPayload),
-            });
+              parsed.kind === "issue" ? (parsed.issue_shell ?? null) : dataRec;
+            if (normalizedPayload) {
+              mirror.upsertEntity({
+                kind: parsed.kind,
+                id: parsed.entity_id,
+                identifier: parsed.identifier ?? null,
+                team_key: parsed.team_key ?? null,
+                updated_at: parsed.updated_at ?? null,
+                json_payload: JSON.stringify(normalizedPayload),
+                nowMs: now,
+              });
+            }
           }
         } else if (parsed.mirror_action === "remove") {
           mirror.removeEntity(parsed.kind, parsed.entity_id);
@@ -1074,6 +1425,7 @@ export function createLebopRuntime(
           parsed.entity_id ?? null,
           parsed.identifier ?? null,
           parsed,
+          now,
         );
       }
 
@@ -1110,7 +1462,7 @@ export function createLebopRuntime(
           const supported = ["2024-11-05", "2025-03-26", "2025-06-18"];
           const reqProto = params.protocolVersion ?? "2025-03-26";
           const protocolVersion = supported.includes(reqProto) ? reqProto : "2025-03-26";
-          const serverVersion = await getServerVersion();
+          const serverVersion = await getServerVersion(getHost);
           return {
             jsonrpc: "2.0",
             id,
@@ -1138,11 +1490,13 @@ export function createLebopRuntime(
             ...policy,
             surface: "mcp",
           });
+          // Zero-reparse passthrough when `payloadRaw` was emitted directly by Wasm without local rewrite.
+          const text = res.payloadRaw ?? JSON.stringify(res.payload);
           return {
             jsonrpc: "2.0",
             id,
             result: {
-              content: [{ type: "text", text: JSON.stringify(res.payload) }],
+              content: [{ type: "text", text }],
               ...(res.isError ? { isError: true } : {}),
             },
           };
@@ -1151,6 +1505,30 @@ export function createLebopRuntime(
       };
 
       if (Array.isArray(parsed)) {
+        if (parsed.length === 0) {
+          return {
+            status: 400,
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32600, message: "Invalid Request: empty batch" },
+            }),
+          };
+        }
+        if (parsed.length > MAX_MCP_BATCH) {
+          return {
+            status: 400,
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: null,
+              error: {
+                code: -32600,
+                message: `Invalid Request: batch size ${parsed.length} exceeds limit of ${MAX_MCP_BATCH}`,
+              },
+            }),
+          };
+        }
+
         const validItems = parsed.filter(
           (item): item is Record<string, unknown> =>
             Boolean(item) && typeof item === "object" && !Array.isArray(item),
@@ -1172,12 +1550,13 @@ export function createLebopRuntime(
             }
           }
           if (canParallelize && needsToolLookup) {
-            const roTools = await getReadOnlyToolSet();
+            const opReg = await getOpRegistry(getHost);
             for (const item of validItems) {
               const hasId = Object.hasOwn(item, "id") && item.id !== undefined;
               if (!hasId || String(item.method ?? "") !== "tools/call") continue;
               const name = String((item.params as { name?: unknown } | undefined)?.name ?? "");
-              if (!roTools.has(name)) {
+              const canonical = resolveCanonicalOp(name, opReg.toolToOp);
+              if (!opReg.readOnlyOps.has(canonical)) {
                 canParallelize = false;
                 break;
               }
@@ -1187,7 +1566,11 @@ export function createLebopRuntime(
 
         let replies: Record<string, unknown>[];
         if (canParallelize) {
-          const rawReplies = await Promise.all(validItems.map(dispatchOne));
+          const rawReplies = await mapWithConcurrency(
+            validItems,
+            MAX_MCP_BATCH_CONCURRENCY,
+            dispatchOne,
+          );
           replies = rawReplies.filter((r): r is Record<string, unknown> => r !== null);
         } else {
           replies = [];
@@ -1218,7 +1601,7 @@ export function createLebopRuntime(
     },
 
     stats() {
-      return mirror.stats();
+      return mirror.stats(nowImpl());
     },
   };
 }
@@ -1246,12 +1629,18 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
     }
     if (!this.runtime) {
       this.boundWorkspace = resolved;
+      const storage = this.ctx.storage;
+      const transactionSync =
+        typeof storage.transactionSync === "function"
+          ? <T>(fn: () => T): T => storage.transactionSync(fn)
+          : undefined;
       this.runtime = createLebopRuntime(
         this.ctx.storage.sql as unknown as SqlStorageLike,
         this.env,
         {
           workspaceSlug: resolved,
           mirror: this.mirror,
+          transactionSync,
         },
       );
     } else if (ws && ws !== this.boundWorkspace) {
@@ -1300,13 +1689,20 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
         ok: true,
         service: "lebop-workspace-do",
         workspace: this.boundWorkspace,
+        wasm_instantiations: runtime.wasmInstantiations?.() ?? 0,
         stats: runtime.stats(),
       });
     }
 
     if (url.pathname === "/webhooks/linear" && request.method === "POST") {
-      const rawBody = await request.text();
-      const result = await runtime.ingestWebhook(request.headers, rawBody);
+      const bodyRes = await readBoundedText(request);
+      if (!bodyRes.ok) {
+        return Response.json(
+          errorPayload("validation_error", "request body exceeds 4 MiB limit"),
+          { status: 413 },
+        );
+      }
+      const result = await runtime.ingestWebhook(request.headers, bodyRes.text);
       return Response.json(result, { status: result.verified ? 200 : 401 });
     }
 
@@ -1347,12 +1743,18 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
         return new Response(null, { status: 204 });
       }
       if (request.method === "POST") {
+        const bodyRes = await readBoundedText(request);
+        if (!bodyRes.ok) {
+          return Response.json(
+            errorPayload("validation_error", "request body exceeds 4 MiB limit"),
+            { status: 413 },
+          );
+        }
         const readOnly = request.headers.get("X-Lebop-Mode") === "read_only";
         const profRaw =
           url.searchParams.get("profile") ?? request.headers.get("X-Lebop-Profile") ?? "core";
         const profile = profRaw === "compact" || profRaw === "full" ? profRaw : "core";
-        const reqText = await request.text();
-        const out = await runtime.handleMcpJsonRpc(reqText, { read_only: readOnly }, profile);
+        const out = await runtime.handleMcpJsonRpc(bodyRes.text, { read_only: readOnly }, profile);
         const sessionId = request.headers.get("Mcp-Session-Id") ?? crypto.randomUUID();
         const headers: Record<string, string> = { "Mcp-Session-Id": sessionId };
         if (out.body.length > 0) headers["Content-Type"] = "application/json";
@@ -1364,14 +1766,54 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
     }
 
     if (url.pathname === "/rpc" && request.method === "POST") {
-      const reqBody = (await request.json()) as {
-        op?: string;
-        arguments?: Record<string, unknown>;
-        read_only?: boolean;
+      const bodyRes = await readBoundedText(request);
+      if (!bodyRes.ok) {
+        return Response.json(
+          errorPayload("validation_error", "request body exceeds 4 MiB limit"),
+          { status: 413 },
+        );
+      }
+      let parsedBody: unknown;
+      try {
+        parsedBody = JSON.parse(bodyRes.text);
+      } catch {
+        return Response.json(errorPayload("validation_error", "invalid JSON request body"), {
+          status: 400,
+        });
+      }
+      if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+        return Response.json(
+          errorPayload("validation_error", "request body must be a JSON object"),
+          { status: 400 },
+        );
+      }
+      const reqBody = parsedBody as {
+        op?: unknown;
+        arguments?: unknown;
+        read_only?: unknown;
       };
-      const res = await runtime.invoke(String(reqBody.op ?? ""), reqBody.arguments ?? {}, {
-        read_only: reqBody.read_only === true,
-      });
+      if (
+        reqBody.arguments !== undefined &&
+        (reqBody.arguments === null ||
+          typeof reqBody.arguments !== "object" ||
+          Array.isArray(reqBody.arguments))
+      ) {
+        return Response.json(
+          errorPayload("validation_error", "arguments must be a JSON object"),
+          { status: 400 },
+        );
+      }
+      const res = await runtime.invoke(
+        String(reqBody.op ?? ""),
+        (reqBody.arguments as Record<string, unknown> | undefined) ?? {},
+        { read_only: reqBody.read_only === true },
+      );
+      if (res.payloadRaw !== undefined) {
+        return new Response(res.payloadRaw, {
+          status: res.isError ? 400 : 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       return Response.json(res.payload, { status: res.isError ? 400 : 200 });
     }
 
@@ -1387,99 +1829,61 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
     }
 
     if (url.pathname === "/leases" && request.method === "POST") {
-      const body = (await request.json()) as {
-        action?: "claim" | "release";
-        entity_id?: string;
-        holder_id?: string;
-        ttl_ms?: number;
+      const bodyRes = await readBoundedText(request);
+      if (!bodyRes.ok) {
+        return Response.json(
+          errorPayload("validation_error", "request body exceeds 4 MiB limit"),
+          { status: 413 },
+        );
+      }
+      let parsedBody: unknown;
+      try {
+        parsedBody = JSON.parse(bodyRes.text);
+      } catch {
+        return Response.json(errorPayload("validation_error", "invalid JSON request body"), {
+          status: 400,
+        });
+      }
+      if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+        return Response.json(
+          errorPayload("validation_error", "request body must be a JSON object"),
+          { status: 400 },
+        );
+      }
+      const body = parsedBody as {
+        action?: unknown;
+        entity_id?: unknown;
+        holder_id?: unknown;
+        ttl_ms?: unknown;
       };
       const entityId = String(body.entity_id ?? "");
       const holderId = String(body.holder_id ?? "");
       if (!entityId || !holderId) {
         return Response.json(
-          { ok: false, error: "entity_id and holder_id are required" },
+          errorPayload("validation_error", "entity_id and holder_id are required"),
           { status: 400 },
         );
       }
       if (body.action === "release") {
         return Response.json({ ok: true, released: runtime.releaseLease(entityId, holderId) });
       }
+      if (
+        body.ttl_ms !== undefined &&
+        (typeof body.ttl_ms !== "number" || !Number.isFinite(body.ttl_ms))
+      ) {
+        return Response.json(
+          errorPayload("validation_error", "ttl_ms must be a finite number"),
+          { status: 400 },
+        );
+      }
       return Response.json({
         ok: true,
-        lease: runtime.claimLease(entityId, holderId, body.ttl_ms),
+        lease: runtime.claimLease(entityId, holderId, body.ttl_ms as number | undefined),
       });
     }
 
     return Response.json({ error: "not_found" }, { status: 404 });
   }
-}
-
-/**
- * Normalize a Linear webhook `Issue` payload into the canonical lebop issue shell
- * (`{ metadata: { ..., _server: {...} }, description }`) so DO SQLite mirror reads
- * have identical structure whether populated via GraphQL or live Linear webhooks.
- */
-function normalizeWebhookIssueShell(data: Record<string, unknown>): Record<string, unknown> {
-  const stateObj = (data.state && typeof data.state === "object" ? data.state : {}) as Record<
-    string,
-    unknown
-  >;
-  const assigneeObj = (
-    data.assignee && typeof data.assignee === "object" ? data.assignee : null
-  ) as Record<string, unknown> | null;
-  const projectObj = (
-    data.project && typeof data.project === "object" ? data.project : null
-  ) as Record<string, unknown> | null;
-  const labelsRaw = Array.isArray(data.labels) ? data.labels : [];
-  const labelNames = labelsRaw
-    .map((l) => (l && typeof l === "object" ? (l as Record<string, unknown>).name : null))
-    .filter((n): n is string => typeof n === "string");
-
-  const identifier = typeof data.identifier === "string" ? data.identifier : "";
-  const id = typeof data.id === "string" ? data.id : "";
-  const priority = typeof data.priority === "number" ? data.priority : 0;
-
-  return {
-    metadata: {
-      identifier,
-      title: typeof data.title === "string" ? data.title : "",
-      state: typeof stateObj.name === "string" ? stateObj.name : "",
-      priority,
-      estimate: typeof data.estimate === "number" ? data.estimate : null,
-      labels: labelNames,
-      assignee: assigneeObj
-        ? typeof assigneeObj.email === "string"
-          ? assigneeObj.email
-          : typeof assigneeObj.name === "string"
-            ? assigneeObj.name
-            : null
-        : null,
-      due_date: typeof data.dueDate === "string" ? data.dueDate : null,
-      project: projectObj && typeof projectObj.name === "string" ? projectObj.name : null,
-      milestone: null,
-      cycle: null,
-      parent: null,
-      _server: {
-        id,
-        identifier,
-        url: typeof data.url === "string" ? data.url : "",
-        state_id:
-          typeof stateObj.id === "string"
-            ? stateObj.id
-            : typeof data.stateId === "string"
-              ? data.stateId
-              : "",
-        state_name: typeof stateObj.name === "string" ? stateObj.name : "",
-        state_type: typeof stateObj.type === "string" ? stateObj.type : "",
-        ...(assigneeObj && typeof assigneeObj.name === "string"
-          ? { assignee_name: assigneeObj.name }
-          : {}),
-        priority,
-        updated_at: typeof data.updatedAt === "string" ? data.updatedAt : "",
-      },
-    },
-    description: typeof data.description === "string" ? data.description : "",
-  };
 }
 
 async function sha256Hex(input: string): Promise<string> {

@@ -24,6 +24,9 @@ pub const ResolvedFormat = enum {
 };
 
 pub const DEFAULT_NESTED_DEPTH: usize = 3;
+pub const MAX_DEPTH: u16 = 64;
+
+pub const EncodeError = std.mem.Allocator.Error || std.Io.Writer.Error || error{MaxDepthExceeded};
 
 /// Encode a JSON string into the requested agent wire format (TOON / compact JSON / pretty JSON).
 /// When `format == .auto`, mirrors v0.1.1 encode.ts heuristics: uniform tabular envelopes and
@@ -48,7 +51,7 @@ pub fn encodeJsonForAgent(
             if (format == .auto and parsed.value == .array) {
                 try writeTabularArray(null, parsed.value.array.items, 0, &out.writer);
             } else {
-                try encodeToonValue(parsed.value, 0, &out.writer);
+                try encodeToonValue(parsed.value, 0, 0, &out.writer);
             }
             const slice = out.written();
             if (slice.len > 0 and slice[slice.len - 1] == '\n') {
@@ -74,18 +77,25 @@ pub fn resolveFormat(val: std.json.Value, requested: OutputFormat) ResolvedForma
 }
 
 pub fn maxDepth(val: std.json.Value, depth: usize) usize {
+    if (depth >= MAX_DEPTH) return MAX_DEPTH;
     return switch (val) {
         .array => |arr| {
             if (arr.items.len == 0) return depth + 1;
             var best = depth + 1;
-            for (arr.items) |item| best = @max(best, maxDepth(item, depth + 1));
+            for (arr.items) |item| {
+                best = @max(best, maxDepth(item, depth + 1));
+                if (best >= MAX_DEPTH) return MAX_DEPTH;
+            }
             return best;
         },
         .object => |obj| {
             if (obj.count() == 0) return depth + 1;
             var best = depth + 1;
             var it = obj.iterator();
-            while (it.next()) |entry| best = @max(best, maxDepth(entry.value_ptr.*, depth + 1));
+            while (it.next()) |entry| {
+                best = @max(best, maxDepth(entry.value_ptr.*, depth + 1));
+                if (best >= MAX_DEPTH) return MAX_DEPTH;
+            }
             return best;
         },
         else => depth,
@@ -161,18 +171,21 @@ fn isUniformListEnvelope(val: std.json.Value) bool {
     return false;
 }
 
-fn writeIndent(w: *std.Io.Writer, indent: usize) !void {
+fn writeIndent(w: *std.Io.Writer, indent: usize) std.Io.Writer.Error!void {
     for (0..indent) |_| try w.writeAll("  ");
 }
 
-fn encodeToonValue(val: std.json.Value, indent: usize, w: *std.Io.Writer) anyerror!void {
+fn encodeToonValue(val: std.json.Value, indent: usize, depth: u16, w: *std.Io.Writer) EncodeError!void {
+    if (depth > MAX_DEPTH) return error.MaxDepthExceeded;
+    std.debug.assert(depth <= MAX_DEPTH);
+
     switch (val) {
         .object => |obj| {
             var it = obj.iterator();
             while (it.next()) |entry| {
                 const k = entry.key_ptr.*;
                 const v = entry.value_ptr.*;
-                try encodeToonField(k, v, indent, w);
+                try encodeToonField(k, v, indent, depth + 1, w);
             }
         },
         .array => |arr| {
@@ -180,7 +193,10 @@ fn encodeToonValue(val: std.json.Value, indent: usize, w: *std.Io.Writer) anyerr
                 try writeTabularArray(null, arr.items, indent, w);
             } else if (isPrimitiveArray(arr.items)) {
                 try writeIndent(w, indent);
-                try w.print("[{d}]:", .{arr.items.len});
+                var nbuf: [24]u8 = undefined;
+                try w.writeByte('[');
+                try w.writeAll(json_util.fmtUintBuf(&nbuf, arr.items.len));
+                try w.writeAll("]:");
                 if (arr.items.len > 0) {
                     try w.writeByte(' ');
                     try writePrimitiveList(arr.items, w);
@@ -188,9 +204,12 @@ fn encodeToonValue(val: std.json.Value, indent: usize, w: *std.Io.Writer) anyerr
                 try w.writeByte('\n');
             } else {
                 try writeIndent(w, indent);
-                try w.print("[{d}]:\n", .{arr.items.len});
+                var nbuf: [24]u8 = undefined;
+                try w.writeByte('[');
+                try w.writeAll(json_util.fmtUintBuf(&nbuf, arr.items.len));
+                try w.writeAll("]:\n");
                 for (arr.items) |item| {
-                    try writeListItem(item, indent + 1, w);
+                    try writeListItem(item, indent + 1, depth + 1, w);
                 }
             }
         },
@@ -202,7 +221,10 @@ fn encodeToonValue(val: std.json.Value, indent: usize, w: *std.Io.Writer) anyerr
     }
 }
 
-fn encodeToonField(key: []const u8, val: std.json.Value, indent: usize, w: *std.Io.Writer) anyerror!void {
+fn encodeToonField(key: []const u8, val: std.json.Value, indent: usize, depth: u16, w: *std.Io.Writer) EncodeError!void {
+    if (depth > MAX_DEPTH) return error.MaxDepthExceeded;
+    std.debug.assert(depth <= MAX_DEPTH);
+
     switch (val) {
         .object => |obj| {
             try writeIndent(w, indent);
@@ -210,7 +232,7 @@ fn encodeToonField(key: []const u8, val: std.json.Value, indent: usize, w: *std.
             try w.writeAll(":\n");
             var it = obj.iterator();
             while (it.next()) |entry| {
-                try encodeToonField(entry.key_ptr.*, entry.value_ptr.*, indent + 1, w);
+                try encodeToonField(entry.key_ptr.*, entry.value_ptr.*, indent + 1, depth + 1, w);
             }
         },
         .array => |arr| {
@@ -219,7 +241,10 @@ fn encodeToonField(key: []const u8, val: std.json.Value, indent: usize, w: *std.
             } else if (isPrimitiveArray(arr.items)) {
                 try writeIndent(w, indent);
                 try writeToonKey(key, w);
-                try w.print("[{d}]:", .{arr.items.len});
+                var nbuf: [24]u8 = undefined;
+                try w.writeByte('[');
+                try w.writeAll(json_util.fmtUintBuf(&nbuf, arr.items.len));
+                try w.writeAll("]:");
                 if (arr.items.len > 0) {
                     try w.writeByte(' ');
                     try writePrimitiveList(arr.items, w);
@@ -228,9 +253,12 @@ fn encodeToonField(key: []const u8, val: std.json.Value, indent: usize, w: *std.
             } else {
                 try writeIndent(w, indent);
                 try writeToonKey(key, w);
-                try w.print("[{d}]:\n", .{arr.items.len});
+                var nbuf: [24]u8 = undefined;
+                try w.writeByte('[');
+                try w.writeAll(json_util.fmtUintBuf(&nbuf, arr.items.len));
+                try w.writeAll("]:\n");
                 for (arr.items) |item| {
-                    try writeListItem(item, indent + 1, w);
+                    try writeListItem(item, indent + 1, depth + 1, w);
                 }
             }
         },
@@ -244,11 +272,15 @@ fn encodeToonField(key: []const u8, val: std.json.Value, indent: usize, w: *std.
     }
 }
 
-fn writeTabularArray(key: ?[]const u8, items: []const std.json.Value, indent: usize, w: *std.Io.Writer) !void {
+fn writeTabularArray(key: ?[]const u8, items: []const std.json.Value, indent: usize, w: *std.Io.Writer) EncodeError!void {
+    std.debug.assert(items.len > 0);
     const first_obj = items[0].object;
     try writeIndent(w, indent);
     if (key) |k| try writeToonKey(k, w);
-    try w.print("[{d}]{{", .{items.len});
+    var nbuf: [24]u8 = undefined;
+    try w.writeByte('[');
+    try w.writeAll(json_util.fmtUintBuf(&nbuf, items.len));
+    try w.writeAll("]{");
     {
         var it = first_obj.iterator();
         var i: usize = 0;
@@ -272,7 +304,10 @@ fn writeTabularArray(key: ?[]const u8, items: []const std.json.Value, indent: us
     }
 }
 
-fn writeListItem(item: std.json.Value, indent: usize, w: *std.Io.Writer) anyerror!void {
+fn writeListItem(item: std.json.Value, indent: usize, depth: u16, w: *std.Io.Writer) EncodeError!void {
+    if (depth > MAX_DEPTH) return error.MaxDepthExceeded;
+    std.debug.assert(depth <= MAX_DEPTH);
+
     if (item == .object) {
         var it = item.object.iterator();
         var first = true;
@@ -288,10 +323,10 @@ fn writeListItem(item: std.json.Value, indent: usize, w: *std.Io.Writer) anyerro
                     try w.writeByte('\n');
                 } else {
                     try w.writeAll(":\n");
-                    try encodeToonValue(entry.value_ptr.*, indent + 2, w);
+                    try encodeToonValue(entry.value_ptr.*, indent + 2, depth + 1, w);
                 }
             } else {
-                try encodeToonField(entry.key_ptr.*, entry.value_ptr.*, indent + 1, w);
+                try encodeToonField(entry.key_ptr.*, entry.value_ptr.*, indent + 1, depth + 1, w);
             }
         }
         if (first) {
@@ -299,6 +334,9 @@ fn writeListItem(item: std.json.Value, indent: usize, w: *std.Io.Writer) anyerro
             try w.writeAll("- {}\n");
         }
     } else {
+        if (!isScalar(item) and @as(usize, depth) + maxDepth(item, 0) > MAX_DEPTH) {
+            return error.MaxDepthExceeded;
+        }
         try writeIndent(w, indent);
         try w.writeAll("- ");
         try writeToonScalar(item, w);
@@ -313,14 +351,14 @@ fn isPrimitiveArray(items: []const std.json.Value) bool {
     return true;
 }
 
-fn writePrimitiveList(items: []const std.json.Value, w: *std.Io.Writer) !void {
+fn writePrimitiveList(items: []const std.json.Value, w: *std.Io.Writer) EncodeError!void {
     for (items, 0..) |item, i| {
         if (i > 0) try w.writeByte(',');
         try writeToonScalar(item, w);
     }
 }
 
-fn writeToonKey(key: []const u8, w: *std.Io.Writer) !void {
+fn writeToonKey(key: []const u8, w: *std.Io.Writer) std.Io.Writer.Error!void {
     if (needsKeyQuoting(key)) {
         try std.json.Stringify.encodeJsonString(key, .{}, w);
     } else {
@@ -336,11 +374,14 @@ fn needsKeyQuoting(key: []const u8) bool {
     return false;
 }
 
-fn writeToonScalar(val: std.json.Value, w: *std.Io.Writer) !void {
+fn writeToonScalar(val: std.json.Value, w: *std.Io.Writer) json_util.WriteError!void {
     switch (val) {
         .null => try w.writeAll("null"),
         .bool => |b| try w.writeAll(if (b) "true" else "false"),
-        .integer => |n| try w.print("{d}", .{n}),
+        .integer => |n| {
+            var nbuf: [24]u8 = undefined;
+            try w.writeAll(json_util.fmtIntBuf(&nbuf, n));
+        },
         .float => try w.writeAll("null"),
         .number_string => |s| try w.writeAll(s),
         .string => |s| {
@@ -437,4 +478,52 @@ test "encodeJsonForAgent preserves decimals losslessly in pretty and toon modes 
     try std.testing.expect(std.mem.find(u8, toon, "version: v0.2.0") != null);
     try std.testing.expect(std.mem.find(u8, toon, "semver: 1.2.3") != null);
     try std.testing.expect(std.mem.find(u8, toon, "  3.14,\"1\"") != null);
+}
+
+test "TOON encoder enforces MAX_DEPTH on >64-level nested JSON values" {
+    const gpa = std.testing.allocator;
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    // 1. 70-level nested object fails with MaxDepthExceeded during TOON encoding
+    //    while maxDepth caps cleanly at MAX_DEPTH and .auto falls back to .json.
+    var deep_obj: std.json.Value = .{ .integer = 42 };
+    for (0..70) |_| {
+        var m: std.json.ObjectMap = .empty;
+        try m.put(arena, "n", deep_obj);
+        deep_obj = .{ .object = m };
+    }
+    try std.testing.expectEqual(@as(usize, MAX_DEPTH), maxDepth(deep_obj, 0));
+    try std.testing.expectEqual(ResolvedFormat.json, resolveFormat(deep_obj, .auto));
+
+    var out1: std.Io.Writer.Allocating = .init(gpa);
+    defer out1.deinit();
+    try std.testing.expectError(error.MaxDepthExceeded, encodeToonValue(deep_obj, 0, 0, &out1.writer));
+
+    // 2. 70-level nested array fails with MaxDepthExceeded.
+    var deep_arr: std.json.Value = .{ .integer = 1 };
+    for (0..70) |_| {
+        var a = std.json.Array.init(arena);
+        try a.append(deep_arr);
+        deep_arr = .{ .array = a };
+    }
+    try std.testing.expectEqual(@as(usize, MAX_DEPTH), maxDepth(deep_arr, 0));
+
+    var out2: std.Io.Writer.Allocating = .init(gpa);
+    defer out2.deinit();
+    try std.testing.expectError(error.MaxDepthExceeded, encodeToonValue(deep_arr, 0, 0, &out2.writer));
+
+    // 3. 70-level alternating array-of-objects fails in writeListItem with MaxDepthExceeded.
+    var deep_list: std.json.Value = .{ .string = "leaf" };
+    for (0..40) |_| {
+        var m: std.json.ObjectMap = .empty;
+        try m.put(arena, "k", deep_list);
+        var a = std.json.Array.init(arena);
+        try a.append(.{ .object = m });
+        deep_list = .{ .array = a };
+    }
+    var out3: std.Io.Writer.Allocating = .init(gpa);
+    defer out3.deinit();
+    try std.testing.expectError(error.MaxDepthExceeded, encodeToonValue(deep_list, 0, 0, &out3.writer));
 }

@@ -1,9 +1,12 @@
 const std = @import("std");
-const version = @import("version.zig");
 const graphql = @import("graphql.zig");
 const rate_limit = @import("rate_limit.zig");
 const plan_mod = @import("plan.zig");
+const ports = @import("ports.zig");
 const json_util = @import("json_util.zig");
+
+pub const MAX_EXPANDED_IDS: usize = ports.MAX_BATCH_SIZE;
+pub const ExpandError = std.mem.Allocator.Error || error{TooManyIdentifiers};
 
 const g = graphql.minifyGql;
 
@@ -57,8 +60,7 @@ pub noinline fn buildExploreRootEnvelope(arena: std.mem.Allocator, is_mcp: bool)
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
     try ow.kvStr("path", "/");
     try ow.kvUsize("count", 6);
     try jw.objectField("items");
@@ -79,7 +81,7 @@ pub noinline fn buildExploreRootEnvelope(arena: std.mem.Allocator, is_mcp: bool)
         &.{ "explore_linear_workspace path=/projects", "explore_linear_workspace path=/issues" }
     else
         &.{ "workspace explore /projects", "workspace explore /issues" });
-    try jw.endObject();
+    try json_util.EnvelopeBuilder.end(&jw);
     return out.written();
 }
 
@@ -183,8 +185,7 @@ pub noinline fn formatExploreResponse(
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
     try ow.kvStr("path", norm_path);
     try ow.kvNullStr("query", query_opt);
     try ow.kvNullStr("team", team_opt);
@@ -259,13 +260,16 @@ pub noinline fn formatExploreResponse(
     try jw.endObject();
     try ow.kvBool("truncated", has_more);
     try telemetry.writeMetaJson(workspace, &jw);
-    try jw.endObject();
+    try json_util.EnvelopeBuilder.end(&jw);
     return out.written();
 }
 
 /// Expand identifier ranges like `TEAM-10..TEAM-13` into individual identifiers.
-pub fn expandIdentifierRanges(arena: std.mem.Allocator, raw_ids: []const []const u8) ![]const []const u8 {
+/// Strictly bounded to `MAX_EXPANDED_IDS` (fail-closed `error.TooManyIdentifiers`) so
+/// range expansion cannot amplify memory before batch validation.
+pub fn expandIdentifierRanges(arena: std.mem.Allocator, raw_ids: []const []const u8) ExpandError![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
+    var num_buf: [24]u8 = undefined;
     for (raw_ids) |raw| {
         if (std.mem.find(u8, raw, "..")) |dots| {
             const left = std.mem.trim(u8, raw[0..dots], " \t");
@@ -275,14 +279,19 @@ pub fn expandIdentifierRanges(arena: std.mem.Allocator, raw_ids: []const []const
             if (ld != null and rd != null) {
                 const lprefix = try json_util.toUpper(arena, left[0..ld.?]);
                 const rprefix = try json_util.toUpper(arena, right[0..rd.?]);
-                if (std.mem.eql(u8, lprefix, rprefix)) {
+                if (lprefix.len > 0 and std.mem.eql(u8, lprefix, rprefix)) {
                     const start_n = std.fmt.parseInt(u32, left[ld.? + 1 ..], 10) catch null;
                     const end_n = std.fmt.parseInt(u32, right[rd.? + 1 ..], 10) catch null;
-                    if (start_n != null and end_n != null and end_n.? >= start_n.? and (end_n.? - start_n.?) <= 200) {
-                        var cur = start_n.?;
-                        while (cur <= end_n.?) : (cur += 1) {
-                            try out.append(arena, try std.fmt.allocPrint(arena, "{s}-{d}", .{ lprefix, cur }));
+                    if (start_n != null and end_n != null and end_n.? >= start_n.?) {
+                        const span: u64 = @as(u64, end_n.?) - @as(u64, start_n.?) + 1;
+                        const remaining: usize = MAX_EXPANDED_IDS - out.items.len;
+                        if (span > remaining) return error.TooManyIdentifiers;
+                        const span_usize: usize = @intCast(span);
+                        for (0..span_usize) |offset| {
+                            const cur: u32 = start_n.? + @as(u32, @intCast(offset));
+                            try out.append(arena, try json_util.concatSlices(arena, &.{ lprefix, "-", json_util.fmtUintBuf(&num_buf, cur) }));
                         }
+                        std.debug.assert(out.items.len <= MAX_EXPANDED_IDS);
                         continue;
                     }
                 }
@@ -290,31 +299,20 @@ pub fn expandIdentifierRanges(arena: std.mem.Allocator, raw_ids: []const []const
         }
         const trimmed = std.mem.trim(u8, raw, " \t");
         if (trimmed.len > 0) {
+            if (out.items.len >= MAX_EXPANDED_IDS) return error.TooManyIdentifiers;
             try out.append(arena, if (graphql.isUuid(trimmed)) trimmed else try json_util.toUpper(arena, trimmed));
         }
     }
+    std.debug.assert(out.items.len <= MAX_EXPANDED_IDS);
     return out.toOwnedSlice(arena);
 }
 
-/// Format `plan.validate` envelope JSON from `PlanValidation`.
+/// Forwarding alias for `plan.formatValidationJson` (kept temporarily for `local_ops.zig` until Wave 2).
 pub noinline fn formatPlanValidationJson(arena: std.mem.Allocator, v: plan_mod.PlanValidation) ![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    var jw: std.json.Stringify = .{ .writer = &out.writer };
-    var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
-    try ow.kvBool("valid", v.valid);
-    try ow.kvNullStr("project_name", v.project_name);
-    try ow.kvNullStr("team", v.team);
-    try ow.kvUsize("issue_count", v.issues.len);
-    try ow.kvUsize("lint_warnings", v.lint_warnings);
-    try ow.kvStrArr("topo_order", v.topo_order);
-    try ow.kvStrArr("errors", v.errors);
-    try jw.endObject();
-    return out.written();
+    return plan_mod.formatValidationJson(arena, v);
 }
 
-test "expandIdentifierRanges expands TEAM-1..TEAM-3 cleanly" {
+test "expandIdentifierRanges expands TEAM-1..TEAM-3 cleanly and bounds amplification" {
     var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
@@ -323,4 +321,22 @@ test "expandIdentifierRanges expands TEAM-1..TEAM-3 cleanly" {
     try std.testing.expectEqualStrings("LEB-1", expanded[0]);
     try std.testing.expectEqualStrings("LEB-3", expanded[2]);
     try std.testing.expectEqualStrings("LEB-9", expanded[3]);
+
+    // Exact boundary (50) succeeds.
+    const exact_50 = try expandIdentifierRanges(arena, &.{"LEB-1..LEB-50"});
+    try std.testing.expectEqual(@as(usize, MAX_EXPANDED_IDS), exact_50.len);
+    try std.testing.expectEqualStrings("LEB-50", exact_50[49]);
+
+    // 51 fails closed immediately.
+    try std.testing.expectError(error.TooManyIdentifiers, expandIdentifierRanges(arena, &.{"LEB-1..LEB-51"}));
+
+    // 50 large ranges (10,050 nominal IDs) fail closed immediately with bounded allocations.
+    var many_ranges: [50][]const u8 = undefined;
+    for (&many_ranges) |*slot| slot.* = "LEB-1..LEB-200";
+    try std.testing.expectError(error.TooManyIdentifiers, expandIdentifierRanges(arena, &many_ranges));
+
+    // Many small ranges summing to >50 fail closed cleanly.
+    var small_ranges: [6][]const u8 = undefined;
+    for (&small_ranges) |*slot| slot.* = "LEB-1..LEB-10";
+    try std.testing.expectError(error.TooManyIdentifiers, expandIdentifierRanges(arena, &small_ranges));
 }

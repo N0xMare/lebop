@@ -1,7 +1,7 @@
 const std = @import("std");
 const core = @import("lebop_core");
 const native = @import("lebop_native");
-const local_ops = @import("local_ops.zig");
+const local_ops = native.local_ops;
 
 pub const RemoteMcpOpts = struct {
     url: []const u8,
@@ -196,7 +196,7 @@ pub fn runStdio(
                 .api_url = core.version.DEFAULT_LINEAR_API_URL,
             };
 
-        const dispatch = try core.mcp_proto.handleParsedRequest(arena, parsed, .{
+        const dispatch = try core.mcp_proto.handleParsedRequestTyped(arena, parsed, .{
             .profile = profile,
             .read_only_policy = read_only,
             .token = auth.token,
@@ -217,14 +217,14 @@ pub fn runStdio(
                     if (req_obj) |ro| {
                         if (resolveLocalCallFromParsed(ro)) |call| {
                             if ((try core.ops.validateArgs(arena, call.spec, .{ .object = call.args_obj })) == null) {
-                                if (try local_ops.tryHandleLocalOp(gpa, arena, io, env, &driver, auth, call.spec, call.args_obj, true, read_only)) |local_res| {
+                                if (try local_ops.tryHandleLocalOpFromEnviron(gpa, arena, io, env, &driver, auth, call.spec, call.args_obj, true, read_only)) |local_res| {
                                     local_op_id = call.spec.id;
                                     break :blk local_res;
                                 }
                             }
                         }
                     }
-                    break :blk try driver.runSession(job.session_req_json);
+                    break :blk try driver.runSessionTyped(job.start_req);
                 };
                 defer gpa.free(outcome.payload_json);
 

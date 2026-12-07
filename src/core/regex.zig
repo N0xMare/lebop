@@ -14,6 +14,7 @@ const std = @import("std");
 pub const MAX_CAPTURES: usize = 10; // group 0 (whole match) + $1..$9
 pub const MAX_SLOTS: usize = MAX_CAPTURES * 2;
 pub const MAX_INSTS: usize = 2048;
+pub const MAX_DEPTH: u16 = 64;
 
 pub const CompileError = error{
     InvalidPattern,
@@ -21,6 +22,7 @@ pub const CompileError = error{
     UnclosedCharClass,
     InvalidQuantifier,
     PatternTooComplex,
+    MaxDepthExceeded,
     OutOfMemory,
 };
 
@@ -72,7 +74,7 @@ pub const Regex = struct {
         };
         const outer_save = try p.emit(.{ .save = 0 });
         _ = outer_save;
-        try p.parseAlternation();
+        try p.parseAlternation(0);
         if (p.pos != p.src.len) return error.UnmatchedParen;
         _ = try p.emit(.{ .save = 1 });
         _ = try p.emit(.match);
@@ -146,6 +148,7 @@ pub const Regex = struct {
         start_pos: usize,
     ) !?Match {
         if (start_pos > text.len) return null;
+        std.debug.assert(self.insts.len > 0);
 
         try matcher.ensureGen(arena, self.insts.len);
         matcher.cur.clearRetainingCapacity();
@@ -172,6 +175,7 @@ pub const Regex = struct {
             matcher.next.clearRetainingCapacity();
 
             for (matcher.cur.items) |th| {
+                std.debug.assert(th.pc < self.insts.len);
                 const inst = self.insts[th.pc];
                 switch (inst) {
                     .match => {
@@ -202,6 +206,7 @@ pub const Regex = struct {
                         }
                     },
                     .class => |cidx| {
+                        std.debug.assert(cidx < self.classes.len);
                         if (sp < text.len and self.classes[cidx].matches(text[sp])) {
                             var s_copy = th.slots;
                             try self.addThread(arena, matcher, &matcher.next, cur_gen, th.pc + 1, &s_copy, text, sp + 1);
@@ -230,13 +235,15 @@ pub const Regex = struct {
         text: []const u8,
         sp: usize,
     ) !void {
+        std.debug.assert(start_pc < self.insts.len);
+        std.debug.assert(matcher.gen.len >= self.insts.len);
         // Explicit reusable work stack prevents recursion stack overflow and per-byte allocations in WASM.
         matcher.work_stack.clearRetainingCapacity();
         try matcher.work_stack.append(arena, .{ .pc = start_pc, .slots = slots.* });
 
         while (matcher.work_stack.items.len > 0) {
             const f = matcher.work_stack.pop().?;
-            if (f.pc >= self.insts.len) continue;
+            std.debug.assert(f.pc < self.insts.len);
             if (matcher.gen[f.pc] == cur_gen) continue;
             matcher.gen[f.pc] = cur_gen;
 
@@ -385,12 +392,15 @@ const Parser = struct {
         return idx;
     }
 
-    fn parseAlternation(self: *Parser) CompileError!void {
+    fn parseAlternation(self: *Parser, depth: u16) CompileError!void {
+        if (depth > MAX_DEPTH) return error.MaxDepthExceeded;
+        std.debug.assert(depth <= MAX_DEPTH);
+
         var branch_starts: std.ArrayList(u16) = .empty;
         var branch_jumps: std.ArrayList(u16) = .empty;
 
         const first_start: u16 = @intCast(self.insts.items.len);
-        try self.parseConcat();
+        try self.parseConcat(depth);
         if (self.pos >= self.src.len or self.src[self.pos] != '|') return;
 
         // Multi-branch alternation: rewrite first branch with split header cleanly by recording branches.
@@ -404,7 +414,7 @@ const Parser = struct {
         while (self.pos < self.src.len and self.src[self.pos] == '|') {
             self.pos += 1;
             const bs: u16 = @intCast(self.insts.items.len);
-            try self.parseConcat();
+            try self.parseConcat(depth);
             const be: u16 = @intCast(self.insts.items.len);
             try branches.append(self.arena, try self.arena.dupe(Inst, self.insts.items[bs..be]));
             self.insts.shrinkRetainingCapacity(bs);
@@ -436,17 +446,19 @@ const Parser = struct {
         }
     }
 
-    fn parseConcat(self: *Parser) CompileError!void {
+    fn parseConcat(self: *Parser, depth: u16) CompileError!void {
+        std.debug.assert(depth <= MAX_DEPTH);
         while (self.pos < self.src.len) {
             const ch = self.src[self.pos];
             if (ch == ')' or ch == '|') break;
-            try self.parseAtomWithQuantifier();
+            try self.parseAtomWithQuantifier(depth);
         }
     }
 
-    fn parseAtomWithQuantifier(self: *Parser) CompileError!void {
+    fn parseAtomWithQuantifier(self: *Parser, depth: u16) CompileError!void {
+        std.debug.assert(depth <= MAX_DEPTH);
         const atom_start: u16 = @intCast(self.insts.items.len);
-        try self.parseAtom();
+        try self.parseAtom(depth);
         const atom_end: u16 = @intCast(self.insts.items.len);
         if (self.pos >= self.src.len) return;
 
@@ -570,7 +582,9 @@ const Parser = struct {
         return std.fmt.parseInt(usize, self.src[s..self.pos], 10) catch null;
     }
 
-    fn parseAtom(self: *Parser) CompileError!void {
+    fn parseAtom(self: *Parser, depth: u16) CompileError!void {
+        std.debug.assert(depth <= MAX_DEPTH);
+        std.debug.assert(self.pos < self.src.len);
         const ch = self.src[self.pos];
         switch (ch) {
             '.' => {
@@ -586,6 +600,7 @@ const Parser = struct {
                 _ = try self.emit(.assert_eol);
             },
             '(' => {
+                if (depth >= MAX_DEPTH) return error.MaxDepthExceeded;
                 self.pos += 1;
                 var capturing = true;
                 if (self.pos + 1 < self.src.len and self.src[self.pos] == '?' and self.src[self.pos + 1] == ':') {
@@ -601,7 +616,7 @@ const Parser = struct {
                     self.next_group += 1;
                     _ = try self.emit(.{ .save = group_idx.? * 2 });
                 }
-                try self.parseAlternation();
+                try self.parseAlternation(depth + 1);
                 if (self.pos >= self.src.len or self.src[self.pos] != ')') return error.UnmatchedParen;
                 self.pos += 1;
                 if (group_idx) |g| _ = try self.emit(.{ .save = g * 2 + 1 });
@@ -774,4 +789,35 @@ test "PikeVM replaceAll on 64 KiB input stays strictly bounded in arena memory" 
 
     // Reusable Matcher scratch keeps arena capacity well under 2 MiB (was >150 MiB before).
     try std.testing.expect(arena_impl.queryCapacity() < 2 * 1024 * 1024);
+}
+
+test "PikeVM compiler enforces MAX_DEPTH on deeply nested groups" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    // 500 nested non-capturing groups must fail cleanly with MaxDepthExceeded without stack overflow.
+    var non_cap: std.ArrayList(u8) = .empty;
+    for (0..500) |_| try non_cap.appendSlice(arena, "(?:");
+    try non_cap.append(arena, 'a');
+    for (0..500) |_| try non_cap.append(arena, ')');
+    try std.testing.expectError(error.MaxDepthExceeded, Regex.compile(arena, non_cap.items));
+
+    // 500 nested capturing groups must also fail cleanly with MaxDepthExceeded.
+    var cap: std.ArrayList(u8) = .empty;
+    for (0..500) |_| try cap.append(arena, '(');
+    try cap.append(arena, 'a');
+    for (0..500) |_| try cap.append(arena, ')');
+    try std.testing.expectError(error.MaxDepthExceeded, Regex.compile(arena, cap.items));
+
+    // Moderate nesting well within MAX_DEPTH compiles and matches accurately.
+    var ok_pat: std.ArrayList(u8) = .empty;
+    for (0..16) |_| try ok_pat.appendSlice(arena, "(?:");
+    try ok_pat.append(arena, 'a');
+    for (0..16) |_| try ok_pat.append(arena, ')');
+    const re = try Regex.compile(arena, ok_pat.items);
+    const m = try re.findAt(arena, "zza", 0);
+    try std.testing.expect(m != null);
+    try std.testing.expectEqual(@as(usize, 2), m.?.start);
+    try std.testing.expectEqual(@as(usize, 3), m.?.end);
 }

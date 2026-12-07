@@ -9,6 +9,7 @@ const graphql = @import("graphql.zig");
 const rate_limit = @import("rate_limit.zig");
 const ops_projects = @import("ops_projects.zig");
 const ops_social = @import("ops_social.zig");
+const ports = @import("ports.zig");
 const json_util = @import("json_util.zig");
 
 const g = graphql.minifyGql;
@@ -559,6 +560,54 @@ const DIFF_ISSUE_QUERY = g("query DiffIssueRemote($id: String!) { issue(id: $id)
 const DIFF_PROJECT_QUERY = g("query DiffProjectRemote($id: String!) { project(id: $id) { id name description content updatedAt } }");
 
 // ---------------------------------------------------------------------------
+// Comptime O(1) Dispatch Table (zero linear scans across 47 declarative ops)
+// ---------------------------------------------------------------------------
+
+const DispatchKind = enum(u8) {
+    custom = 0,
+    confirm_mut = 1,
+    single_get = 2,
+    list_op = 3,
+    mapped_mut = 4,
+};
+
+const DispatchEntry = packed struct(u16) {
+    kind: DispatchKind = .custom,
+    index: u8 = 0,
+};
+
+const DISPATCH_TABLE: [@typeInfo(ops.OpId).@"enum".field_names.len]DispatchEntry = blk: {
+    @setEvalBranchQuota(20_000);
+    std.debug.assert(CONFIRM_MUTS.len <= std.math.maxInt(u8));
+    std.debug.assert(SINGLE_GETS.len <= std.math.maxInt(u8));
+    std.debug.assert(LIST_OPS.len <= std.math.maxInt(u8));
+    std.debug.assert(MAPPED_MUTS.len <= std.math.maxInt(u8));
+
+    var table: [@typeInfo(ops.OpId).@"enum".field_names.len]DispatchEntry = @splat(.{});
+    for (CONFIRM_MUTS, 0..) |spec, i| {
+        const slot = @backingInt(spec.op);
+        if (table[slot].kind != .custom) @compileError("duplicate OpId in CONFIRM_MUTS");
+        table[slot] = .{ .kind = .confirm_mut, .index = @intCast(i) };
+    }
+    for (SINGLE_GETS, 0..) |spec, i| {
+        const slot = @backingInt(spec.op);
+        if (table[slot].kind != .custom) @compileError("OpId collision in SINGLE_GETS");
+        table[slot] = .{ .kind = .single_get, .index = @intCast(i) };
+    }
+    for (LIST_OPS, 0..) |spec, i| {
+        const slot = @backingInt(spec.op);
+        if (table[slot].kind != .custom) @compileError("OpId collision in LIST_OPS");
+        table[slot] = .{ .kind = .list_op, .index = @intCast(i) };
+    }
+    for (MAPPED_MUTS, 0..) |spec, i| {
+        const slot = @backingInt(spec.op);
+        if (table[slot].kind != .custom) @compileError("OpId collision in MAPPED_MUTS");
+        table[slot] = .{ .kind = .mapped_mut, .index = @intCast(i) };
+    }
+    break :blk table;
+};
+
+// ---------------------------------------------------------------------------
 // Unified Entry Points (`noinline` keeps Wasm `Session.step` small!)
 // ---------------------------------------------------------------------------
 
@@ -569,38 +618,35 @@ pub noinline fn start(
     is_mcp: bool,
     workspace: ?[]const u8,
 ) !DomainAction {
-    // 1. Confirm-ID mutations (15 ops)
-    for (CONFIRM_MUTS) |spec| {
-        if (spec.op == op_id) {
+    const entry = DISPATCH_TABLE[@backingInt(op_id)];
+    switch (entry.kind) {
+        .confirm_mut => {
+            const spec = CONFIRM_MUTS[entry.index];
+            std.debug.assert(spec.op == op_id);
             if (!(json_util.getBool(args, "confirm") orelse false)) {
                 return doneErr(arena, is_mcp, .validation_error, try json_util.concatSlices(arena, &.{ spec.tool_label, " requires confirm=true" }), "pass --yes / confirm=true");
             }
             return gql(spec.query, try json_util.idVarsJson(arena, json_util.getStr(args, spec.arg_key) orelse ""), spec.retryable, 0);
-        }
-    }
-
-    // 2. Single-ID getters (4 ops)
-    for (SINGLE_GETS) |spec| {
-        if (spec.op == op_id) {
+        },
+        .single_get => {
+            const spec = SINGLE_GETS[entry.index];
+            std.debug.assert(spec.op == op_id);
             return gql(spec.query, try json_util.idVarsJson(arena, json_util.getStr(args, "id") orelse ""), true, 0);
-        }
-    }
-
-    // 3. Paginated connection lists (11 ops)
-    for (LIST_OPS) |spec| {
-        if (spec.op == op_id) {
+        },
+        .list_op => {
+            const spec = LIST_OPS[entry.index];
+            std.debug.assert(spec.op == op_id);
             return gql(spec.query, try buildListVars(arena, args, spec), true, 0);
-        }
-    }
-
-    // 4. Mapped-input creates & updates (17 ops)
-    for (MAPPED_MUTS) |spec| {
-        if (spec.op == op_id) {
+        },
+        .mapped_mut => {
+            const spec = MAPPED_MUTS[entry.index];
+            std.debug.assert(spec.op == op_id);
             const vars = try buildMappedInputVars(arena, args, spec) orelse {
                 return doneErr(arena, is_mcp, .validation_error, spec.empty_msg, null);
             };
             return gql(spec.query, vars, spec.retryable, 0);
-        }
+        },
+        .custom => {},
     }
 
     // 5. Custom domain operations
@@ -681,7 +727,7 @@ pub noinline fn start(
         },
         .issues_bulk_update => {
             const items = json_util.getArr(args, "identifiers") orelse return doneErr(arena, is_mcp, .validation_error, "identifiers array is required", null);
-            if (items.len == 0 or items.len > 50) return doneErr(arena, is_mcp, .validation_error, "identifiers must have 1..50 items", null);
+            if (items.len == 0 or items.len > ports.MAX_BATCH_SIZE) return doneErr(arena, is_mcp, .validation_error, "identifiers must have 1..50 items", null);
             if (!hasBulkUpdateFields(args)) return doneErr(arena, is_mcp, .validation_error, "no bulk update fields provided", null);
 
             // Fast 1-RTT path when all identifiers are already UUIDs (e.g. DO mirror pre-resolved)!
@@ -701,11 +747,16 @@ pub noinline fn start(
             }
 
             var qb: std.Io.Writer.Allocating = .init(arena);
+            var num_buf: [24]u8 = undefined;
             try qb.writer.writeAll("query BulkResolve{");
             for (items, 0..) |item, i| {
                 if (item != .string) continue;
                 const q_id = try json_util.jsonQuote(arena, item.string);
-                try qb.writer.print(" i{d}:issue(id:{s}){{id}}", .{ i, q_id });
+                try qb.writer.writeAll(" i");
+                try qb.writer.writeAll(json_util.fmtUintBuf(&num_buf, i));
+                try qb.writer.writeAll(":issue(id:");
+                try qb.writer.writeAll(q_id);
+                try qb.writer.writeAll("){id}");
             }
             try qb.writer.writeByte('}');
             return gql(qb.written(), null, true, 1);
@@ -787,14 +838,13 @@ pub noinline fn start(
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
             var ow = json_util.ObjWriter.init(&jw);
-            try jw.beginObject();
-            try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+            try json_util.EnvelopeBuilder.begin(&jw, true);
             try jw.objectField("workspaces");
             try jw.beginArray();
             if (workspace) |ws| try jw.write(ws);
             try jw.endArray();
             try ow.kvNullStr("default", workspace);
-            try jw.endObject();
+            try json_util.EnvelopeBuilder.end(&jw);
             return doneOk(out.written());
         },
         .custom_fields_list, .custom_fields_get, .custom_fields_set => {
@@ -817,24 +867,29 @@ pub noinline fn finish(
     telemetry: rate_limit.RateLimitTelemetry,
     workspace: ?[]const u8,
 ) !DomainAction {
-    // 1. Confirm-ID mutations
-    for (CONFIRM_MUTS) |spec| {
-        if (spec.op == op_id) return formatMutation(arena, parsed, spec.mut_field, null, "", is_mcp, telemetry, workspace);
-    }
-
-    // 2. Single-ID getters
-    for (SINGLE_GETS) |spec| {
-        if (spec.op == op_id) return formatSingle(arena, parsed, spec.root_field, spec.out_key, is_mcp, telemetry, workspace);
-    }
-
-    // 3. Paginated connection lists
-    for (LIST_OPS) |spec| {
-        if (spec.op == op_id) return formatConnection(arena, parsed, &.{ "data", spec.conn_field }, spec.out_key, telemetry, workspace);
-    }
-
-    // 4. Mapped-input creates & updates
-    for (MAPPED_MUTS) |spec| {
-        if (spec.op == op_id) return formatMutation(arena, parsed, spec.mut_field, spec.entity_field, spec.out_key, is_mcp, telemetry, workspace);
+    const entry = DISPATCH_TABLE[@backingInt(op_id)];
+    switch (entry.kind) {
+        .confirm_mut => {
+            const spec = CONFIRM_MUTS[entry.index];
+            std.debug.assert(spec.op == op_id);
+            return formatMutation(arena, parsed, spec.mut_field, null, "", is_mcp, telemetry, workspace);
+        },
+        .single_get => {
+            const spec = SINGLE_GETS[entry.index];
+            std.debug.assert(spec.op == op_id);
+            return formatSingle(arena, parsed, spec.root_field, spec.out_key, is_mcp, telemetry, workspace);
+        },
+        .list_op => {
+            const spec = LIST_OPS[entry.index];
+            std.debug.assert(spec.op == op_id);
+            return formatConnection(arena, parsed, &.{ "data", spec.conn_field }, spec.out_key, telemetry, workspace);
+        },
+        .mapped_mut => {
+            const spec = MAPPED_MUTS[entry.index];
+            std.debug.assert(spec.op == op_id);
+            return formatMutation(arena, parsed, spec.mut_field, spec.entity_field, spec.out_key, is_mcp, telemetry, workspace);
+        },
+        .custom => {},
     }
 
     // 5. Custom domain finishers
@@ -843,12 +898,11 @@ pub noinline fn finish(
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
             var ow = json_util.ObjWriter.init(&jw);
-            try jw.beginObject();
-            try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+            try json_util.EnvelopeBuilder.begin(&jw, true);
             try ow.kvVal("viewer", json_util.getPathVal(parsed, &.{ "data", "viewer" }) orelse .null);
             try ow.kvVal("organization", json_util.getPathVal(parsed, &.{ "data", "organization" }) orelse .null);
             try telemetry.writeMetaJson(workspace, &jw);
-            try jw.endObject();
+            try json_util.EnvelopeBuilder.end(&jw);
             return doneOk(out.written());
         },
         .teams_get => {
@@ -861,8 +915,7 @@ pub noinline fn finish(
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
             var ow = json_util.ObjWriter.init(&jw);
-            try jw.beginObject();
-            try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+            try json_util.EnvelopeBuilder.begin(&jw, true);
             try jw.objectField("team");
             try jw.beginObject();
             try ow.kvStr("id", json_util.getStr(to, "id") orelse "");
@@ -876,7 +929,7 @@ pub noinline fn finish(
             try writeValArr(&jw, getPathArr(t, &.{ "projects", "nodes" }));
             try jw.endObject();
             try telemetry.writeMetaJson(workspace, &jw);
-            try jw.endObject();
+            try json_util.EnvelopeBuilder.end(&jw);
             return doneOk(out.written());
         },
         .documents_get => {
@@ -884,13 +937,12 @@ pub noinline fn finish(
                 return doneErr(arena, is_mcp, .not_found, try json_util.concatSlices(arena, &.{ "document not found: ", json_util.getStr(args, "id") orelse "" }), "run `lebop docs` to discover document UUIDs");
             };
             const full_c = json_util.getBool(args, "full_content") orelse false;
-            const max_b: ?usize = if (json_util.getInt(args, "max_bytes")) |n| (if (n > 0) @intCast(n) else null) else null;
+            const max_b: ?usize = json_util.getPositiveUsize(args, "max_bytes");
             const applied = content_size.applyPolicy(json_util.getStr(doc, "content") orelse "", full_c, max_b);
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
             var ow = json_util.ObjWriter.init(&jw);
-            try jw.beginObject();
-            try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+            try json_util.EnvelopeBuilder.begin(&jw, true);
             try jw.objectField("document");
             try jw.beginObject();
             try ow.kvStr("id", json_util.getStr(doc, "id") orelse "");
@@ -908,7 +960,7 @@ pub noinline fn finish(
             try ow.kvUsize("content_limit_bytes", applied.limit_bytes);
             try jw.endObject();
             try telemetry.writeMetaJson(workspace, &jw);
-            try jw.endObject();
+            try json_util.EnvelopeBuilder.end(&jw);
             return doneOk(out.written());
         },
         .documents_create => {
@@ -1013,8 +1065,7 @@ pub noinline fn finish(
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
             var ow = json_util.ObjWriter.init(&jw);
-            try jw.beginObject();
-            try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+            try json_util.EnvelopeBuilder.begin(&jw, true);
             try ow.kvStr("identifier", json_util.getStr(iss.?.object, "identifier") orelse "");
             try ow.kvUsize("count", rels.len + invs.len);
             try jw.objectField("relations");
@@ -1022,7 +1073,7 @@ pub noinline fn finish(
             try jw.objectField("inverse_relations");
             try writeValArr(&jw, invs);
             try telemetry.writeMetaJson(workspace, &jw);
-            try jw.endObject();
+            try json_util.EnvelopeBuilder.end(&jw);
             return doneOk(out.written());
         },
         .attachments_list => {
@@ -1032,14 +1083,13 @@ pub noinline fn finish(
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
             var ow = json_util.ObjWriter.init(&jw);
-            try jw.beginObject();
-            try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+            try json_util.EnvelopeBuilder.begin(&jw, true);
             try ow.kvStr("identifier", json_util.getStr(iss.?.object, "identifier") orelse "");
             try ow.kvUsize("count", atts.len);
             try jw.objectField("attachments");
             try writeValArr(&jw, atts);
             try telemetry.writeMetaJson(workspace, &jw);
-            try jw.endObject();
+            try json_util.EnvelopeBuilder.end(&jw);
             return doneOk(out.written());
         },
         .attachments_link_url => {
@@ -1074,13 +1124,12 @@ pub noinline fn finish(
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
             var ow = json_util.ObjWriter.init(&jw);
-            try jw.beginObject();
-            try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+            try json_util.EnvelopeBuilder.begin(&jw, true);
             try ow.kvUsize("count", filtered.items.len);
             try jw.objectField("agent_sessions");
             try writeValArr(&jw, filtered.items);
             try telemetry.writeMetaJson(workspace, &jw);
-            try jw.endObject();
+            try json_util.EnvelopeBuilder.end(&jw);
             return doneOk(out.written());
         },
         .team_members_list => {
@@ -1090,14 +1139,13 @@ pub noinline fn finish(
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
             var ow = json_util.ObjWriter.init(&jw);
-            try jw.beginObject();
-            try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+            try json_util.EnvelopeBuilder.begin(&jw, true);
             try ow.kvStr("team", json_util.getStr(tnodes[0].object, "key") orelse "");
             try ow.kvUsize("count", members.len);
             try jw.objectField("members");
             try writeValArr(&jw, members);
             try telemetry.writeMetaJson(workspace, &jw);
-            try jw.endObject();
+            try json_util.EnvelopeBuilder.end(&jw);
             return doneOk(out.written());
         },
         .lookup_label => {
@@ -1140,14 +1188,13 @@ pub noinline fn finish(
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
             var ow = json_util.ObjWriter.init(&jw);
-            try jw.beginObject();
-            try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+            try json_util.EnvelopeBuilder.begin(&jw, true);
             try ow.kvVal("project", proj.?);
             try ow.kvUsize("count", issues.len);
             try jw.objectField("issues");
             try writeValArr(&jw, issues);
             try telemetry.writeMetaJson(workspace, &jw);
-            try jw.endObject();
+            try json_util.EnvelopeBuilder.end(&jw);
             return doneOk(out.written());
         },
         .cache_diff_issue => {
@@ -1478,8 +1525,7 @@ noinline fn execPlanLint(arena: std.mem.Allocator, args: std.json.ObjectMap, is_
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
     try jw.objectField("results");
     try jw.beginArray();
     for (items) |elem| {
@@ -1495,7 +1541,7 @@ noinline fn execPlanLint(arena: std.mem.Allocator, args: std.json.ObjectMap, is_
     }
     try jw.endArray();
     try ow.kvUsize("total_warnings", total_warns);
-    try jw.endObject();
+    try json_util.EnvelopeBuilder.end(&jw);
     return doneOk(out.written());
 }
 
@@ -1518,14 +1564,13 @@ pub noinline fn formatMutation(
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
     try ow.kvBool("success", true);
     if (entity_field) |ef| {
         if (res.get(ef)) |ev| try ow.kvVal(out_key, ev);
     }
     try telemetry.writeMetaJson(workspace, &jw);
-    try jw.endObject();
+    try json_util.EnvelopeBuilder.end(&jw);
     return doneOk(out.written());
 }
 
@@ -1544,15 +1589,14 @@ pub noinline fn formatConnection(
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
     try ow.kvUsize("count", nodes.len);
     try ow.kvBool("has_more", has_more);
     try ow.kvNullStr("next_cursor", if (has_more) end_cursor else null);
     try jw.objectField(out_key);
     try writeValArr(&jw, nodes);
     try telemetry.writeMetaJson(workspace, &jw);
-    try jw.endObject();
+    try json_util.EnvelopeBuilder.end(&jw);
     return doneOk(out.written());
 }
 
@@ -1582,11 +1626,10 @@ noinline fn wrapSingleVal(
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
     try ow.kvVal(out_key, val);
     try telemetry.writeMetaJson(workspace, &jw);
-    try jw.endObject();
+    try json_util.EnvelopeBuilder.end(&jw);
     return doneOk(out.written());
 }
 
@@ -1601,13 +1644,12 @@ noinline fn formatDiffEnvelope(
     var out: std.Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var ow = json_util.ObjWriter.init(&jw);
-    try jw.beginObject();
-    try ow.kvUsize("schema_version", version.SCHEMA_VERSION);
+    try json_util.EnvelopeBuilder.begin(&jw, true);
     try ow.kvStr(id_key, id_val);
     try ow.kvBool("changed", patch_opt != null);
     try ow.kvStr("diff", patch_opt orelse "");
     try telemetry.writeMetaJson(workspace, &jw);
-    try jw.endObject();
+    try json_util.EnvelopeBuilder.end(&jw);
     return doneOk(out.written());
 }
 

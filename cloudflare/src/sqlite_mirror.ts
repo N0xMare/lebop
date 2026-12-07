@@ -8,12 +8,26 @@
 
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export const MIN_LEASE_TTL_MS = 1_000;
+export const MAX_LEASE_TTL_MS = 3_600_000;
+export const DEFAULT_LEASE_TTL_MS = 300_000;
+
 export interface SqlCursor {
   toArray(): Record<string, unknown>[];
 }
 
 export interface SqlStorageLike {
   exec(query: string, ...bindings: unknown[]): SqlCursor;
+}
+
+export interface EntityUpsertRow {
+  kind: string;
+  id: string;
+  identifier?: string | null;
+  team_key?: string | null;
+  updated_at?: string | null;
+  json_payload: string;
+  nowMs?: number;
 }
 
 export interface LeaseResult {
@@ -42,9 +56,24 @@ export interface ReviewRecord {
   applied_at: number | null;
 }
 
+export interface RateLimitRecord {
+  state: Record<string, unknown>;
+  updated_at: number;
+}
+
+const SCHEMA_VERSION = 1;
 const MAX_EVENTS = 5_000;
 const EVENT_PRUNE_INTERVAL = 100;
 const MUTATION_PRUNE_INTERVAL_MS = 60_000;
+const REVIEW_RETENTION_MS = 86_400_000;
+const PENDING_REVIEW_RETENTION_MS = 7 * 86_400_000;
+const MAX_REVIEWS = 500;
+const UPSERT_BATCH_MAX = 14; // 14 * 7 columns = 98 bindings (< DO SQLite 100-variable bind limit)
+
+function clampLeaseTtlMs(ttlMs: number): number {
+  const safe = Number.isFinite(ttlMs) ? Math.floor(ttlMs) : DEFAULT_LEASE_TTL_MS;
+  return Math.max(MIN_LEASE_TTL_MS, Math.min(safe, MAX_LEASE_TTL_MS));
+}
 
 export class LebopSqliteMirror {
   private readonly sql: SqlStorageLike;
@@ -65,8 +94,18 @@ export class LebopSqliteMirror {
     return `${this.p}${name}`;
   }
 
+  /**
+   * Ensure idempotent DDL and gate one-time data migrations behind a prefixed `<prefix>meta`
+   * `schema_version` entry. (Cloudflare DO SQLite forbids `PRAGMA user_version` via its SQLite
+   * authorizer, and a prefixed table also preserves multi-tenant `tablePrefix` isolation.)
+   */
   private ensureSchema(): void {
     this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS ${this.t("meta")} (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS ${this.t("entities")} (
         kind TEXT NOT NULL,
         id TEXT NOT NULL,
@@ -128,6 +167,8 @@ export class LebopSqliteMirror {
       );
       CREATE INDEX IF NOT EXISTS ${this.t("reviews_status_idx")}
         ON ${this.t("reviews")} (status);
+      CREATE INDEX IF NOT EXISTS ${this.t("reviews_created_idx")}
+        ON ${this.t("reviews")} (created_at DESC);
 
       CREATE TABLE IF NOT EXISTS ${this.t("kv_cache")} (
         cache_key TEXT PRIMARY KEY,
@@ -137,29 +178,66 @@ export class LebopSqliteMirror {
       );
       CREATE INDEX IF NOT EXISTS ${this.t("kv_cache_tag_idx")}
         ON ${this.t("kv_cache")} (tag);
-
-      UPDATE ${this.t("entities")}
-        SET identifier = UPPER(identifier)
-        WHERE identifier IS NOT NULL AND identifier != UPPER(identifier);
+      CREATE INDEX IF NOT EXISTS ${this.t("kv_cache_exp_idx")}
+        ON ${this.t("kv_cache")} (expires_at);
     `);
-  }
 
-  private maybePruneMutations(nowMs: number): void {
-    if (nowMs - this.lastPruneMs >= MUTATION_PRUNE_INTERVAL_MS) {
-      this.lastPruneMs = nowMs;
-      this.sql.exec(`DELETE FROM ${this.t("recent_mutations")} WHERE expires_at <= ?`, nowMs);
+    const currentVersion = this.getSchemaVersion();
+    if (currentVersion < SCHEMA_VERSION) {
+      if (currentVersion < 1) {
+        this.sql.exec(`
+          UPDATE ${this.t("entities")}
+            SET identifier = UPPER(identifier)
+            WHERE identifier IS NOT NULL AND identifier != UPPER(identifier)
+        `);
+      }
+      this.sql.exec(
+        `INSERT OR REPLACE INTO ${this.t("meta")} (key, value) VALUES ('schema_version', ?)`,
+        String(SCHEMA_VERSION),
+      );
     }
   }
 
-  upsertEntity(row: {
-    kind: string;
-    id: string;
-    identifier?: string | null;
-    team_key?: string | null;
-    updated_at?: string | null;
-    json_payload: string;
-    nowMs?: number;
-  }): void {
+  getSchemaVersion(): number {
+    const row = this.sql
+      .exec(`SELECT value FROM ${this.t("meta")} WHERE key = 'schema_version' LIMIT 1`)
+      .toArray()[0];
+    if (!row || typeof row.value !== "string") return 0;
+    const n = Number(row.value);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  /** Prune expired mutations, KV cache rows, expired leases, and stale/excess reviews. */
+  pruneExpired(nowMs = Date.now()): void {
+    this.lastPruneMs = nowMs;
+    this.sql.exec(`DELETE FROM ${this.t("recent_mutations")} WHERE expires_at <= ?`, nowMs);
+    this.sql.exec(`DELETE FROM ${this.t("kv_cache")} WHERE expires_at <= ?`, nowMs);
+    this.sql.exec(`DELETE FROM ${this.t("leases")} WHERE expires_at <= ?`, nowMs);
+    this.sql.exec(
+      `DELETE FROM ${this.t("reviews")} WHERE status != 'pending' AND created_at <= ?`,
+      nowMs - REVIEW_RETENTION_MS,
+    );
+    this.sql.exec(
+      `DELETE FROM ${this.t("reviews")} WHERE status = 'pending' AND created_at <= ?`,
+      nowMs - PENDING_REVIEW_RETENTION_MS,
+    );
+    this.sql.exec(
+      `DELETE FROM ${this.t("reviews")}
+       WHERE review_id NOT IN (
+         SELECT review_id FROM ${this.t("reviews")}
+         ORDER BY created_at DESC
+         LIMIT ${MAX_REVIEWS}
+       )`,
+    );
+  }
+
+  private maybePruneExpired(nowMs: number): void {
+    if (nowMs - this.lastPruneMs >= MUTATION_PRUNE_INTERVAL_MS) {
+      this.pruneExpired(nowMs);
+    }
+  }
+
+  upsertEntity(row: EntityUpsertRow): void {
     const now = row.nowMs ?? Date.now();
     this.sql.exec(
       `INSERT INTO ${this.t("entities")} (kind, id, identifier, team_key, updated_at, json_payload, synced_at)
@@ -178,6 +256,46 @@ export class LebopSqliteMirror {
       row.json_payload,
       now,
     );
+  }
+
+  /** Chunked multi-row upsert staying strictly under DO SQLite's 100-variable bind limit. */
+  upsertEntities(rows: EntityUpsertRow[], nowMs?: number): number {
+    if (rows.length === 0) return 0;
+    const defaultNow = nowMs ?? Date.now();
+    if (rows.length === 1) {
+      const only = rows[0]!;
+      this.upsertEntity(only.nowMs === undefined ? { ...only, nowMs: defaultNow } : only);
+      return 1;
+    }
+
+    for (let offset = 0; offset < rows.length; offset += UPSERT_BATCH_MAX) {
+      const chunk = rows.slice(offset, offset + UPSERT_BATCH_MAX);
+      const placeholders = chunk.map(() => "(?, ?, ?, ?, ?, ?, ?)").join(", ");
+      const bindings: unknown[] = [];
+      for (const row of chunk) {
+        bindings.push(
+          row.kind,
+          row.id,
+          row.identifier ? row.identifier.toUpperCase() : null,
+          row.team_key ? row.team_key.toUpperCase() : null,
+          row.updated_at ?? null,
+          row.json_payload,
+          row.nowMs ?? defaultNow,
+        );
+      }
+      this.sql.exec(
+        `INSERT INTO ${this.t("entities")} (kind, id, identifier, team_key, updated_at, json_payload, synced_at)
+         VALUES ${placeholders}
+         ON CONFLICT(kind, id) DO UPDATE SET
+           identifier = excluded.identifier,
+           team_key = excluded.team_key,
+           updated_at = excluded.updated_at,
+           json_payload = excluded.json_payload,
+           synced_at = excluded.synced_at`,
+        ...bindings,
+      );
+    }
+    return rows.length;
   }
 
   removeEntity(kind: string, id: string): void {
@@ -344,7 +462,7 @@ export class LebopSqliteMirror {
     ttlMs = 120_000,
     nowMs = Date.now(),
   ): void {
-    this.maybePruneMutations(nowMs);
+    this.maybePruneExpired(nowMs);
     this.sql.exec(
       `INSERT OR REPLACE INTO ${this.t("recent_mutations")} (fingerprint, entity_id, expires_at) VALUES (?, ?, ?)`,
       fingerprint,
@@ -363,7 +481,7 @@ export class LebopSqliteMirror {
       .toArray()[0];
     if (!row) return false;
     this.sql.exec(`DELETE FROM ${this.t("recent_mutations")} WHERE fingerprint = ?`, fingerprint);
-    this.maybePruneMutations(nowMs);
+    this.maybePruneExpired(nowMs);
     return Number(row.expires_at ?? 0) > nowMs;
   }
 
@@ -391,6 +509,7 @@ export class LebopSqliteMirror {
     ttlMs: number,
     nowMs = Date.now(),
   ): void {
+    this.maybePruneExpired(nowMs);
     this.sql.exec(
       `INSERT OR REPLACE INTO ${this.t("kv_cache")} (cache_key, tag, json_payload, expires_at)
        VALUES (?, ?, ?, ?)`,
@@ -414,7 +533,12 @@ export class LebopSqliteMirror {
   }
 
   /** Atomic single-threaded DO SQLite lease acquisition (prevents multi-session race conditions). */
-  claimLease(entityId: string, holderId: string, ttlMs = 300_000, nowMs = Date.now()): LeaseResult {
+  claimLease(
+    entityId: string,
+    holderId: string,
+    ttlMs = DEFAULT_LEASE_TTL_MS,
+    nowMs = Date.now(),
+  ): LeaseResult {
     const existing = this.sql
       .exec(
         `SELECT holder_id, expires_at FROM ${this.t("leases")} WHERE entity_id = ? LIMIT 1`,
@@ -437,7 +561,9 @@ export class LebopSqliteMirror {
       };
     }
 
-    const expiresAt = nowMs + ttlMs;
+    this.maybePruneExpired(nowMs);
+    const clampedTtlMs = clampLeaseTtlMs(ttlMs);
+    const expiresAt = nowMs + clampedTtlMs;
     this.sql.exec(
       `INSERT INTO ${this.t("leases")} (entity_id, holder_id, acquired_at, expires_at)
        VALUES (?, ?, ?, ?)
@@ -470,6 +596,26 @@ export class LebopSqliteMirror {
       JSON.stringify(meta),
       nowMs,
     );
+  }
+
+  getRateLimit(workspace: string): RateLimitRecord | null {
+    const row = this.sql
+      .exec(
+        `SELECT json_state, updated_at FROM ${this.t("rate_limits")} WHERE workspace = ? LIMIT 1`,
+        workspace,
+      )
+      .toArray()[0];
+    if (!row || typeof row.json_state !== "string") return null;
+    try {
+      const parsed = JSON.parse(row.json_state);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      return {
+        state: parsed as Record<string, unknown>,
+        updated_at: Number(row.updated_at ?? 0),
+      };
+    } catch {
+      return null;
+    }
   }
 
   appendEvent(
@@ -537,6 +683,7 @@ export class LebopSqliteMirror {
   }
 
   saveReview(reviewId: string, contentHash: string, changesJson: string, nowMs = Date.now()): void {
+    this.maybePruneExpired(nowMs);
     this.sql.exec(
       `INSERT OR REPLACE INTO ${this.t("reviews")} (review_id, content_hash, changes_json, status, created_at, applied_at)
        VALUES (?, ?, ?, 'pending', ?, NULL)`,
@@ -567,6 +714,7 @@ export class LebopSqliteMirror {
   }
 
   markReviewApplied(reviewId: string, nowMs = Date.now()): void {
+    this.maybePruneExpired(nowMs);
     this.sql.exec(
       `UPDATE ${this.t("reviews")} SET status = 'applied', applied_at = ? WHERE review_id = ?`,
       nowMs,
@@ -574,8 +722,12 @@ export class LebopSqliteMirror {
     );
   }
 
-  stats(): { entities: number; active_leases: number; events: number; pending_reviews: number } {
-    const now = Date.now();
+  stats(nowMs = Date.now()): {
+    entities: number;
+    active_leases: number;
+    events: number;
+    pending_reviews: number;
+  } {
     const row = this.sql
       .exec(
         `SELECT
@@ -583,7 +735,7 @@ export class LebopSqliteMirror {
            (SELECT COUNT(*) FROM ${this.t("leases")} WHERE expires_at > ?) AS l,
            (SELECT COUNT(*) FROM ${this.t("events")}) AS ev,
            (SELECT COUNT(*) FROM ${this.t("reviews")} WHERE status = 'pending') AS rv`,
-        now,
+        nowMs,
       )
       .toArray()[0];
     return {

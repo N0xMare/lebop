@@ -21,6 +21,16 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // 2b. Top-level batteries-included convenience module (`@import("lebop")`).
+    const lebop_mod = b.addModule("lebop", .{
+        .root_source_file = b.path("src/adapters/native.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "lebop_core", .module = core_mod },
+        },
+    });
+
     // 3. Native CLI + stdio MCP executable.
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/bin/main.zig"),
@@ -78,8 +88,10 @@ pub fn build(b: *std.Build) void {
         "lebop_manifest",
         "lebop_session_start",
         "lebop_session_step",
+        "lebop_session_step_http",
         "lebop_session_destroy",
         "lebop_ingest_webhook",
+        "lebop_ingest_webhook_raw",
     };
 
     const wasm = b.addExecutable(.{
@@ -104,6 +116,7 @@ pub fn build(b: *std.Build) void {
         "-Oz",
         "--converge",
         "--merge-similar-functions",
+        "--one-caller-inline-max-function-size=200",
         "--enable-bulk-memory",
         "--enable-sign-ext",
         "--enable-mutable-globals",
@@ -136,6 +149,19 @@ pub fn build(b: *std.Build) void {
     const bin_tests = b.addTest(.{ .root_module = exe_mod });
     const run_bin_tests = b.addRunArtifact(bin_tests);
     test_step.dependOn(&run_bin_tests.step);
+
+    const embed_smoke_mod = b.createModule(.{
+        .root_source_file = b.path("tests/embed_smoke.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "lebop_core", .module = core_mod },
+            .{ .name = "lebop", .module = lebop_mod },
+        },
+    });
+    const embed_smoke_tests = b.addTest(.{ .root_module = embed_smoke_mod });
+    const run_embed_smoke_tests = b.addRunArtifact(embed_smoke_tests);
+    test_step.dependOn(&run_embed_smoke_tests.step);
 
     // 7. Black-box native CLI + stdio MCP integration & live E2E suite (`zig build e2e [-- --live]`).
     const e2e_mod = b.createModule(.{

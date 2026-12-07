@@ -7,9 +7,11 @@ pub const Edit = struct {
     line: []const u8,
 };
 
+pub const DEFAULT_MAX_D: usize = 512;
+
 /// Compute shortest line-level edit script using Myers O(ND) algorithm.
 /// Falls back cleanly to a simple prefix/suffix + delete-all/insert-all diff if
-/// D exceeds `max_d` (bounds worst-case CPU/RAM inside Cloudflare Workers).
+/// D exceeds `DEFAULT_MAX_D` (bounds worst-case CPU/RAM inside Cloudflare Workers).
 pub fn diffLines(
     arena: std.mem.Allocator,
     old_lines: []const []const u8,
@@ -20,6 +22,7 @@ pub fn diffLines(
     while (prefix < old_lines.len and prefix < new_lines.len and
         std.mem.eql(u8, old_lines[prefix], new_lines[prefix])) : (prefix += 1)
     {}
+    std.debug.assert(prefix <= old_lines.len and prefix <= new_lines.len);
 
     var old_end = old_lines.len;
     var new_end = new_lines.len;
@@ -29,6 +32,8 @@ pub fn diffLines(
         old_end -= 1;
         new_end -= 1;
     }
+    std.debug.assert(prefix <= old_end and old_end <= old_lines.len);
+    std.debug.assert(prefix <= new_end and new_end <= new_lines.len);
 
     var edits: std.ArrayList(Edit) = .empty;
     for (old_lines[0..prefix]) |l| try edits.append(arena, .{ .kind = .equal, .line = l });
@@ -41,12 +46,24 @@ pub fn diffLines(
     } else if (b.len == 0) {
         for (a) |l| try edits.append(arena, .{ .kind = .delete, .line = l });
     } else {
-        const mid = try myersMid(arena, a, b, 2048);
+        const mid = try myersMid(arena, a, b, DEFAULT_MAX_D);
         try edits.appendSlice(arena, mid);
     }
 
     for (old_lines[old_end..]) |l| try edits.append(arena, .{ .kind = .equal, .line = l });
     return edits.toOwnedSlice(arena);
+}
+
+fn fallbackEdits(
+    arena: std.mem.Allocator,
+    a: []const []const u8,
+    b: []const []const u8,
+) std.mem.Allocator.Error![]Edit {
+    var fallback: std.ArrayList(Edit) = .empty;
+    try fallback.ensureTotalCapacity(arena, a.len + b.len);
+    for (a) |l| fallback.appendAssumeCapacity(.{ .kind = .delete, .line = l });
+    for (b) |l| fallback.appendAssumeCapacity(.{ .kind = .insert, .line = l });
+    return fallback.toOwnedSlice(arena);
 }
 
 fn myersMid(
@@ -55,36 +72,48 @@ fn myersMid(
     b: []const []const u8,
     max_d_cap: usize,
 ) ![]Edit {
-    const n: isize = @intCast(a.len);
-    const m: isize = @intCast(b.len);
+    const max_coord: usize = std.math.maxInt(i32) / 4;
+    if (a.len > max_coord or b.len > max_coord) {
+        return fallbackEdits(arena, a, b);
+    }
+
+    const n: i32 = @intCast(a.len);
+    const m: i32 = @intCast(b.len);
     const max_d_u: usize = @min(a.len + b.len, max_d_cap);
-    const offset: isize = @intCast(max_d_u);
+    if (max_d_u == 0) return fallbackEdits(arena, a, b);
+    std.debug.assert(max_d_u <= @as(usize, std.math.maxInt(i32) / 2));
+
+    const offset: i32 = @intCast(max_d_u);
     const v_len: usize = 2 * max_d_u + 1;
 
-    var v = try arena.alloc(isize, v_len);
+    var v = try arena.alloc(i32, v_len);
     @memset(v, 0);
 
-    var trace: std.ArrayList([]isize) = .empty;
+    var trace: std.ArrayList([]i32) = .empty;
 
     var found_d: ?usize = null;
     var d: usize = 0;
     outer: while (d <= max_d_u) : (d += 1) {
+        std.debug.assert(d <= max_d_u);
         // Snapshot only the active diagonal window [-d..d] instead of the entire v buffer.
-        const snap: []isize = if (d == 0)
+        const snap: []i32 = if (d == 0)
             &.{}
         else
-            try arena.dupe(isize, v[max_d_u - d .. max_d_u + d + 1]);
+            try arena.dupe(i32, v[max_d_u - d .. max_d_u + d + 1]);
         try trace.append(arena, snap);
 
-        const di: isize = @intCast(d);
-        var k: isize = -di;
+        const di: i32 = @intCast(d);
+        var k: i32 = -di;
         while (k <= di) : (k += 2) {
+            std.debug.assert(k + offset >= 0);
             const idx_k: usize = @intCast(k + offset);
-            var x: isize = if (k == -di or (k != di and v[@intCast(k - 1 + offset)] < v[@intCast(k + 1 + offset)]))
+            std.debug.assert(idx_k < v.len);
+            var x: i32 = if (k == -di or (k != di and v[@intCast(k - 1 + offset)] < v[@intCast(k + 1 + offset)]))
                 v[@intCast(k + 1 + offset)]
             else
                 v[@intCast(k - 1 + offset)] + 1;
-            var y: isize = x - k;
+            var y: i32 = x - k;
+            std.debug.assert(x >= 0 and y >= 0);
 
             while (x < n and y < m and std.mem.eql(u8, a[@intCast(x)], b[@intCast(y)])) {
                 x += 1;
@@ -99,41 +128,47 @@ fn myersMid(
     }
 
     if (found_d == null) {
-        // Bounded fallback when documents diverge massively (>2048 edits).
-        var fallback: std.ArrayList(Edit) = .empty;
-        for (a) |l| try fallback.append(arena, .{ .kind = .delete, .line = l });
-        for (b) |l| try fallback.append(arena, .{ .kind = .insert, .line = l });
-        return fallback.toOwnedSlice(arena);
+        // Bounded fallback when documents diverge massively (>DEFAULT_MAX_D edits).
+        return fallbackEdits(arena, a, b);
     }
 
     // Backtrack shortest edit script using windowed trace snapshots (index diag -> diag + di).
     var rev: std.ArrayList(Edit) = .empty;
-    var x: isize = n;
-    var y: isize = m;
+    var x: i32 = n;
+    var y: i32 = m;
     var step_d: usize = found_d.?;
+    std.debug.assert(step_d <= max_d_u);
     while (step_d > 0) : (step_d -= 1) {
         const prev_v = trace.items[step_d];
-        const k = x - y;
-        const di: isize = @intCast(step_d);
-        const prev_k: isize = if (k == -di or (k != di and prev_v[@intCast(k - 1 + di)] < prev_v[@intCast(k + 1 + di)]))
+        const k: i32 = x - y;
+        const di: i32 = @intCast(step_d);
+        std.debug.assert(k >= -di and k <= di);
+        const prev_k: i32 = if (k == -di or (k != di and prev_v[@intCast(k - 1 + di)] < prev_v[@intCast(k + 1 + di)]))
             k + 1
         else
             k - 1;
 
-        const prev_x = prev_v[@intCast(prev_k + di)];
-        const prev_y = prev_x - prev_k;
+        std.debug.assert(prev_k + di >= 0);
+        const prev_idx: usize = @intCast(prev_k + di);
+        std.debug.assert(prev_idx < prev_v.len);
+        const prev_x: i32 = prev_v[prev_idx];
+        const prev_y: i32 = prev_x - prev_k;
+        std.debug.assert(prev_x >= 0 and prev_y >= 0);
 
         while (x > prev_x and y > prev_y) {
             x -= 1;
             y -= 1;
+            std.debug.assert(x >= 0 and y >= 0);
             try rev.append(arena, .{ .kind = .equal, .line = a[@intCast(x)] });
         }
 
         if (x == prev_x) {
             y -= 1;
+            std.debug.assert(y >= 0 and y < m);
             try rev.append(arena, .{ .kind = .insert, .line = b[@intCast(y)] });
         } else {
             x -= 1;
+            std.debug.assert(x >= 0 and x < n);
             try rev.append(arena, .{ .kind = .delete, .line = a[@intCast(x)] });
         }
     }
@@ -141,8 +176,10 @@ fn myersMid(
     while (x > 0 and y > 0) {
         x -= 1;
         y -= 1;
+        std.debug.assert(x >= 0 and y >= 0);
         try rev.append(arena, .{ .kind = .equal, .line = a[@intCast(x)] });
     }
+    std.debug.assert(x == 0 and y == 0);
 
     std.mem.reverse(Edit, rev.items);
     return rev.toOwnedSlice(arena);
@@ -369,4 +406,64 @@ test "diffLines and createUnifiedPatch handle 500-line document with 100 edits a
     try std.testing.expect(std.mem.find(u8, patch, "+line-005-edited\n") != null);
     try std.testing.expect(std.mem.find(u8, patch, "+inserted-after-010\n") != null);
     try std.testing.expect(std.mem.find(u8, patch, "@@ ") != null);
+}
+
+test "diffLines falls back cleanly with bounded memory when edits exceed DEFAULT_MAX_D" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    // 300 completely divergent old lines vs 300 completely divergent new lines (600 edits > 512),
+    // wrapped in shared prefix and suffix lines.
+    var old_lines: std.ArrayList([]const u8) = .empty;
+    var new_lines: std.ArrayList([]const u8) = .empty;
+
+    try old_lines.append(arena, "shared-header-1");
+    try old_lines.append(arena, "shared-header-2");
+    try new_lines.append(arena, "shared-header-1");
+    try new_lines.append(arena, "shared-header-2");
+
+    for (0..300) |i| {
+        try old_lines.append(arena, try std.fmt.allocPrint(arena, "old-only-{d}", .{i}));
+        try new_lines.append(arena, try std.fmt.allocPrint(arena, "new-only-{d}", .{i}));
+    }
+
+    try old_lines.append(arena, "shared-footer-1");
+    try new_lines.append(arena, "shared-footer-1");
+
+    const edits = try diffLines(arena, old_lines.items, new_lines.items);
+
+    var recon_old: std.ArrayList([]const u8) = .empty;
+    var recon_new: std.ArrayList([]const u8) = .empty;
+    var eq_count: usize = 0;
+    var del_count: usize = 0;
+    var ins_count: usize = 0;
+    for (edits) |e| {
+        switch (e.kind) {
+            .equal => {
+                try recon_old.append(arena, e.line);
+                try recon_new.append(arena, e.line);
+                eq_count += 1;
+            },
+            .delete => {
+                try recon_old.append(arena, e.line);
+                del_count += 1;
+            },
+            .insert => {
+                try recon_new.append(arena, e.line);
+                ins_count += 1;
+            },
+        }
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), eq_count);
+    try std.testing.expectEqual(@as(usize, 300), del_count);
+    try std.testing.expectEqual(@as(usize, 300), ins_count);
+    try std.testing.expectEqual(old_lines.items.len, recon_old.items.len);
+    for (old_lines.items, recon_old.items) |a, b| try std.testing.expectEqualStrings(a, b);
+    try std.testing.expectEqual(new_lines.items.len, recon_new.items.len);
+    for (new_lines.items, recon_new.items) |a, b| try std.testing.expectEqualStrings(a, b);
+
+    // Peak memory with i32 trace and DEFAULT_MAX_D=512 stays well below 2.5 MiB (was 16-32 MiB).
+    try std.testing.expect(arena_impl.queryCapacity() < 3 * 1024 * 1024);
 }

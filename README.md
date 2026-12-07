@@ -9,13 +9,13 @@
 
 One `std`-only Zig Sans-IO core compiles to:
 
-1. **`lebop`** — a single **~925 KiB** static native binary (~2.1 ms cold start, ~2.0 MiB RSS) serving both the agent-first CLI and stdio MCP server (`compact` 3 / `core` 17 / `full` 104 tools — **100% drop-in `v0.1.1` 103-tool parity** + `list_users`), with optional `--remote <url>` routing to Cloudflare.
-2. **`lebop.wasm`** — a **~294 KiB** raw / **~111 KiB** gzip (`wasm-opt -Oz`, 256 KiB initial linear memory) `wasm32-freestanding` module embedded in [`cloudflare/`](cloudflare/) (`LebopWorkspaceDO`) for Streamable HTTP MCP, Linear webhooks, hot DO SQLite mirror, atomic issue leases, and global rate-limit governance.
+1. **`lebop`** — a single **~887 KiB** static native binary (~2.2 ms cold start, ~2.0 MiB RSS) serving both the agent-first CLI and stdio MCP server (`compact` 3 / `core` 17 / `full` 104 tools — **100% drop-in `v0.1.1` 103-tool parity** + `list_users`), plus embeddable Zig modules (`lebop_core` Sans-IO / `lebop` native `Client`), with optional `--remote <url>` routing to Cloudflare.
+2. **`lebop.wasm`** — a **~298 KiB** raw / **~113 KiB** gzip (`wasm-opt -Oz`, 256 KiB initial linear memory, 9-symbol ABI with zero-escape raw-body fast paths) `wasm32-freestanding` module embedded in [`cloudflare/`](cloudflare/) (`LebopWorkspaceDO`) for Streamable HTTP MCP, Linear webhooks, hot DO SQLite mirror, atomic issue leases, and global rate-limit governance.
 
 Auth uses a Linear **Personal API Key** (Settings → API in Linear). Machine output (`schema_version: 2`, TOON default for tabular payloads / compact JSON for flat payloads) is the default for agents.
 
 **Architecture & references:**
-- [`docs/v2-architecture.md`](docs/v2-architecture.md) — v0.2.0 pure-Zig Sans-IO core, 7-symbol Wasm ABI, and `LebopWorkspaceDO` design
+- [`docs/v2-architecture.md`](docs/v2-architecture.md) — pure-Zig Sans-IO core, 9-symbol Wasm ABI, and `LebopWorkspaceDO` design
 - [`cloudflare/README.md`](cloudflare/README.md) — Cloudflare Worker & Durable Object deployment, Streamable HTTP MCP, webhooks, and tests
 - [`agents/README.md`](agents/README.md) — isolated CLI and MCP agent skills + slash commands
 - [`docs/spec.md`](docs/spec.md) — product contract, Linear API conventions, and lint rules
@@ -30,7 +30,7 @@ Auth uses a Linear **Personal API Key** (Settings → API in Linear). Machine ou
 curl -fsSL https://raw.githubusercontent.com/N0xMare/lebop/main/scripts/install.sh | bash
 ```
 
-Installs a single static binary (SHA-256 verified) to `~/.local/bin/lebop` (or `/usr/local/bin/lebop`). Override with `LEBOP_INSTALL_DIR=...` or pin `LEBOP_VERSION=v0.2.0`.
+Installs a single static binary (SHA-256 verified) to `~/.local/bin/lebop` (or `/usr/local/bin/lebop`). Override with `LEBOP_INSTALL_DIR=...` or pin `LEBOP_VERSION=v0.2.1`.
 
 ### Build from source (Zig 0.17.1, zero external Zig dependencies)
 

@@ -16,12 +16,25 @@ pub const McpDispatch = union(enum) {
     },
 };
 
+/// Typed dispatch avoiding JSON re-serialization of `arguments` for native Zig hosts.
+/// `run_session.start_req.args` borrows directly from the caller's parsed `std.json.Value`.
+pub const TypedMcpDispatch = union(enum) {
+    none,
+    immediate: []u8,
+    run_session: struct {
+        id_raw_json: []u8,
+        start_req: session.StartRequest,
+    },
+};
+
 pub const McpContext = struct {
     profile: ops.Profile = .core,
     read_only_policy: bool = false,
     token: []const u8 = "",
     api_url: []const u8 = version.DEFAULT_LINEAR_API_URL,
     workspace: ?[]const u8 = null,
+    now_ms: i64 = 0,
+    rng_seed: u64 = 0,
 };
 
 /// Parse one incoming JSON-RPC 2.0 request line and either return an immediate response
@@ -38,13 +51,13 @@ pub fn handleRequest(
     return handleParsedRequest(gpa, parsed.value, ctx);
 }
 
-/// Dispatch an already-parsed JSON-RPC 2.0 request value so stdio/HTTP adapters
-/// can inspect metadata (e.g. workspace) and dispatch without parsing twice.
-pub fn handleParsedRequest(
+/// Dispatch an already-parsed JSON-RPC 2.0 request value returning a typed `session.StartRequest`
+/// directly (zero JSON re-serialization of `arguments`!).
+pub fn handleParsedRequestTyped(
     gpa: std.mem.Allocator,
     val: std.json.Value,
     ctx: McpContext,
-) !McpDispatch {
+) !TypedMcpDispatch {
     if (val != .object) {
         return .{ .immediate = try formatJsonRpcError(gpa, "null", -32600, "Invalid Request") };
     }
@@ -95,7 +108,7 @@ pub fn handleParsedRequest(
     }
 
     if (std.mem.eql(u8, method, "ping")) {
-        return .{ .immediate = try std.fmt.allocPrint(gpa, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}", .{id_slice}) };
+        return .{ .immediate = try json_util.concatSlices(gpa, &.{ "{\"jsonrpc\":\"2.0\",\"id\":", id_slice, ",\"result\":{}}" }) };
     }
 
     if (std.mem.eql(u8, method, "tools/list")) {
@@ -138,7 +151,7 @@ pub fn handleParsedRequest(
         }
         const tool_name = name_val.string;
         const spec = ops.findByOpOrTool(tool_name) orelse {
-            const msg = try std.fmt.allocPrint(gpa, "Tool {s} not found", .{tool_name});
+            const msg = try json_util.concatSlices(gpa, &.{ "Tool ", tool_name, " not found" });
             defer gpa.free(msg);
             const err_text = try json_util.errJson(gpa, .not_found, msg, null);
             defer gpa.free(err_text);
@@ -146,31 +159,58 @@ pub fn handleParsedRequest(
         };
 
         const args_val = params.object.get("arguments") orelse std.json.Value{ .object = .empty };
-        // Build Session start JSON.
-        var req_out: std.Io.Writer.Allocating = .init(gpa);
-        errdefer req_out.deinit();
-        var rw: std.json.Stringify = .{ .writer = &req_out.writer };
-        var row = json_util.ObjWriter.init(&rw);
-        try rw.beginObject();
-        try row.kvStr("op", spec.op_name);
-        try row.kvStr("surface", "mcp");
-        try row.kvBool("read_only", ctx.read_only_policy);
-        try row.kvStr("api_url", ctx.api_url);
-        if (ctx.token.len > 0) try row.kvStr("token", ctx.token);
-        try row.kvOptStr("workspace", ctx.workspace);
-        try row.kvVal("arguments", args_val);
-        try rw.endObject();
-
-        const req_json = try req_out.toOwnedSlice();
         const owned_id = id_raw.?;
         id_raw = null;
         return .{ .run_session = .{
             .id_raw_json = owned_id,
-            .session_req_json = req_json,
+            .start_req = .{
+                .op_name = spec.op_name,
+                .args = args_val,
+                .token = ctx.token,
+                .workspace = ctx.workspace,
+                .api_url = ctx.api_url,
+                .surface = .mcp,
+                .read_only_policy = ctx.read_only_policy,
+                .now_ms = ctx.now_ms,
+                .rng_seed = ctx.rng_seed,
+            },
         } };
     }
 
     return .{ .immediate = try formatJsonRpcError(gpa, id_slice, -32601, "Method not found") };
+}
+
+/// Dispatch an already-parsed JSON-RPC 2.0 request value (backward-compatible JSON `session_req_json` wrapper).
+pub fn handleParsedRequest(
+    gpa: std.mem.Allocator,
+    val: std.json.Value,
+    ctx: McpContext,
+) !McpDispatch {
+    const typed = try handleParsedRequestTyped(gpa, val, ctx);
+    return switch (typed) {
+        .none => .none,
+        .immediate => |buf| .{ .immediate = buf },
+        .run_session => |job| blk: {
+            errdefer gpa.free(job.id_raw_json);
+            var req_out: std.Io.Writer.Allocating = .init(gpa);
+            errdefer req_out.deinit();
+            var rw: std.json.Stringify = .{ .writer = &req_out.writer };
+            var row = json_util.ObjWriter.init(&rw);
+            try rw.beginObject();
+            try row.kvStr("op", job.start_req.op_name);
+            try row.kvStr("surface", "mcp");
+            try row.kvBool("read_only", job.start_req.read_only_policy);
+            try row.kvStr("api_url", job.start_req.api_url);
+            if (job.start_req.token.len > 0) try row.kvStr("token", job.start_req.token);
+            try row.kvOptStr("workspace", job.start_req.workspace);
+            try row.kvVal("arguments", job.start_req.args);
+            try rw.endObject();
+            break :blk .{ .run_session = .{
+                .id_raw_json = job.id_raw_json,
+                .session_req_json = try req_out.toOwnedSlice(),
+            } };
+        },
+    };
 }
 
 /// Wrap a terminal `Session` payload (compact JSON string) into an MCP JSON-RPC `tools/call` result.
@@ -273,4 +313,20 @@ test "MCP initialize, tools/list compact/core, and unknown-tool error contract" 
     defer sess.destroy();
     const eff = try sess.step("");
     try std.testing.expect(std.mem.find(u8, eff, "\"kind\":\"done\"") != null);
+
+    // 6. handleParsedRequestTyped dispatches directly to Session.createTyped + stepTyped (zero args re-serialization)
+    var parsed6 = try json_util.parseValue(gpa,
+        \\{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"lint_text","arguments":{"content":"hi\n---","fix":true}}}
+    );
+    defer parsed6.deinit();
+    const d6 = try handleParsedRequestTyped(gpa, parsed6.value, .{ .profile = .full, .now_ms = 1234, .rng_seed = 77 });
+    defer gpa.free(d6.run_session.id_raw_json);
+    try std.testing.expectEqualStrings("6", d6.run_session.id_raw_json);
+    try std.testing.expectEqual(@as(i64, 1234), d6.run_session.start_req.now_ms);
+    try std.testing.expectEqual(@as(u64, 77), d6.run_session.start_req.rng_seed);
+    const tsess = try session.Session.createTyped(gpa, d6.run_session.start_req);
+    defer tsess.destroy();
+    const teff = try tsess.stepTyped(.start);
+    try std.testing.expect(teff == .done);
+    try std.testing.expect(std.mem.find(u8, teff.done, "\"fixed\":true") != null);
 }

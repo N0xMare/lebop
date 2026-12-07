@@ -1,10 +1,17 @@
 const std = @import("std");
 const core = @import("lebop_core");
-const native = @import("lebop_native");
+const http = @import("native_http.zig");
+const fs = @import("native_fs.zig");
 
 const ju = core.json_util;
 
-/// Fast O(1) predicate identifying operations handled locally on native hosts by `tryHandleLocalOp`.
+pub const WritebackWarning = struct {
+    path: []const u8,
+    identifier: []const u8,
+    err_name: []const u8,
+};
+
+/// Fast O(1) predicate identifying operations handled locally on native hosts by `tryHandleLocalOpWithStore`.
 pub fn isLocalOp(id: core.ops.OpId) bool {
     return switch (id) {
         .auth_list_workspaces,
@@ -26,21 +33,46 @@ pub fn isLocalOp(id: core.ops.OpId) bool {
     };
 }
 
-/// Shared native host executor for local-FS, auth, config, plan, cache, diff, and lint ops.
-/// Used identically by both `cli.zig` and `mcp_stdio.zig` so all 104 MCP tools and CLI verbs
-/// have 100% parity on native hosts while `lebop_core` remains pure Sans-IO for Wasm.
-pub fn tryHandleLocalOp(
+/// Thin `Environ.Map` wrapper for CLI and stdio MCP binaries.
+pub fn tryHandleLocalOpFromEnviron(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
-    driver: *native.http.NativeDriver,
-    auth: native.fs.ResolvedAuth,
+    driver: *http.NativeDriver,
+    auth: fs.ResolvedAuth,
     op_spec: *const core.ops.OpSpec,
     args: std.json.ObjectMap,
     is_mcp: bool,
     read_only: bool,
-) !?native.http.SessionOutcome {
+) !?http.SessionOutcome {
+    return tryHandleLocalOpWithStore(
+        gpa,
+        arena,
+        fs.Store.fromEnviron(io, env),
+        driver,
+        auth,
+        op_spec,
+        args,
+        is_mcp,
+        read_only,
+    );
+}
+
+/// Shared native host executor for local-FS, auth, config, plan, cache, diff, and lint ops.
+/// Parameterized by `store: fs.Store` so CLI, stdio MCP, and Zig embedders (`lebop.Client`)
+/// all share 100% parity without requiring process `Environ.Map` or global `cwd()`.
+pub fn tryHandleLocalOpWithStore(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    store: fs.Store,
+    driver: *http.NativeDriver,
+    auth: fs.ResolvedAuth,
+    op_spec: *const core.ops.OpSpec,
+    args: std.json.ObjectMap,
+    is_mcp: bool,
+    read_only: bool,
+) !?http.SessionOutcome {
     if (read_only and !op_spec.safety.read_only) {
         return .{
             .is_error = true,
@@ -50,12 +82,12 @@ pub fn tryHandleLocalOp(
 
     switch (op_spec.id) {
         .auth_list_workspaces => {
-            const j = try native.fs.inspectAuthStatusJson(arena, io, env, auth.workspace);
+            const j = try store.inspectAuthStatusJson(arena, auth.workspace);
             return .{ .is_error = false, .payload_json = try gpa.dupe(u8, j) };
         },
         .auth_set_default_workspace => {
             const slug = ju.getStr(args, "slug") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .invalid_arguments, "slug is required", null)) };
-            const path = native.fs.switchAuthDefaultWorkspace(arena, io, env, slug) catch |err| {
+            const path = store.switchAuthDefaultWorkspace(arena, slug) catch |err| {
                 return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .not_found, try ju.concatSlices(arena, &.{ "cannot switch workspace: ", @errorName(err) }), null)) };
             };
             var out: std.Io.Writer.Allocating = .init(arena);
@@ -72,7 +104,7 @@ pub fn tryHandleLocalOp(
         .config_set_workspace_default_team => {
             const ws = ju.getStr(args, "workspace_slug") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .invalid_arguments, "workspace_slug is required", null)) };
             const tk = ju.getStr(args, "team") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .invalid_arguments, "team is required", null)) };
-            const cfg_path = try native.fs.patchConfigDefaultTeam(arena, io, env, ws, tk);
+            const cfg_path = try store.patchConfigDefaultTeam(arena, ws, tk);
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
             var ow = ju.ObjWriter.init(&jw);
@@ -94,7 +126,7 @@ pub fn tryHandleLocalOp(
                 }
             }
             if (paths.items.len == 0) {
-                const cached = try native.fs.listCacheMarkdownPaths(arena, io, env, auth.workspace);
+                const cached = try store.listCacheMarkdownPaths(arena, auth.workspace);
                 for (cached) |p| try paths.append(arena, p);
             }
             var total_warns: usize = 0;
@@ -107,10 +139,10 @@ pub fn tryHandleLocalOp(
             try jw.objectField("files");
             try jw.beginArray();
             for (paths.items) |p| {
-                const raw = std.Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(4 * 1024 * 1024)) catch continue;
+                const raw = store.cwd.readFileAlloc(store.io, p, arena, .limited(4 * 1024 * 1024)) catch continue;
                 const lr = try core.lint.lintMarkdown(arena, raw, do_fix);
                 if (do_fix and lr.fixed_text != null and lr.fixed_count > 0) {
-                    try native.fs.writeFileAtomic(io, p, lr.fixed_text.?);
+                    try store.writeFileAtomic(p, lr.fixed_text.?);
                 }
                 total_warns += lr.warnings.len;
                 total_fixed += lr.fixed_count;
@@ -128,17 +160,17 @@ pub fn tryHandleLocalOp(
         },
         .plan_validate => {
             const dir = ju.getStr(args, "dir") orelse return null;
-            const vfiles = native.fs.readPlanDir(arena, io, dir) catch |err| {
+            const vfiles = store.readPlanDir(arena, dir) catch |err| {
                 return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .not_found, try ju.concatSlices(arena, &.{ "cannot read plan dir ", dir, ": ", @errorName(err) }), null)) };
             };
             const pv = try core.plan.validatePlan(arena, vfiles);
-            const j = try core.ops_workspace.formatPlanValidationJson(arena, pv);
+            const j = try core.plan.formatValidationJson(arena, pv);
             return .{ .is_error = !pv.valid, .payload_json = try gpa.dupe(u8, j) };
         },
         .plan_lint => {
             const dir = ju.getStr(args, "dir") orelse return null;
             const do_fix = ju.getBool(args, "fix") orelse false;
-            const vfiles = native.fs.readPlanDir(arena, io, dir) catch |err| {
+            const vfiles = store.readPlanDir(arena, dir) catch |err| {
                 return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .not_found, try ju.concatSlices(arena, &.{ "cannot read plan dir ", dir, ": ", @errorName(err) }), null)) };
             };
             var total_warns: usize = 0;
@@ -155,7 +187,7 @@ pub fn tryHandleLocalOp(
                 const lr = try core.lint.lintMarkdown(arena, vf.content, do_fix);
                 if (do_fix and lr.fixed_text != null and lr.fixed_count > 0) {
                     const fp = try ju.concatSlices(arena, &.{ dir, "/", vf.name });
-                    try native.fs.writeFileAtomic(io, fp, lr.fixed_text.?);
+                    try store.writeFileAtomic(fp, lr.fixed_text.?);
                 }
                 total_warns += lr.warnings.len;
                 total_fixed += lr.fixed_count;
@@ -173,7 +205,7 @@ pub fn tryHandleLocalOp(
         },
         .plan_diff => {
             const dir = ju.getStr(args, "dir") orelse return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .invalid_arguments, "dir is required", null)) };
-            const vfiles = try native.fs.readPlanDir(arena, io, dir);
+            const vfiles = try store.readPlanDir(arena, dir);
             const pv = try core.plan.validatePlan(arena, vfiles);
             const desc_map = switch (try fetchRemoteDescriptionsByIds(gpa, arena, driver, auth, pv.issues, is_mcp)) {
                 .ok => |m| m,
@@ -215,7 +247,7 @@ pub fn tryHandleLocalOp(
             if (!(ju.getBool(args, "confirm") orelse false)) {
                 return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .validation_error, "plan_pull overwrites local files and requires confirm=true", "pass --yes / confirm=true")) };
             }
-            const vfiles = try native.fs.readPlanDir(arena, io, dir);
+            const vfiles = try store.readPlanDir(arena, dir);
             const pv = try core.plan.validatePlan(arena, vfiles);
             const desc_map = switch (try fetchRemoteDescriptionsByIds(gpa, arena, driver, auth, pv.issues, is_mcp)) {
                 .ok => |m| m,
@@ -232,9 +264,9 @@ pub fn tryHandleLocalOp(
                 const key = try normalizeIssueRef(arena, lid);
                 const remote_desc = desc_map.get(key) orelse continue;
                 const orig = file_contents.get(iss.file_name) orelse continue;
-                const next = try native.fs.replaceMarkdownBodyPreservingFrontmatter(arena, orig, remote_desc);
+                const next = try fs.replaceMarkdownBodyPreservingFrontmatter(arena, orig, remote_desc);
                 const fp = try ju.concatSlices(arena, &.{ dir, "/", iss.file_name });
-                try native.fs.writeFileAtomic(io, fp, next);
+                try store.writeFileAtomic(fp, next);
                 updated += 1;
             }
             var out: std.Io.Writer.Allocating = .init(arena);
@@ -254,10 +286,10 @@ pub fn tryHandleLocalOp(
             if (!dry_run and !confirm) {
                 return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .validation_error, "plan_apply requires confirm=true (or dry_run=true)", "pass --yes / confirm=true or --dry-run")) };
             }
-            const vfiles = try native.fs.readPlanDir(arena, io, dir);
+            const vfiles = try store.readPlanDir(arena, dir);
             const validation = try core.plan.validatePlan(arena, vfiles);
             if (!validation.valid) {
-                const vj = try core.ops_workspace.formatPlanValidationJson(arena, validation);
+                const vj = try core.plan.formatValidationJson(arena, validation);
                 return .{ .is_error = true, .payload_json = try gpa.dupe(u8, vj) };
             }
             if (dry_run) {
@@ -272,13 +304,12 @@ pub fn tryHandleLocalOp(
                 try jw.endObject();
                 return .{ .is_error = false, .payload_json = try gpa.dupe(u8, out.written()) };
             }
-            return try executePlanApply(gpa, arena, io, driver, auth, dir, validation, is_mcp);
+            return try executePlanApply(gpa, arena, store, driver, auth, dir, validation, is_mcp);
         },
         .pull_project => {
-            const args_json = try ju.writeValueAlloc(arena, .{ .object = args }, .{});
-            const res = try runOp(arena, driver, auth, "pull.project", args_json, is_mcp);
+            const res = try runOpTyped(driver, auth, "pull.project", .{ .object = args }, is_mcp, false);
             if (!res.is_error) {
-                _ = native.fs.writePullProjectCache(arena, io, env, auth.workspace, res.payload_json) catch 0;
+                _ = store.writePullProjectCache(arena, auth.workspace, res.payload_json) catch 0;
             }
             return res;
         },
@@ -288,12 +319,11 @@ pub fn tryHandleLocalOp(
             var it = args.iterator();
             while (it.next()) |e| try merged.put(arena, e.key_ptr.*, e.value_ptr.*);
             if (merged.get("local_description") == null) {
-                if (try native.fs.readCachedDescription(arena, io, env, auth.workspace, id)) |ld| {
+                if (try store.readCachedDescription(arena, auth.workspace, id)) |ld| {
                     try merged.put(arena, "local_description", .{ .string = ld });
                 }
             }
-            const args_json = try ju.writeValueAlloc(arena, .{ .object = merged }, .{});
-            return try runOp(arena, driver, auth, "cache.diff_issue", args_json, is_mcp);
+            return try runOpTyped(driver, auth, "cache.diff_issue", .{ .object = merged }, is_mcp, false);
         },
         .cache_diff_project => {
             const pid = ju.getStr(args, "project_id") orelse return null;
@@ -301,29 +331,31 @@ pub fn tryHandleLocalOp(
             var it = args.iterator();
             while (it.next()) |e| try merged.put(arena, e.key_ptr.*, e.value_ptr.*);
             if (merged.get("local_content") == null) {
-                if (try native.fs.readCachedProjectContent(arena, io, env, auth.workspace, pid)) |lc| {
+                if (try store.readCachedProjectContent(arena, auth.workspace, pid)) |lc| {
                     try merged.put(arena, "local_content", .{ .string = lc });
                 }
             }
-            const args_json = try ju.writeValueAlloc(arena, .{ .object = merged }, .{});
-            return try runOp(arena, driver, auth, "cache.diff_project", args_json, is_mcp);
+            return try runOpTyped(driver, auth, "cache.diff_project", .{ .object = merged }, is_mcp, false);
         },
         .cache_gc => {
             const dry_run = ju.getBool(args, "dry_run") orelse false;
-            const pruned = try native.fs.deleteCleanCacheEntries(arena, io, env, auth.workspace, dry_run);
+            const raw_age = ju.getInt(args, "max_age_days") orelse 30;
+            const max_age_days: u64 = if (raw_age <= 0) 0 else @intCast(@min(raw_age, 3650));
+            const pruned = try store.gcCache(arena, auth.workspace, max_age_days, dry_run);
             var out: std.Io.Writer.Allocating = .init(arena);
             var jw: std.json.Stringify = .{ .writer = &out.writer };
             var ow = ju.ObjWriter.init(&jw);
             try jw.beginObject();
             try ow.kvUsize("schema_version", core.version.SCHEMA_VERSION);
             try ow.kvBool("dry_run", dry_run);
+            try ow.kvUsize("max_age_days", @intCast(max_age_days));
             try ow.kvUsize("pruned_count", pruned.len);
             try ow.kvStrArr("pruned", pruned);
             try jw.endObject();
             return .{ .is_error = false, .payload_json = try gpa.dupe(u8, out.written()) };
         },
         .cache_push => {
-            return try executeCachePush(gpa, arena, io, env, driver, auth, args, is_mcp);
+            return try executeCachePush(gpa, arena, store, driver, auth, args, is_mcp);
         },
         else => return null,
     }
@@ -331,7 +363,7 @@ pub fn tryHandleLocalOp(
 
 const RemoteDescFetch = union(enum) {
     ok: std.StringHashMapUnmanaged([]const u8),
-    err: native.http.SessionOutcome,
+    err: http.SessionOutcome,
 };
 
 /// Batch-fetch remote issue descriptions for all non-null `iss.linear_id` entries in chunks of 50
@@ -339,8 +371,8 @@ const RemoteDescFetch = union(enum) {
 fn fetchRemoteDescriptionsByIds(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
-    driver: *native.http.NativeDriver,
-    auth: native.fs.ResolvedAuth,
+    driver: *http.NativeDriver,
+    auth: fs.ResolvedAuth,
     issues: []const core.plan.PlanIssue,
     is_mcp: bool,
 ) !RemoteDescFetch {
@@ -360,17 +392,17 @@ fn fetchRemoteDescriptionsByIds(
     var start: usize = 0;
     while (start < ids.items.len) : (start += 50) {
         const chunk = ids.items[start..@min(start + 50, ids.items.len)];
-        var aout: std.Io.Writer.Allocating = .init(arena);
-        var aw: std.json.Stringify = .{ .writer = &aout.writer };
-        var aow = ju.ObjWriter.init(&aw);
-        try aw.beginObject();
-        try aow.kvStrArr("identifiers", chunk);
-        try aow.kvBool("include_comments", false);
-        try aow.kvBool("include_relations", false);
-        try aow.kvBool("full_content", true);
-        try aw.endObject();
+        var id_arr = std.json.Array.init(arena);
+        try id_arr.ensureTotalCapacity(chunk.len);
+        for (chunk) |cid| id_arr.appendAssumeCapacity(.{ .string = cid });
 
-        const pr = try runOp(arena, driver, auth, "pull.issues", aout.written(), is_mcp);
+        var args_obj: std.json.ObjectMap = .empty;
+        try args_obj.put(arena, "identifiers", .{ .array = id_arr });
+        try args_obj.put(arena, "include_comments", .{ .bool = false });
+        try args_obj.put(arena, "include_relations", .{ .bool = false });
+        try args_obj.put(arena, "full_content", .{ .bool = true });
+
+        const pr = try runOpTyped(driver, auth, "pull.issues", .{ .object = args_obj }, is_mcp, false);
         if (pr.is_error) return .{ .err = pr };
         defer gpa.free(pr.payload_json);
 
@@ -400,8 +432,8 @@ fn fetchRemoteDescriptionsByIds(
 fn resolveIssueUuidsBatch(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
-    driver: *native.http.NativeDriver,
-    auth: native.fs.ResolvedAuth,
+    driver: *http.NativeDriver,
+    auth: fs.ResolvedAuth,
     raw_refs: []const []const u8,
     out_map: *std.StringHashMapUnmanaged([]const u8),
     is_mcp: bool,
@@ -449,33 +481,36 @@ fn resolveIssueUuidsBatch(
 fn executePlanApply(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
-    io: std.Io,
-    driver: *native.http.NativeDriver,
-    auth: native.fs.ResolvedAuth,
+    store: fs.Store,
+    driver: *http.NativeDriver,
+    auth: fs.ResolvedAuth,
     plan_dir: []const u8,
     validation: core.plan.PlanValidation,
     is_mcp: bool,
-) !native.http.SessionOutcome {
+) !http.SessionOutcome {
     var project_id: ?[]const u8 = validation.project_linear_id;
     const plan_team = validation.team orelse "LEB";
+    var writeback_warnings: std.ArrayList(WritebackWarning) = .empty;
 
     if (project_id == null) {
         if (validation.project_name) |proj_name| {
-            var p_args: std.Io.Writer.Allocating = .init(arena);
-            var pw: std.json.Stringify = .{ .writer = &p_args.writer };
-            var pow = ju.ObjWriter.init(&pw);
-            try pw.beginObject();
-            try pow.kvStr("team", plan_team);
-            try pow.kvStr("name", proj_name);
-            try pw.endObject();
-            const pres = try runOp(arena, driver, auth, "projects.create", p_args.written(), is_mcp);
+            var p_args: std.json.ObjectMap = .empty;
+            try p_args.put(arena, "team", .{ .string = plan_team });
+            try p_args.put(arena, "name", .{ .string = proj_name });
+            const pres = try runOpTyped(driver, auth, "projects.create", .{ .object = p_args }, is_mcp, false);
             defer gpa.free(pres.payload_json);
             if (pres.is_error) return .{ .is_error = true, .payload_json = try gpa.dupe(u8, pres.payload_json) };
             const pp = try ju.parseValueLeaky(arena, pres.payload_json);
             if (ju.getPathStr(pp, &.{ "project", "id" })) |id_s| {
                 project_id = try arena.dupe(u8, id_s);
                 const ppath = try ju.concatSlices(arena, &.{ plan_dir, "/_project.md" });
-                native.fs.upsertFrontmatterLinearId(arena, io, ppath, project_id.?) catch {};
+                store.upsertFrontmatterLinearId(arena, ppath, project_id.?) catch |err| {
+                    try writeback_warnings.append(arena, .{
+                        .path = ppath,
+                        .identifier = project_id.?,
+                        .err_name = @errorName(err),
+                    });
+                };
             }
         }
     }
@@ -522,14 +557,10 @@ fn executePlanApply(
 
     if (uncreated_count > 0) {
         // Resolve team ID + workflow states + labels ONCE via `teams.get`.
-        var t_args: std.Io.Writer.Allocating = .init(arena);
-        var tw: std.json.Stringify = .{ .writer = &t_args.writer };
-        var tow = ju.ObjWriter.init(&tw);
-        try tw.beginObject();
-        try tow.kvStr("team", plan_team);
-        try tw.endObject();
+        var t_args: std.json.ObjectMap = .empty;
+        try t_args.put(arena, "team", .{ .string = plan_team });
 
-        const tres = try runOp(arena, driver, auth, "teams.get", t_args.written(), is_mcp);
+        const tres = try runOpTyped(driver, auth, "teams.get", .{ .object = t_args }, is_mcp, false);
         defer gpa.free(tres.payload_json);
         if (tres.is_error) return .{ .is_error = true, .payload_json = try gpa.dupe(u8, tres.payload_json) };
 
@@ -696,12 +727,28 @@ fn executePlanApply(
                         try slug_to_ident.put(arena, iss.slug, nid);
                         try created_ids.append(arena, nid);
                         const fpath = try ju.concatSlices(arena, &.{ plan_dir, "/", iss.file_name });
-                        native.fs.upsertFrontmatterLinearId(arena, io, fpath, nid) catch {};
+                        store.upsertFrontmatterLinearId(arena, fpath, nid) catch |err| {
+                            try writeback_warnings.append(arena, .{
+                                .path = fpath,
+                                .identifier = nid,
+                                .err_name = @errorName(err),
+                            });
+                        };
                     }
                 }
                 if (first_fail_slug) |bad_slug| {
                     const msg = try ju.concatSlices(arena, &.{ "Linear failed to create issue for plan slug ", bad_slug });
-                    return .{ .is_error = true, .payload_json = try gpa.dupe(u8, try makeErrJson(arena, !is_mcp, .validation_error, msg, "previously created issues in this batch were saved to frontmatter; re-run plan apply after fixing the failing issue")) };
+                    const hint = if (writeback_warnings.items.len > 0)
+                        "some frontmatter writebacks failed — inspect writeback_warnings and record linear_id manually before retrying"
+                    else
+                        "previously created issues in this batch were saved to frontmatter; re-run plan apply after fixing the failing issue";
+                    return .{
+                        .is_error = true,
+                        .payload_json = try gpa.dupe(
+                            u8,
+                            try makePlanApplyPartialErrJson(arena, !is_mcp, msg, hint, created_ids.items, writeback_warnings.items),
+                        ),
+                    };
                 }
             }
         }
@@ -813,20 +860,59 @@ fn executePlanApply(
     try ow.kvNullStr("project_id", project_id);
     try ow.kvStrArr("created_issues", created_ids.items);
     try ow.kvUsize("links_created", links_created);
+    try jw.objectField("writeback_warnings");
+    try writeWritebackWarningsJson(&jw, writeback_warnings.items);
     try jw.endObject();
     return .{ .is_error = false, .payload_json = try gpa.dupe(u8, out.written()) };
+}
+
+pub fn writeWritebackWarningsJson(jw: *std.json.Stringify, warnings: []const WritebackWarning) !void {
+    var ow = ju.ObjWriter.init(jw);
+    try jw.beginArray();
+    for (warnings) |w| {
+        try jw.beginObject();
+        try ow.kvStr("path", w.path);
+        try ow.kvStr("identifier", w.identifier);
+        try ow.kvStr("error", w.err_name);
+        try jw.endObject();
+    }
+    try jw.endArray();
+}
+
+fn makePlanApplyPartialErrJson(
+    arena: std.mem.Allocator,
+    include_ok: bool,
+    msg: []const u8,
+    hint: ?[]const u8,
+    created_ids: []const []const u8,
+    warnings: []const WritebackWarning,
+) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    var ow = ju.ObjWriter.init(&jw);
+    try jw.beginObject();
+    try ow.kvUsize("schema_version", core.version.SCHEMA_VERSION);
+    if (include_ok) try ow.kvBool("ok", false);
+    try jw.objectField("error");
+    try core.errors.writeErrorObjectJson(core.errors.make(.validation_error, msg, hint), &jw);
+    if (created_ids.len > 0) try ow.kvStrArr("created_issues", created_ids);
+    if (warnings.len > 0) {
+        try jw.objectField("writeback_warnings");
+        try writeWritebackWarningsJson(&jw, warnings);
+    }
+    try jw.endObject();
+    return out.written();
 }
 
 fn executeCachePush(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
-    io: std.Io,
-    env: *const std.process.Environ.Map,
-    driver: *native.http.NativeDriver,
-    auth: native.fs.ResolvedAuth,
+    store: fs.Store,
+    driver: *http.NativeDriver,
+    auth: fs.ResolvedAuth,
     args: std.json.ObjectMap,
     is_mcp: bool,
-) !native.http.SessionOutcome {
+) !http.SessionOutcome {
     const dry_run = ju.getBool(args, "dry_run") orelse false;
     const force = ju.getBool(args, "force") orelse false;
     const confirm = ju.getBool(args, "confirm") orelse false;
@@ -840,7 +926,7 @@ fn executeCachePush(
         for (items) |el| if (el == .string) try filter_ids.append(arena, el.string);
     }
 
-    const snaps = try native.fs.scanCacheSnapshots(arena, io, env, auth.workspace);
+    const snaps = try store.scanCacheSnapshots(arena, auth.workspace);
 
     const PushCandidate = struct {
         identifier: []const u8,
@@ -861,7 +947,7 @@ fn executeCachePush(
             }
             if (!matched) continue;
         }
-        const desc = (try native.fs.readCachedDescription(arena, io, env, auth.workspace, snap.identifier)) orelse continue;
+        const desc = (try store.readCachedDescription(arena, auth.workspace, snap.identifier)) orelse continue;
         try candidates.append(arena, .{
             .identifier = snap.identifier,
             .expected_updated_at = snap.updated_at,
@@ -1018,85 +1104,68 @@ fn executeCachePush(
 
 fn runRawGraphql(
     arena: std.mem.Allocator,
-    driver: *native.http.NativeDriver,
-    auth: native.fs.ResolvedAuth,
+    driver: *http.NativeDriver,
+    auth: fs.ResolvedAuth,
     query: []const u8,
     variables_raw_json: ?[]const u8,
     is_mutation: bool,
     is_mcp: bool,
-) !native.http.SessionOutcome {
+) !http.SessionOutcome {
     return runRawGraphqlEx(arena, driver, auth, query, variables_raw_json, is_mutation, is_mcp, false);
 }
 
 fn runRawGraphqlPartial(
     arena: std.mem.Allocator,
-    driver: *native.http.NativeDriver,
-    auth: native.fs.ResolvedAuth,
+    driver: *http.NativeDriver,
+    auth: fs.ResolvedAuth,
     query: []const u8,
     variables_raw_json: ?[]const u8,
     is_mutation: bool,
     is_mcp: bool,
-) !native.http.SessionOutcome {
+) !http.SessionOutcome {
     return runRawGraphqlEx(arena, driver, auth, query, variables_raw_json, is_mutation, is_mcp, true);
 }
 
 fn runRawGraphqlEx(
     arena: std.mem.Allocator,
-    driver: *native.http.NativeDriver,
-    auth: native.fs.ResolvedAuth,
+    driver: *http.NativeDriver,
+    auth: fs.ResolvedAuth,
     query: []const u8,
     variables_raw_json: ?[]const u8,
     is_mutation: bool,
     is_mcp: bool,
     allow_partial_errors: bool,
-) !native.http.SessionOutcome {
-    var aout: std.Io.Writer.Allocating = .init(arena);
-    var aw: std.json.Stringify = .{ .writer = &aout.writer };
-    var ow = ju.ObjWriter.init(&aw);
-    try aw.beginObject();
-    try ow.kvStr("query", query);
-    if (variables_raw_json) |vars| try ow.kvRaw("variables", vars);
-    if (is_mutation) {
-        try ow.kvBool("allow_mutation", true);
-        try ow.kvBool("confirm", true);
+) !http.SessionOutcome {
+    var args_obj: std.json.ObjectMap = .empty;
+    try args_obj.put(arena, "query", .{ .string = query });
+    if (variables_raw_json) |vars| {
+        const parsed_vars = try ju.parseValueLeaky(arena, vars);
+        try args_obj.put(arena, "variables", parsed_vars);
     }
-    try aw.endObject();
-    return runOpEx(arena, driver, auth, "raw.graphql", aout.written(), is_mcp, allow_partial_errors);
+    if (is_mutation) {
+        try args_obj.put(arena, "allow_mutation", .{ .bool = true });
+        try args_obj.put(arena, "confirm", .{ .bool = true });
+    }
+    return runOpTyped(driver, auth, "raw.graphql", .{ .object = args_obj }, is_mcp, allow_partial_errors);
 }
 
-fn runOp(
-    arena: std.mem.Allocator,
-    driver: *native.http.NativeDriver,
-    auth: native.fs.ResolvedAuth,
+fn runOpTyped(
+    driver: *http.NativeDriver,
+    auth: fs.ResolvedAuth,
     op_name: []const u8,
-    args_json: []const u8,
-    is_mcp: bool,
-) !native.http.SessionOutcome {
-    return runOpEx(arena, driver, auth, op_name, args_json, is_mcp, false);
-}
-
-fn runOpEx(
-    arena: std.mem.Allocator,
-    driver: *native.http.NativeDriver,
-    auth: native.fs.ResolvedAuth,
-    op_name: []const u8,
-    args_json: []const u8,
+    args_val: std.json.Value,
     is_mcp: bool,
     allow_partial_errors: bool,
-) !native.http.SessionOutcome {
-    var req_out: std.Io.Writer.Allocating = .init(arena);
-    var rw: std.json.Stringify = .{ .writer = &req_out.writer };
-    var ow = ju.ObjWriter.init(&rw);
-    try rw.beginObject();
-    try ow.kvStr("op", op_name);
-    try ow.kvStr("surface", if (is_mcp) "mcp" else "cli");
-    try ow.kvStr("api_url", auth.api_url);
-    if (auth.token.len > 0) try ow.kvStr("token", auth.token);
-    try ow.kvOptStr("workspace", auth.workspace);
-    if (allow_partial_errors) try ow.kvBool("allow_partial_errors", true);
-    try ow.kvRaw("arguments", args_json);
-    try rw.endObject();
-    return driver.runSession(req_out.written());
+) !http.SessionOutcome {
+    return driver.runSessionTyped(.{
+        .op_name = op_name,
+        .args = args_val,
+        .token = auth.token,
+        .workspace = auth.workspace,
+        .api_url = auth.api_url,
+        .surface = if (is_mcp) .mcp else .cli,
+        .allow_partial_errors = allow_partial_errors,
+    });
 }
 
 fn makeErrJson(arena: std.mem.Allocator, include_ok: bool, code: core.errors.Code, msg: []const u8, hint: ?[]const u8) ![]const u8 {
@@ -1164,4 +1233,75 @@ test "local_ops compiles all batched handlers and classifies isLocalOp accuratel
     const mcp_err = try makeErrJson(arena, false, .cas_error, "stale", null);
     try std.testing.expect(std.mem.find(u8, mcp_err, "\"ok\":false") == null);
     try std.testing.expect(std.mem.find(u8, mcp_err, "\"cas_error\"") != null);
+}
+
+test "local_ops cache_gc honors max_age_days and writeback_warnings formats cleanly" {
+    const gpa = std.testing.allocator;
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    const io = std.testing.io;
+
+    const stamp: u64 = @intCast(@abs(std.Io.Clock.awake.now(io).nanoseconds));
+    const tmp_root = try std.fmt.allocPrint(arena, "/tmp/lebop-local-ops-test-{d}", .{stamp});
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+    var base_dir = try std.Io.Dir.cwd().createDirPathOpen(io, tmp_root, .{});
+    defer base_dir.close(io);
+
+    const store = fs.Store.initExplicit(io, base_dir, .{ .lebop_home = "lebop" });
+    var driver = http.NativeDriver.init(gpa, io);
+    defer driver.deinit();
+
+    // Seed two clean cached issues: LEB-30 (45 days old) and LEB-31 (5 days old)
+    const pull_payload =
+        \\{"issues":[
+        \\  {"metadata":{"identifier":"LEB-30","_server":{"updated_at":"2026-01-01T00:00:00Z","description_hash":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}},"description":"hello"},
+        \\  {"metadata":{"identifier":"LEB-31","_server":{"updated_at":"2026-01-02T00:00:00Z","description_hash":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}},"description":"hello"}
+        \\]}
+    ;
+    try std.testing.expectEqual(@as(usize, 2), try store.writePullCache(arena, "ws-ops", pull_payload));
+
+    const now_ns = std.Io.Clock.real.now(io).nanoseconds;
+    const ns_per_day: i96 = @as(i96, 86_400) * std.time.ns_per_s;
+    const old_ts = std.Io.Timestamp.fromNanoseconds(now_ns - 45 * ns_per_day);
+    const fresh_ts = std.Io.Timestamp.fromNanoseconds(now_ns - 5 * ns_per_day);
+    inline for (.{
+        .{ "lebop/cache/ws-ops/issues/LEB-30/metadata.json", old_ts },
+        .{ "lebop/cache/ws-ops/issues/LEB-30/description.md", old_ts },
+        .{ "lebop/cache/ws-ops/issues/LEB-31/metadata.json", fresh_ts },
+        .{ "lebop/cache/ws-ops/issues/LEB-31/description.md", fresh_ts },
+    }) |pair| {
+        var f = try base_dir.openFile(io, pair[0], .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = pair[1] } });
+    }
+
+    const gc_spec = core.ops.findByOpOrTool("cache.gc").?;
+    const auth: fs.ResolvedAuth = .{
+        .token = "",
+        .workspace = "ws-ops",
+        .api_url = core.version.DEFAULT_LINEAR_API_URL,
+    };
+
+    var gc_args: std.json.ObjectMap = .empty;
+    try gc_args.put(arena, "max_age_days", .{ .integer = 30 });
+    try gc_args.put(arena, "dry_run", .{ .bool = false });
+
+    const res30 = (try tryHandleLocalOpWithStore(gpa, arena, store, &driver, auth, gc_spec, gc_args, false, false)).?;
+    defer gpa.free(res30.payload_json);
+    try std.testing.expect(!res30.is_error);
+    try std.testing.expect(std.mem.find(u8, res30.payload_json, "\"pruned_count\":1") != null);
+    try std.testing.expect(std.mem.find(u8, res30.payload_json, "\"LEB-30\"") != null);
+    try std.testing.expect(std.mem.find(u8, res30.payload_json, "\"LEB-31\"") == null);
+
+    // Structured writeback_warnings serialization check
+    var warn_out: std.Io.Writer.Allocating = .init(arena);
+    var wjw: std.json.Stringify = .{ .writer = &warn_out.writer };
+    try writeWritebackWarningsJson(&wjw, &.{
+        .{ .path = "plan/epic.md", .identifier = "LEB-99", .err_name = "AccessDenied" },
+    });
+    try std.testing.expectEqualStrings(
+        "[{\"path\":\"plan/epic.md\",\"identifier\":\"LEB-99\",\"error\":\"AccessDenied\"}]",
+        warn_out.written(),
+    );
 }
