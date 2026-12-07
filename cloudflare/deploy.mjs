@@ -4,7 +4,7 @@
  * non-empty secrets from `../.env.local` via stdin (`wrangler secret put`).
  * Never prints secret values.
  */
-import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { loadDotEnv } from "./scripts_util.mjs";
 
@@ -43,12 +43,64 @@ if (!secretsOnly) {
     process.exit(1);
   }
 
-  const dep = Bun.spawnSync([wranglerBin, "deploy"], {
-    cwd: cfDir,
-    env: childEnv,
-    stdout: "inherit",
-    stderr: "inherit",
-  });
+  const workerRoute = (process.env.LEBOP_WORKER_ROUTE || dotEnv.LEBOP_WORKER_ROUTE || "").trim();
+  const zoneNameExplicit = (process.env.LEBOP_ZONE_NAME || dotEnv.LEBOP_ZONE_NAME || "").trim();
+  const customDomain = (process.env.LEBOP_CUSTOM_DOMAIN || dotEnv.LEBOP_CUSTOM_DOMAIN || "").trim();
+  const disableWorkersDevRaw = (
+    process.env.LEBOP_DISABLE_WORKERS_DEV ||
+    dotEnv.LEBOP_DISABLE_WORKERS_DEV ||
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  const disableWorkersDev = disableWorkersDevRaw === "1" || disableWorkersDevRaw === "true";
+
+  let deployArgs = ["deploy"];
+  const tempConfigPath = resolve(cfDir, "wrangler.deploy.jsonc");
+  if (workerRoute || customDomain || disableWorkersDev) {
+    const baseCfg = JSON.parse(readFileSync(resolve(cfDir, "wrangler.jsonc"), "utf8"));
+    baseCfg.preview_urls = false;
+    if (workerRoute) {
+      // Wildcard Workers Route (e.g. `<opaque>.tars.codes/*` with proxied AAAA 100:: DNS record)
+      // inherits zone Universal SSL with zero per-subdomain CT log entries.
+      const routeHost = workerRoute.replace(/^https?:\/\//, "").split("/")[0];
+      const parts = routeHost.split(".").filter(Boolean);
+      const inferredZone = parts.length >= 2 ? parts.slice(-2).join(".") : "";
+      const zoneName = zoneNameExplicit || inferredZone;
+      if (!zoneName) {
+        console.error(
+          "LEBOP_ZONE_NAME is required when zone cannot be inferred from LEBOP_WORKER_ROUTE",
+        );
+        process.exit(1);
+      }
+      baseCfg.routes = [{ pattern: workerRoute, zone_name: zoneName }];
+    } else if (customDomain) {
+      baseCfg.routes = [{ pattern: customDomain, custom_domain: true }];
+    }
+    if (disableWorkersDev) {
+      if (!workerRoute && !customDomain) {
+        console.error(
+          "LEBOP_DISABLE_WORKERS_DEV=1 requires LEBOP_WORKER_ROUTE or LEBOP_CUSTOM_DOMAIN so webhooks remain reachable",
+        );
+        process.exit(1);
+      }
+      baseCfg.workers_dev = false;
+    }
+    writeFileSync(tempConfigPath, `${JSON.stringify(baseCfg, null, 2)}\n`, { mode: 0o600 });
+    deployArgs = ["deploy", "-c", tempConfigPath];
+  }
+
+  let dep;
+  try {
+    dep = Bun.spawnSync([wranglerBin, ...deployArgs], {
+      cwd: cfDir,
+      env: childEnv,
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+  } finally {
+    if (existsSync(tempConfigPath)) rmSync(tempConfigPath, { force: true });
+  }
   if (dep.exitCode !== 0) process.exit(dep.exitCode);
 }
 

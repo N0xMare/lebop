@@ -1412,3 +1412,48 @@ test "gcCache respects max_age_days retention vs eviction and preserves dirty en
     try std.testing.expectEqualStrings("LEB-22", remaining[0].identifier);
     try std.testing.expect(remaining[0].local_modified);
 }
+
+/// Resolve Cloudflare Access Service Token secret from `CF_ACCESS_CLIENT_SECRET`
+/// or a 0600 file path in `CF_ACCESS_CLIENT_SECRET_FILE` (bounded to 4 KiB, trimmed).
+pub fn resolveCfAccessSecret(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+) ?[]const u8 {
+    if (env.get("CF_ACCESS_CLIENT_SECRET")) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) return trimmed;
+    }
+    const path = env.get("CF_ACCESS_CLIENT_SECRET_FILE") orelse return null;
+    const trimmed_path = std.mem.trim(u8, path, " \t\r\n");
+    if (trimmed_path.len == 0) return null;
+    return readSecretFileAt(arena, io, std.Io.Dir.cwd(), trimmed_path);
+}
+
+fn readSecretFileAt(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+) ?[]const u8 {
+    const content = dir.readFileAlloc(io, path, arena, .limited(4096)) catch return null;
+    const trimmed = std.mem.trim(u8, content, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return trimmed;
+}
+
+test "readSecretFileAt reads and trims file-backed CF Access secret" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "cf_secret", .data = "  sec_file_value_123 \n" });
+    const got = readSecretFileAt(arena, io, tmp.dir, "cf_secret").?;
+    try std.testing.expectEqualStrings("sec_file_value_123", got);
+    try std.testing.expect(readSecretFileAt(arena, io, tmp.dir, "does_not_exist") == null);
+}

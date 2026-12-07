@@ -8,7 +8,7 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { resolve } from "node:path";
-import { loadDotEnv } from "../scripts_util.mjs";
+import { loadDotEnv, resolveCfAccess } from "../scripts_util.mjs";
 
 const rootDir = resolve(import.meta.dir, "../..");
 const binPath = resolve(rootDir, "zig-out/bin/lebop");
@@ -33,12 +33,16 @@ const linearKey =
     ? dotEnv.LEBOP_2ND_SANDBOX_TOKEN || ""
     : process.env.LINEAR_API_KEY || dotEnv.LINEAR_API_KEY || dotEnv.LEBOP_SANDBOX_TOKEN || "";
 const remoteToken = process.env.LEBOP_REMOTE_TOKEN || dotEnv.LEBOP_REMOTE_TOKEN || "";
+const cfAccess = resolveCfAccess(dotEnv);
+const cfAccessClientId = cfAccess.clientId;
+const cfAccessClientSecret = cfAccess.clientSecret;
 assert(linearKey && remoteToken, "workspace token and LEBOP_REMOTE_TOKEN required in .env.local");
 
 const authHeaders = {
   "Content-Type": "application/json",
   Authorization: `Bearer ${remoteToken}`,
   "X-Lebop-Workspace": targetWorkspace,
+  ...cfAccess.headers,
 };
 
 function runDirectCli(args) {
@@ -353,6 +357,8 @@ try {
       env: {
         ...process.env,
         LEBOP_REMOTE_TOKEN: remoteToken,
+        CF_ACCESS_CLIENT_ID: cfAccessClientId,
+        CF_ACCESS_CLIENT_SECRET: cfAccessClientSecret,
         LINEAR_API_KEY: "",
         LEBOP_SANDBOX_TOKEN: "",
       },

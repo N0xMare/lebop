@@ -202,7 +202,9 @@ function resolveCanonicalOp(name: string, toolToOp: Map<string, string>): string
   return toolToOp.get(name) ?? name;
 }
 
-function parseWorkspaceSecrets(raw: string): Record<string, WorkspaceCredentialEntry> | null {
+export function parseWorkspaceSecrets(
+  raw: string,
+): Record<string, WorkspaceCredentialEntry> | null {
   if (raw === cachedWsSecretsRaw) return cachedWsSecretsMap;
   cachedWsSecretsRaw = raw;
   try {
@@ -211,6 +213,20 @@ function parseWorkspaceSecrets(raw: string): Record<string, WorkspaceCredentialE
     cachedWsSecretsMap = null;
   }
   return cachedWsSecretsMap;
+}
+
+const VALID_WORKSPACE_SLUG_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+/** Fail-closed workspace allowlist checked at the stateless Worker edge before `idFromName()`. */
+export function isAllowedWorkspace(env: LebopEnv, slug: string): boolean {
+  if (!VALID_WORKSPACE_SLUG_RE.test(slug)) return false;
+  const def = env.LEBOP_DEFAULT_WORKSPACE || "default";
+  if (slug === def) return true;
+  if (env.LINEAR_WORKSPACE_SECRETS_JSON) {
+    const map = parseWorkspaceSecrets(env.LINEAR_WORKSPACE_SECRETS_JSON);
+    if (map && Object.hasOwn(map, slug)) return true;
+  }
+  return false;
 }
 
 function getExpectedAuthDigest(expected: string): Promise<Uint8Array> {
@@ -227,7 +243,7 @@ function getExpectedAuthDigest(expected: string): Promise<Uint8Array> {
   return cachedExpectedAuthDigest;
 }
 
-async function timingSafeVerifyBearer(authHeader: string, token: string): Promise<boolean> {
+export async function timingSafeVerifyBearer(authHeader: string, token: string): Promise<boolean> {
   const expected = `Bearer ${token}`;
   const [actualBuf, expectedBytes] = await Promise.all([
     crypto.subtle.digest("SHA-256", textEncoder.encode(authHeader)),
@@ -276,7 +292,11 @@ const WEBHOOK_CACHE_INVALIDATIONS: Record<string, string[]> = {
 
 // --- Shared pure helpers ---
 
-function errorPayload(code: string, message: string, hint?: string): Record<string, unknown> {
+export function errorPayload(
+  code: string,
+  message: string,
+  hint?: string,
+): Record<string, unknown> {
   return {
     schema_version: 2,
     ok: false,
@@ -678,7 +698,7 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-async function readBoundedText(
+export async function readBoundedText(
   request: Request,
   maxBytes = MAX_REQUEST_BODY_BYTES,
 ): Promise<{ ok: true; text: string } | { ok: false; status: 413 }> {
@@ -1684,16 +1704,6 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
     const reqWs = request.headers.get("X-Lebop-Workspace") ?? url.searchParams.get("workspace");
     const runtime = this.getRuntime(reqWs);
 
-    if (url.pathname === "/health") {
-      return Response.json({
-        ok: true,
-        service: "lebop-workspace-do",
-        workspace: this.boundWorkspace,
-        wasm_instantiations: runtime.wasmInstantiations?.() ?? 0,
-        stats: runtime.stats(),
-      });
-    }
-
     if (url.pathname === "/webhooks/linear" && request.method === "POST") {
       const bodyRes = await readBoundedText(request);
       if (!bodyRes.ok) {
@@ -1718,7 +1728,7 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
       });
     }
 
-    // Protect `/mcp`, `/rpc`, `/events`, `/leases` with `LEBOP_REMOTE_TOKEN` (fail closed if unset).
+    // Protect `/health` (DO stats), `/mcp`, `/rpc`, `/events`, `/leases` with `LEBOP_REMOTE_TOKEN` (fail closed if unset).
     if (!this.env.LEBOP_REMOTE_TOKEN) {
       return Response.json(
         errorPayload("auth_error", "LEBOP_REMOTE_TOKEN is not configured"),
@@ -1732,6 +1742,16 @@ export class LebopWorkspaceDO extends DurableObject<LebopEnv> {
           status: 401,
         });
       }
+    }
+
+    if (url.pathname === "/health") {
+      return Response.json({
+        ok: true,
+        service: "lebop-workspace-do",
+        workspace: this.boundWorkspace,
+        wasm_instantiations: runtime.wasmInstantiations?.() ?? 0,
+        stats: runtime.stats(),
+      });
     }
 
     if (url.pathname === "/mcp") {

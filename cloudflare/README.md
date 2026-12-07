@@ -42,9 +42,19 @@ bun run test:workerd       # Local wrangler dev (workerd) DO + HMAC webhook + na
 
 ```sh
 cd cloudflare
-bun run deploy             # Deploys Worker + syncs non-empty secrets from ../.env.local
+bun run deploy             # Deploys Worker (preview_urls=false) + syncs non-empty secrets from ../.env.local
 bun run deploy:secrets     # Sync secrets only (after updating LINEAR_WEBHOOK_SECRET)
 bun run test:live          # Live deployed Worker MCP + DO SQLite mirror + --remote CLI
 bun run test:webhook       # Live Linear webhook delivery + self-echo suppression + leases
 bun run sync-mcp -- --apply --option both --workspace lebop-playground --profile core
 ```
+
+## Production Edge Hardening (Opaque Wildcard Route + Cloudflare Access)
+
+- `wrangler.jsonc` ships with `"preview_urls": false`, stateless edge bearer auth + workspace allowlist, and a minimal unauthenticated `/health` probe (`{ ok: true }`, zero DO wake/stats leak).
+- To move off `*.workers.dev` without publishing per-subdomain Certificate Transparency entries, create a proxied `AAAA 100::` record for an opaque subdomain on your zone (e.g. `<random>.example.com`) and set in `.env.local` (never committed):
+  - `LEBOP_WORKER_ROUTE=<random>.example.com/*`
+  - `LEBOP_ZONE_NAME=example.com`
+  - `LEBOP_DISABLE_WORKERS_DEV=1` *(enable after updating Linear webhook URLs)*
+  - `CF_ACCESS_CLIENT_ID=...` and `CF_ACCESS_CLIENT_SECRET_FILE=/path/to/0600-secret` *(optional Cloudflare Access Service Auth on `/*`, with a Bypass policy strictly on `/webhooks/linear`)*
+- Other Cloudflare Workers in your account can bind `lebop-workspace` via a **Service Binding** so `/mcp` traffic never crosses the public internet.

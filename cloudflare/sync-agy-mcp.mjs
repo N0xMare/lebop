@@ -11,7 +11,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
-import { loadDotEnv } from "./scripts_util.mjs";
+import { loadDotEnv, resolveCfAccess } from "./scripts_util.mjs";
 
 const rootDir = resolve(import.meta.dir, "..");
 const args = process.argv.slice(2);
@@ -36,6 +36,9 @@ const workerUrl = getFlag(
   process.env.LEBOP_WORKER_URL || dotEnv.LEBOP_WORKER_URL || "https://<your-worker>.workers.dev",
 ).replace(/\/$/, "");
 const remoteToken = dotEnv.LEBOP_REMOTE_TOKEN || "";
+const cfAccess = resolveCfAccess(dotEnv);
+const cfAccessClientId = cfAccess.clientId;
+const cfAccessClientSecret = cfAccess.clientSecret;
 const localKey =
   secondWorkspace && workspace === secondWorkspace
     ? dotEnv.LEBOP_2ND_SANDBOX_TOKEN || ""
@@ -47,12 +50,21 @@ const mcpUrl = profile === "core" ? `${workerUrl}/mcp` : `${workerUrl}/mcp?profi
 function buildEntries(redact) {
   const entries = {};
   if (option === "1" || option === "both") {
+    const cfHeaders = {
+      Authorization: `Bearer ${redact ? "<LEBOP_REMOTE_TOKEN from .env.local>" : remoteToken}`,
+      "X-Lebop-Workspace": workspace,
+    };
+    if (cfAccessClientId && cfAccessClientSecret) {
+      cfHeaders["CF-Access-Client-Id"] = redact
+        ? "<CF_ACCESS_CLIENT_ID from .env.local>"
+        : cfAccessClientId;
+      cfHeaders["CF-Access-Client-Secret"] = redact
+        ? "<CF_ACCESS_CLIENT_SECRET from .env.local>"
+        : cfAccessClientSecret;
+    }
     entries["lebop-cf"] = {
       url: mcpUrl,
-      headers: {
-        Authorization: `Bearer ${redact ? "<LEBOP_REMOTE_TOKEN from .env.local>" : remoteToken}`,
-        "X-Lebop-Workspace": workspace,
-      },
+      headers: cfHeaders,
     };
   }
   if (option === "2" || option === "both") {

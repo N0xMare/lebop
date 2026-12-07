@@ -22,6 +22,9 @@ pub const NativeDriver = struct {
     governor: core.rate_limit.Governor = .{},
     rng_seed: u64 = 0x9e3779b97f4a7c15,
     max_body_bytes: usize = MAX_HTTP_BODY_BYTES,
+    /// Optional Cloudflare Access Service Token headers for `--remote` Workers behind Access.
+    cf_access_client_id: ?[]const u8 = null,
+    cf_access_client_secret: ?[]const u8 = null,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) NativeDriver {
         return .{
@@ -161,7 +164,7 @@ pub const NativeDriver = struct {
         workspace: ?[]const u8,
         body_json: []const u8,
     ) !SessionOutcome {
-        var hdrs: [4]std.http.Header = undefined;
+        var hdrs: [6]std.http.Header = undefined;
         var hlen: usize = 0;
         hdrs[hlen] = .{ .name = "Content-Type", .value = "application/json" };
         hlen += 1;
@@ -169,7 +172,7 @@ pub const NativeDriver = struct {
         hlen += 1;
         var auth_alloc: ?[]u8 = null;
         defer if (auth_alloc) |a| self.gpa.free(a);
-        try appendAuthWorkspaceHeaders(self.gpa, &hdrs, &hlen, bearer_token, workspace, &auth_alloc);
+        try appendAuthWorkspaceHeaders(self.gpa, &hdrs, &hlen, bearer_token, workspace, self.cf_access_client_id, self.cf_access_client_secret, &auth_alloc);
 
         const resp = self.performOneHttp(self.gpa, .POST, remote_url, hdrs[0..hlen], body_json) catch |err| {
             const msg = try std.fmt.allocPrint(
@@ -199,7 +202,7 @@ pub const NativeDriver = struct {
         workspace: ?[]const u8,
         jsonrpc_line: []const u8,
     ) !?[]u8 {
-        var hdrs: [6]std.http.Header = undefined;
+        var hdrs: [8]std.http.Header = undefined;
         var hlen: usize = 0;
         hdrs[hlen] = .{ .name = "Content-Type", .value = "application/json" };
         hlen += 1;
@@ -213,7 +216,7 @@ pub const NativeDriver = struct {
         }
         var auth_alloc: ?[]u8 = null;
         defer if (auth_alloc) |a| self.gpa.free(a);
-        try appendAuthWorkspaceHeaders(self.gpa, &hdrs, &hlen, bearer_token, workspace, &auth_alloc);
+        try appendAuthWorkspaceHeaders(self.gpa, &hdrs, &hlen, bearer_token, workspace, self.cf_access_client_id, self.cf_access_client_secret, &auth_alloc);
 
         const resp = self.performOneHttp(self.gpa, .POST, mcp_url, hdrs[0..hlen], jsonrpc_line) catch |err| {
             return try std.fmt.allocPrint(
@@ -572,6 +575,8 @@ fn appendAuthWorkspaceHeaders(
     hlen: *usize,
     bearer_token: ?[]const u8,
     workspace: ?[]const u8,
+    cf_access_client_id: ?[]const u8,
+    cf_access_client_secret: ?[]const u8,
     auth_alloc: *?[]u8,
 ) !void {
     if (bearer_token) |tok| {
@@ -585,6 +590,16 @@ fn appendAuthWorkspaceHeaders(
         if (ws.len > 0) {
             hdrs[hlen.*] = .{ .name = "X-Lebop-Workspace", .value = ws };
             hlen.* += 1;
+        }
+    }
+    if (cf_access_client_id) |cid| {
+        if (cf_access_client_secret) |csec| {
+            if (cid.len > 0 and csec.len > 0) {
+                hdrs[hlen.*] = .{ .name = "CF-Access-Client-Id", .value = cid };
+                hlen.* += 1;
+                hdrs[hlen.*] = .{ .name = "CF-Access-Client-Secret", .value = csec };
+                hlen.* += 1;
+            }
         }
     }
 }

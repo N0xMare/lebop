@@ -34,3 +34,32 @@ export function loadDotEnv(envPath) {
   }
   return env;
 }
+
+/**
+ * Resolve optional Cloudflare Access Service Auth credentials from env / `.env.local`.
+ * Supports raw `CF_ACCESS_CLIENT_SECRET` or file-backed `CF_ACCESS_CLIENT_SECRET_FILE` (0600 file).
+ */
+export function resolveCfAccess(dotEnv = {}) {
+  const clientId = (process.env.CF_ACCESS_CLIENT_ID || dotEnv.CF_ACCESS_CLIENT_ID || "").trim();
+  let clientSecret = (
+    process.env.CF_ACCESS_CLIENT_SECRET ||
+    dotEnv.CF_ACCESS_CLIENT_SECRET ||
+    ""
+  ).trim();
+  const secretFile = (
+    process.env.CF_ACCESS_CLIENT_SECRET_FILE ||
+    dotEnv.CF_ACCESS_CLIENT_SECRET_FILE ||
+    ""
+  ).trim();
+  if (!clientSecret && secretFile && existsSync(secretFile)) {
+    clientSecret = readFileSync(secretFile, "utf8").trim();
+  }
+  const headers =
+    clientId && clientSecret
+      ? {
+          "CF-Access-Client-Id": clientId,
+          "CF-Access-Client-Secret": clientSecret,
+        }
+      : {};
+  return { clientId, clientSecret, secretFile, headers };
+}

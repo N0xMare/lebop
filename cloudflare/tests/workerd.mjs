@@ -216,9 +216,43 @@ try {
   const health = await waitForHealth();
   assert(
     health.ok === true &&
-      health.service === "lebop-workspace-do" &&
-      health.wasm_instantiations === 0,
-    `unexpected health: ${JSON.stringify(health)}`,
+      health.service === "lebop-workspace" &&
+      health.stats === undefined &&
+      health.workspace === undefined,
+    `unauthenticated /health must stay minimal without DO stats: ${JSON.stringify(health)}`,
+  );
+
+  const authHealthRes = await fetch(`${baseUrl}/health`, {
+    headers: { Authorization: `Bearer ${localRemoteToken}` },
+  });
+  assert(authHealthRes.status === 200, `auth /health HTTP ${authHealthRes.status}`);
+  const authHealth = await authHealthRes.json();
+  assert(
+    authHealth.ok === true &&
+      authHealth.service === "lebop-workspace-do" &&
+      authHealth.wasm_instantiations === 0,
+    `unexpected auth health: ${JSON.stringify(authHealth)}`,
+  );
+
+  // Edge workspace allowlist: unknown workspace slugs must fail closed with 404 before waking any DO.
+  const unknownWsAuth = await fetch(`${baseUrl}/health?workspace=spray-unknown-ws`, {
+    headers: { Authorization: `Bearer ${localRemoteToken}` },
+  });
+  assert(
+    unknownWsAuth.status === 404,
+    `expected 404 on unknown workspace slug, got ${unknownWsAuth.status}`,
+  );
+  const unknownWsWebhook = await fetch(`${baseUrl}/webhooks/linear?workspace=spray-unknown-ws`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Linear-Signature": "0".repeat(64),
+    },
+    body: JSON.stringify({ action: "create", type: "Issue", data: { id: "x" } }),
+  });
+  assert(
+    unknownWsWebhook.status === 404,
+    `expected 404 on webhook unknown workspace slug, got ${unknownWsWebhook.status}`,
   );
 
   // A. Auth guard check on /mcp and /rpc (must reject missing bearer token with 401)
@@ -775,7 +809,11 @@ try {
   );
 
   // H. Single-query DO stats() shape + single cold-start Wasm instantiation verification
-  const finalHealth = await (await fetch(`${baseUrl}/health`)).json();
+  const finalHealth = await (
+    await fetch(`${baseUrl}/health`, {
+      headers: { Authorization: `Bearer ${localRemoteToken}` },
+    })
+  ).json();
   assert(
     finalHealth.wasm_instantiations === 1 &&
       typeof finalHealth.stats?.entities === "number" &&

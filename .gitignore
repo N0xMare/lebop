@@ -31,5 +31,6 @@ zig-out/
 .wrangler/
 cloudflare/wasm/*.wasm
 cloudflare/.wrangler/
+cloudflare/wrangler.deploy.jsonc
 cloudflare/node_modules/
 

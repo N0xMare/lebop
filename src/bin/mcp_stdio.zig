@@ -76,6 +76,10 @@ pub fn runStdio(
 ) !void {
     var driver = native.http.NativeDriver.init(gpa, io);
     defer driver.deinit();
+    var cf_secret_arena = std.heap.ArenaAllocator.init(gpa);
+    defer cf_secret_arena.deinit();
+    driver.cf_access_client_id = env.get("CF_ACCESS_CLIENT_ID");
+    driver.cf_access_client_secret = native.fs.resolveCfAccessSecret(cf_secret_arena.allocator(), io, env);
 
     var in_buf: [16 * 1024]u8 = undefined;
     var stdin_r = std.Io.File.stdin().readerStreaming(io, &in_buf);

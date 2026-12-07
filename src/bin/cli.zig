@@ -190,6 +190,8 @@ pub fn run(
 
     var driver = native.http.NativeDriver.init(gpa, io);
     defer driver.deinit();
+    driver.cf_access_client_id = env.get("CF_ACCESS_CLIENT_ID");
+    driver.cf_access_client_secret = native.fs.resolveCfAccessSecret(arena, io, env);
 
     const outcome = blk: {
         if (!parsed_cmd.force_local and is_remote) {

@@ -12,7 +12,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
-import { loadDotEnv } from "../scripts_util.mjs";
+import { loadDotEnv, resolveCfAccess } from "../scripts_util.mjs";
 
 const rootDir = resolve(import.meta.dir, "../..");
 const binPath = resolve(rootDir, "zig-out/bin/lebop");
@@ -30,12 +30,18 @@ const workerUrl = (
 ).replace(/\/$/, "");
 assert(workerUrl, "worker URL required: pass as argv[2] or set LEBOP_WORKER_URL in .env.local");
 const remoteToken = process.env.LEBOP_REMOTE_TOKEN || dotEnv.LEBOP_REMOTE_TOKEN || "";
+const cfAccess = resolveCfAccess(dotEnv);
+const cfAccessClientId = cfAccess.clientId;
+const cfAccessClientSecret = cfAccess.clientSecret;
 const team = process.env.LEBOP_LIVE_TEAM || dotEnv.LEBOP_LIVE_TEAM || "LEB";
 assert(remoteToken, "LEBOP_REMOTE_TOKEN missing from .env.local");
+
+const cfAccessHeaders = cfAccess.headers;
 
 const authHeaders = {
   "Content-Type": "application/json",
   Authorization: `Bearer ${remoteToken}`,
+  ...cfAccessHeaders,
 };
 
 async function mcpPost(payload, query = "", extraHeaders = {}) {
@@ -50,19 +56,31 @@ async function mcpPost(payload, query = "", extraHeaders = {}) {
   return { status: res.status, json, ms };
 }
 
-// 1. Health check
-const healthRes = await fetch(`${workerUrl}/health`);
-assert(healthRes.status === 200, `health HTTP ${healthRes.status}`);
+// 1. Health check (unauth stays minimal with no DO stats leak; auth returns full DO stats)
+const unauthHealthRes = await fetch(`${workerUrl}/health`, { headers: cfAccessHeaders });
+assert(unauthHealthRes.status === 200, `unauth health HTTP ${unauthHealthRes.status}`);
+const unauthHealth = await unauthHealthRes.json();
+assert(
+  unauthHealth.ok === true &&
+    unauthHealth.service === "lebop-workspace" &&
+    unauthHealth.stats === undefined,
+  `unauth health must not leak DO stats: ${JSON.stringify(unauthHealth)}`,
+);
+
+const healthRes = await fetch(`${workerUrl}/health`, {
+  headers: { Authorization: `Bearer ${remoteToken}`, ...cfAccessHeaders },
+});
+assert(healthRes.status === 200, `auth health HTTP ${healthRes.status}`);
 const health = await healthRes.json();
 assert(
   health.ok === true && health.service === "lebop-workspace-do",
-  `unexpected health: ${JSON.stringify(health)}`,
+  `unexpected auth health: ${JSON.stringify(health)}`,
 );
 
 // 2. Auth gate (missing token -> 401)
 const unauth = await fetch(`${workerUrl}/mcp`, {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: { "Content-Type": "application/json", ...cfAccessHeaders },
   body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
 });
 assert(unauth.status === 401, `expected 401 without token, got ${unauth.status}`);
@@ -217,6 +235,8 @@ const cliRemote = spawnSync(
     env: {
       ...process.env,
       LEBOP_REMOTE_TOKEN: remoteToken,
+      CF_ACCESS_CLIENT_ID: cfAccessClientId,
+      CF_ACCESS_CLIENT_SECRET: cfAccessClientSecret,
       LINEAR_API_KEY: "",
       LEBOP_SANDBOX_TOKEN: "",
     },
@@ -230,8 +250,12 @@ assert(
   `CLI --remote unexpected payload: ${cliRemote.stdout}`,
 );
 
-// Re-check DO stats after test
-const healthAfter = await (await fetch(`${workerUrl}/health`)).json();
+// Re-check DO stats after test (authenticated)
+const healthAfter = await (
+  await fetch(`${workerUrl}/health`, {
+    headers: { Authorization: `Bearer ${remoteToken}`, ...cfAccessHeaders },
+  })
+).json();
 
 console.log(
   JSON.stringify(

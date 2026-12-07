@@ -1,7 +1,17 @@
-import type { LebopEnv } from "./durable_object";
+import {
+  createLebopRuntime,
+  errorPayload,
+  isAllowedWorkspace,
+  type LebopEnv,
+  LebopWorkspaceDO,
+  readBoundedText,
+  timingSafeVerifyBearer,
+} from "./durable_object";
 
 export type { CallerPolicy, LebopEnv, LebopRuntime } from "./durable_object";
-export { createLebopRuntime, LebopWorkspaceDO } from "./durable_object";
+export { createLebopRuntime, LebopWorkspaceDO };
+
+const HEX_SIG_RE = /^[0-9a-fA-F]{64}$/;
 
 export default {
   async fetch(request: Request, env: LebopEnv): Promise<Response> {
@@ -12,33 +22,97 @@ export default {
       );
     }
     const url = new URL(request.url);
-    let workspace =
+
+    // Handle MCP CORS preflight at the stateless edge without waking a DO.
+    if (url.pathname === "/mcp" && request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          Allow: "POST, DELETE, OPTIONS",
+          "Access-Control-Allow-Methods": "POST, DELETE, OPTIONS",
+          "Access-Control-Allow-Headers":
+            "Content-Type, Authorization, Mcp-Session-Id, X-Lebop-Mode, X-Lebop-Profile, X-Lebop-Workspace",
+        },
+      });
+    }
+
+    const explicitWorkspace =
       request.headers.get("X-Lebop-Workspace") ?? url.searchParams.get("workspace") ?? null;
 
-    // Auto-route Linear webhooks by workspace slug extracted from `url` / `data.url`
-    // (e.g. `https://linear.app/<workspace-slug>/...`) when `?workspace=` is not explicit.
-    let forwardedRequest = request;
-    if (!workspace && url.pathname === "/webhooks/linear" && request.method === "POST") {
-      const rawBody = await request.text();
-      workspace = extractLinearWebhookWorkspace(rawBody);
+    // Public Linear webhook ingress: verified by HMAC-SHA256 inside `lebop.wasm`.
+    // Reject missing/malformed signatures, >4 MiB bodies, and unknown workspaces at the edge
+    // BEFORE calling `idFromName()` so unauthenticated traffic cannot spray/wake empty DOs.
+    if (url.pathname === "/webhooks/linear" && request.method === "POST") {
+      const sig = request.headers.get("Linear-Signature") ?? "";
+      if (!HEX_SIG_RE.test(sig)) {
+        return Response.json(
+          { ok: false, verified: false, error_code: "invalid_signature" },
+          { status: 401 },
+        );
+      }
+      const bodyRes = await readBoundedText(request);
+      if (!bodyRes.ok) {
+        return Response.json(
+          errorPayload("validation_error", "request body exceeds 4 MiB limit"),
+          { status: 413 },
+        );
+      }
+      const rawBody = bodyRes.text;
+      const workspace =
+        explicitWorkspace ??
+        extractLinearWebhookWorkspace(rawBody) ??
+        env.LEBOP_DEFAULT_WORKSPACE ??
+        "default";
+      if (!isAllowedWorkspace(env, workspace)) {
+        return Response.json(errorPayload("not_found", "unknown workspace"), { status: 404 });
+      }
       const headers = new Headers(request.headers);
-      headers.set("X-Lebop-Workspace", workspace ?? env.LEBOP_DEFAULT_WORKSPACE ?? "default");
-      forwardedRequest = new Request(request.url, {
+      headers.set("X-Lebop-Workspace", workspace);
+      const forwardedRequest = new Request(request.url, {
         method: request.method,
         headers,
         body: rawBody,
       });
-    } else {
-      const resolved = workspace ?? env.LEBOP_DEFAULT_WORKSPACE ?? "default";
-      workspace = resolved;
-      if (!request.headers.has("X-Lebop-Workspace")) {
-        const headers = new Headers(request.headers);
-        headers.set("X-Lebop-Workspace", resolved);
-        forwardedRequest = new Request(request, { headers });
-      }
+      const stub = env.LEBOP_WORKSPACE.get(env.LEBOP_WORKSPACE.idFromName(workspace));
+      return stub.fetch(forwardedRequest);
     }
 
-    const effectiveWorkspace = workspace ?? env.LEBOP_DEFAULT_WORKSPACE ?? "default";
+    // Minimal stateless liveness probe for unauthenticated `GET /health` (zero DO wake, zero stats leak).
+    // Authenticated `GET /health` forwards to the allowlisted DO and returns full stats.
+    const authHeader = request.headers.get("Authorization") ?? "";
+    const authed =
+      Boolean(env.LEBOP_REMOTE_TOKEN) &&
+      (await timingSafeVerifyBearer(authHeader, env.LEBOP_REMOTE_TOKEN!));
+
+    if (url.pathname === "/health" && request.method === "GET" && !authed) {
+      return Response.json({ ok: true, service: "lebop-workspace" });
+    }
+
+    // Fail closed at the stateless edge on all other routes BEFORE touching any DO.
+    if (!env.LEBOP_REMOTE_TOKEN) {
+      return Response.json(
+        errorPayload("auth_error", "LEBOP_REMOTE_TOKEN is not configured"),
+        { status: 401 },
+      );
+    }
+    if (!authed) {
+      return Response.json(errorPayload("auth_error", "invalid remote bearer token"), {
+        status: 401,
+      });
+    }
+
+    const effectiveWorkspace = explicitWorkspace ?? env.LEBOP_DEFAULT_WORKSPACE ?? "default";
+    if (!isAllowedWorkspace(env, effectiveWorkspace)) {
+      return Response.json(errorPayload("not_found", "unknown workspace"), { status: 404 });
+    }
+
+    let forwardedRequest = request;
+    if (!request.headers.has("X-Lebop-Workspace")) {
+      const headers = new Headers(request.headers);
+      headers.set("X-Lebop-Workspace", effectiveWorkspace);
+      forwardedRequest = new Request(request, { headers });
+    }
+
     const stub = env.LEBOP_WORKSPACE.get(env.LEBOP_WORKSPACE.idFromName(effectiveWorkspace));
     return stub.fetch(forwardedRequest);
   },
