@@ -82,7 +82,11 @@ async function mcpPost(body, query = "", extraHeaders = {}) {
 
 async function getEvents(since = 0) {
   const res = await fetch(`${workerUrl}/events?since=${since}&limit=100`, {
-    headers: { Authorization: `Bearer ${remoteToken}`, "X-Lebop-Workspace": targetWorkspace },
+    headers: {
+      Authorization: `Bearer ${remoteToken}`,
+      "X-Lebop-Workspace": targetWorkspace,
+      ...cfAccess.headers,
+    },
   });
   assert(res.status === 200, `GET /events failed: ${res.status}`);
   return res.json();
@@ -118,12 +122,12 @@ async function pollForEvent(sinceSeq, predicate, timeoutMs = 15_000) {
 
 // --- 1. MCP Streamable HTTP 2025-03-26 compliance ---
 const getMcp = await fetch(`${workerUrl}/mcp`, {
-  headers: { Authorization: `Bearer ${remoteToken}` },
+  headers: { Authorization: `Bearer ${remoteToken}`, ...cfAccess.headers },
 });
 assert(getMcp.status === 405, `GET /mcp expected 405, got ${getMcp.status}`);
 const delMcp = await fetch(`${workerUrl}/mcp`, {
   method: "DELETE",
-  headers: { Authorization: `Bearer ${remoteToken}` },
+  headers: { Authorization: `Bearer ${remoteToken}`, ...cfAccess.headers },
 });
 assert(delMcp.status === 204, `DELETE /mcp expected 204, got ${delMcp.status}`);
 
