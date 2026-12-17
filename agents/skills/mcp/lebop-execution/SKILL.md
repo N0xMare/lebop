@@ -1,18 +1,23 @@
 ---
 name: lebop-mcp-execution
-description: "MCP issue day-loop for Linear using lebop v0.2.0: list/search/views/batched get_issue, multi-field/patch update_issue with CAS and lint_fix, bulk_update_issues, comments CRUD, relations, attachments, custom fields, agent sessions, pull_issues/pull_project, cache_status, diff_issue/diff_project, push_changes, cache_gc, reviewed publish, archive/unarchive. lebop MCP tools only (core 17, compact 3, or full 104 profile). Queue execution — not program-scale planning. Personal API key only."
+description: "MCP issue day-loop for Linear with lebop (core 17, compact 3, or full 104 profile): queue triage, views, batched get_issue, multi-field/patch CAS updates with lint_fix, bulk updates, comments, relations, attachments, pull/diff/push, reviewed publish, and archive/unarchive. MCP tools only; queue execution."
 ---
 
 # lebop-mcp-execution
 
-**One role (MCP):** execute on assigned or targeted Linear issues — queue triage, saved views, batched reads, multi-field/surgical CAS/bulk edits, comments, relations, attachments, custom fields, history, pull/diff/push/reviewed publish, and archive/unarchive — using **lebop v0.2.0 MCP tools** (native `std`-only Zig binary or Cloudflare `LebopWorkspaceDO` WASM runtime, zero Bun/Node runtime deps).
+**One role (MCP):** execute on assigned or targeted Linear issues — queue triage, saved views, batched reads, multi-field/surgical CAS/bulk edits, comments, relations, attachments, history, pull/diff/push/reviewed publish, and archive/unarchive — using **lebop MCP tools** (local stdio or Cloudflare `LebopWorkspaceDO` Streamable HTTP).
 
 Self-contained. Tool text is **compact JSON** (`schema_version: 2`). Do not use shell commands or CLI flags in this skill.
 
-**Transport, profiles & hot mirror:**
-- **`core`** (**17** tools, default) covers discovery, batched reads, multi-field/patch updates, comments, history, pull, cache status, and reviewed publish. **`compact`** (**3** progressive-disclosure tools: `lebop_catalog`, `lebop_schema`, `lebop_call`) provides minimal-context access to all **104** tools. **`full`** (**104** tools — 100% drop-in `v0.1.1` 103-tool parity + `list_users`) directly exposes all execution parity tools.
-- Local-FS execution tools (`push_changes`, `cache_gc`, `lint_files`, `diff_issue`/`diff_project` reading local cache, `list_workspaces`, `set_default_workspace`, `set_workspace_default_team`) work natively on local stdio MCP. On remote Cloudflare Streamable HTTP MCP (`https://<worker>/mcp`), prefer stateless tools (`update_issue` + `description_patch`, `review_linear_changes`, `publish_linear_changes`, `lint_text`, `diff_issue` with `local_description`, `diff_project` with `local_content`) over local-disk `dir`/`paths` tools.
-- When responses include `"source": "do_sqlite_mirror"`, reads came from the hot Cloudflare DO cache; pass `fresh: true` only when a forced live Linear GraphQL read is needed.
+**Transport, profiles & Cloudflare cache differences:**
+- **`core`** (**17** tools, default) covers discovery, batched reads, multi-field/patch updates, comments, history, pull, cache status, and reviewed publish. **`compact`** (**3** progressive-disclosure tools: `lebop_catalog`, `lebop_schema`, `lebop_call`) provides minimal-context access to all **104** tools. **`full`** (**104** tools) directly exposes all execution tools.
+- **Local stdio vs Cloudflare DO behavior:**
+  - Local-FS tools (`pull_project`, `push_changes`, `cache_gc`, `lint_files`, `diff_issue`/`diff_project` reading local cache, `list_workspaces`, `set_default_workspace`, `set_workspace_default_team`) run natively on local stdio MCP.
+  - `pull_project` writes `~/.lebop/cache` on local stdio and returns project + issue JSON on Cloudflare DO (without hydrating `lebop_entities`), whereas `pull_issues` returns JSON without writing disk cache on local stdio and hydrates `lebop_entities` on Cloudflare DO.
+  - `cache_status` requires `cached_issues` inline on local stdio (auto-hydrated from SQLite only on Cloudflare DO).
+  - `publish_linear_changes` requires `changes` inline on local stdio alongside `review_id`, `content_hash`, and `confirm: true` (auto-hydrated from `lebop_reviews` only on Cloudflare DO).
+- On remote Cloudflare Streamable HTTP MCP, prefer stateless tools (`update_issue` + `description_patch`, `review_linear_changes`, `publish_linear_changes`, `lint_text`, `diff_issue` with `local_description`, `diff_project` with `local_content`) over local-disk `dir`/`paths` tools.
+- Cloudflare cache hits include `"source": "do_sqlite_mirror"` (issues) or `"source": "do_sqlite_cache"` (metadata); pass `fresh: true` only when a forced live GraphQL read is needed (note `fresh: true` on non-issue metadata tools is **Cloudflare-only** — local stdio only accepts `fresh` on `get_issue` and `list_issues`).
 
 ## Kernel (always)
 
@@ -26,13 +31,13 @@ Self-contained. Tool text is **compact JSON** (`schema_version: 2`). Do not use 
 ## Tools used in this role
 
 - **Core (17):** `list_issues`, `search_linear`, `get_issue`, `create_issue`, `update_issue`, `list_comments`, `add_comment`, `pull_issues`, `cache_status`, `review_linear_changes`, `publish_linear_changes`, `list_issue_history`, `explore_linear_workspace`, `fetch_linear_workspace`, `list_projects`, `get_project`, `raw_graphql` (last resort)
-- **Extended execution tools (`full` profile, or via `lebop_call` on `compact`):** `whoami`, `refresh_whoami`, `get_team`, `list_workflow_states`, `list_team_members`, `lookup_state_by_name`, `lookup_label_by_name`, `lookup_user_by_email`, `bulk_update_issues`, `archive_issue`, `unarchive_issue`, `update_comment`, `delete_comment`, `list_relations`, `add_relation`, `update_relations`, `delete_relation`, `list_attachments`, `link_url_to_issue`, `update_attachment`, `delete_attachment`, `pull_project`, `diff_issue`, `diff_project`, `push_changes`, `cache_gc`, `lint_text`, `lint_files`, `list_views`, `materialize_view`, `list_agent_sessions`, `get_agent_session`, `list_custom_fields`, `get_issue_custom_fields`, `set_issue_custom_field`
+- **Extended execution tools (`full` profile, or via `lebop_call` on `compact`):** `whoami`, `refresh_whoami`, `get_team`, `list_workflow_states`, `list_team_members`, `lookup_state_by_name`, `lookup_label_by_name`, `lookup_user_by_email`, `bulk_update_issues`, `archive_issue`, `unarchive_issue`, `update_comment`, `delete_comment`, `list_relations`, `add_relation`, `update_relations`, `delete_relation`, `list_attachments`, `link_url_to_issue`, `update_attachment`, `delete_attachment`, `pull_project`, `diff_issue`, `diff_project`, `push_changes`, `cache_gc`, `lint_text`, `lint_files`, `list_views`, `materialize_view`, `list_agent_sessions`, `get_agent_session` *(note: `list_custom_fields`, `get_issue_custom_fields`, and `set_issue_custom_field` are currently stubbed — return `validation_error`, unsupported by Linear's public GraphQL API; do not call)*
 
 ## When to use
 
 - Inspect your queue, saved views, or filter team/project issues
 - Update title, state, priority, estimate, due date, patch descriptions safely in 1 call, or bulk-update up to 50 issues
-- Manage comments, relations, URL attachments, custom fields, history, and agent sessions
+- Manage comments, relations, URL attachments, history, and agent sessions
 - Pull/diff/push cached descriptions (local stdio) or stage and apply hash-locked multi-issue batches (everywhere)
 - Create, archive, or unarchive individual ad-hoc issues
 
@@ -40,8 +45,8 @@ Self-contained. Tool text is **compact JSON** (`schema_version: 2`). Do not use 
 
 ```text
 1. Discover queue  → whoami / list_issues / search_linear / materialize_view / batched get_issue / list_issue_history / list_agent_sessions
-2. Point & bulk    → update_issue (+ description_patch + expected_updated_at + lint_fix) / bulk_update_issues / comments / relations / attachments / custom_fields
-3. Sync & publish  → pull_issues / cache_status / diff_issue → push_changes (local stdio) or review_linear_changes → publish_linear_changes (confirm: true)
+2. Point & bulk    → update_issue (+ description_patch + expected_updated_at + lint_fix) / bulk_update_issues / comments / relations / attachments
+3. Sync & publish  → pull_issues / pull_project / cache_status / diff_issue → push_changes (local stdio) or review_linear_changes → publish_linear_changes (confirm: true)
 4. Close out       → archive_issue (confirm: true) / unarchive_issue (confirm: true) when appropriate
 ```
 
@@ -67,18 +72,18 @@ Self-contained. Tool text is **compact JSON** (`schema_version: 2`). Do not use 
 - `bulk_update_issues` applies uniform `priority`, `estimate`, `state_id`, `assignee_id`, `project_id`, `cycle_id`, or `due_date` across 1..50 `identifiers` in one mutation.
 - **Comments:** `list_comments`, `add_comment` (`parent_id`, `lint_fix: true`), `update_comment` (`id`, `body`, `lint_fix: true`), `delete_comment` (`id`, `confirm: true`).
 - **Relations:** `list_relations`, `add_relation` (`identifier`, `target`, `type`: `blocks` | `blocked_by` | `related` | `duplicate`), `update_relations` (`id`, `type`: `blocks` | `related` | `duplicate`), `delete_relation` (`id`, `confirm: true`).
-- **Attachments & custom fields:** `list_attachments`, `link_url_to_issue` (`identifier`, `url`, optional `title`), `update_attachment` (`id`, `title`, optional `subtitle`), `delete_attachment` (`id`, `confirm: true`); `list_custom_fields`, `get_issue_custom_fields`, `set_issue_custom_field`.
+- **Attachments:** `list_attachments`, `link_url_to_issue` (`identifier`, `url`, optional `title`), `update_attachment` (`id`, `title`, optional `subtitle`), `delete_attachment` (`id`, `confirm: true`). *(Custom field tools `*_custom_field*` are currently stubbed with `validation_error` — unsupported by Linear's public GraphQL API.)*
 
 ## 3. Pull, diff, cache push & reviewed batch publish
 
-1. `pull_issues` (`identifiers`, supports `TEAM-1..TEAM-5` ranges) or `pull_project` (`project_id`) to hydrate full metadata, descriptions, comments, and relations (writes local cache on local stdio; populates hot DO mirror on remote).
-2. `cache_status` (auto-hydrated from local cache / DO mirror when `cached_issues` is omitted, or pass `cached_issues`) and `diff_issue` / `diff_project` (pass inline `local_description` / `local_content` on remote HTTP).
-3. **Local stdio cache push:** preview with `push_changes` (`dry_run: true`, optional `identifiers`), then push with `push_changes` (`lint_fix: true`; checks remote `updatedAt` CAS per issue — never pass `force: true` + `confirm: true` without inspecting diffs and confirming explicitly). Prune old clean cache entries with `cache_gc` (`dry_run: true` first).
-4. **Stateless reviewed batch publish (works everywhere including remote HTTP):** `review_linear_changes` with `changes: [{op: "update"|"create"|"comment"|"archive", identifier?, …, expected_updated_at?}]` → `publish_linear_changes` with `review_id`, `content_hash`, `confirm: true` (plus `changes` when not auto-hydrated from a saved DO review).
+1. `pull_issues` (`identifiers`, supports `TEAM-1..TEAM-5` ranges) or `pull_project` (`project_id`) to fetch full metadata, descriptions, comments, and relations (`pull_project` writes `~/.lebop/cache` on local stdio and returns raw JSON on Cloudflare DO; `pull_issues` returns JSON without writing disk cache on local stdio and hydrates `lebop_entities` on Cloudflare DO).
+2. `cache_status` (requires `cached_issues` inline on local stdio; auto-hydrated from SQLite only on Cloudflare DO) and `diff_issue` / `diff_project` (pass inline `local_description` / `local_content` on remote HTTP).
+3. **Local stdio cache push:** preview with `push_changes` (`dry_run: true`, optional `identifiers`), then push with `push_changes` (`lint_fix: true`; checks remote `updatedAt` CAS per issue — never pass `force: true` + `confirm: true` without inspecting diffs and confirming explicitly; does not rewrite local `_server` snapshots). Prune old clean cache entries with `cache_gc` (`dry_run: true` first).
+4. **Reviewed batch publish (works everywhere including remote HTTP):** `review_linear_changes` with `changes: [{op: "update"|"create"|"comment"|"archive", identifier?, …, expected_updated_at?}]` → `publish_linear_changes` with `review_id`, `content_hash`, `confirm: true` (plus `changes` inline on local stdio — auto-hydrated from `lebop_reviews` only on Cloudflare DO).
 
 | Rule | Detail |
 |------|--------|
-| Tamper / drift guard | `publish_linear_changes` rejects mismatched `content_hash` or re-applied `review_id` with `cas_error` |
+| Tamper / drift guard | `publish_linear_changes` rejects mismatched `content_hash` with `cas_error` everywhere (Cloudflare DO `lebop_reviews` also rejects replay of an already-applied `review_id`) |
 | Remote conflicts | Resolve `conflict_count > 0` from `review_linear_changes` (or CAS failure on `push_changes`) before mutating |
 | Renderer checks | Run `lint_text` (`fix: true`), `lint_files` (local stdio), or pass `lint_fix: true` on write tools |
 

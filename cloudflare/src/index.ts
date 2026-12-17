@@ -1,9 +1,11 @@
 import {
+  authErrorResponse,
   createLebopRuntime,
   errorPayload,
   isAllowedWorkspace,
   type LebopEnv,
   LebopWorkspaceDO,
+  mcpOptionsResponse,
   readBoundedText,
   timingSafeVerifyBearer,
 } from "./durable_object";
@@ -25,15 +27,7 @@ export default {
 
     // Handle MCP CORS preflight at the stateless edge without waking a DO.
     if (url.pathname === "/mcp" && request.method === "OPTIONS") {
-      return new Response(null, {
-        status: 204,
-        headers: {
-          Allow: "POST, DELETE, OPTIONS",
-          "Access-Control-Allow-Methods": "POST, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers":
-            "Content-Type, Authorization, Mcp-Session-Id, X-Lebop-Mode, X-Lebop-Profile, X-Lebop-Workspace",
-        },
-      });
+      return mcpOptionsResponse();
     }
 
     const explicitWorkspace =
@@ -90,15 +84,10 @@ export default {
 
     // Fail closed at the stateless edge on all other routes BEFORE touching any DO.
     if (!env.LEBOP_REMOTE_TOKEN) {
-      return Response.json(
-        errorPayload("auth_error", "LEBOP_REMOTE_TOKEN is not configured"),
-        { status: 401 },
-      );
+      return authErrorResponse("LEBOP_REMOTE_TOKEN is not configured");
     }
     if (!authed) {
-      return Response.json(errorPayload("auth_error", "invalid remote bearer token"), {
-        status: 401,
-      });
+      return authErrorResponse("invalid remote bearer token");
     }
 
     const effectiveWorkspace = explicitWorkspace ?? env.LEBOP_DEFAULT_WORKSPACE ?? "default";

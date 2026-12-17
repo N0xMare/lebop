@@ -36,8 +36,9 @@ jobs:
           ver_zig="$(sed -n 's/^pub const VERSION[^"]*"\([^"]*\)".*/\1/p' src/core/version.zig | head -n1)"
           ver_zon="$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' build.zig.zon | head -n1)"
           ver_cf="$(sed -n 's/.*"version": "\([^"]*\)".*/\1/p' cloudflare/package.json | head -n1)"
-          if [ "$ver_zig" != "$expected" ] || [ "$ver_zon" != "$expected" ] || [ "$ver_cf" != "$expected" ]; then
-            echo "::error::tag $tag expects $expected, got version.zig=$ver_zig build.zig.zon=$ver_zon cloudflare/package.json=$ver_cf"
+          ver_do="$(sed -n "s/.*FALLBACK_SERVER_VERSION[^\"']*[\"']\([^\"']*\)[\"'].*/\1/p" cloudflare/src/durable_object.ts | head -n1)"
+          if [ "$ver_zig" != "$expected" ] || [ "$ver_zon" != "$expected" ] || [ "$ver_cf" != "$expected" ] || [ "$ver_do" != "$expected" ]; then
+            echo "::error::tag $tag expects $expected, got version.zig=$ver_zig build.zig.zon=$ver_zon cloudflare/package.json=$ver_cf durable_object.ts=$ver_do"
             exit 1
           fi
           zig fmt --check build.zig build.zig.zon src tests
@@ -63,6 +64,29 @@ jobs:
 
           (cd release-assets && sha256sum lebop-darwin-arm64 lebop-darwin-x64 lebop-linux-x64 lebop-linux-arm64 lebop.opt.wasm > SHA256SUMS)
           ls -lh release-assets
+
+      - name: enforce binary and wasm size budgets
+        run: |
+          set -euo pipefail
+          for bin in release-assets/lebop-linux-x64 release-assets/lebop-linux-arm64 release-assets/lebop-darwin-arm64 release-assets/lebop-darwin-x64; do
+            sz="$(wc -c < "$bin")"
+            echo "$bin: ${sz} bytes"
+            if [ "$sz" -gt 1258291 ]; then
+              echo "::error::$bin (${sz} bytes) exceeded 1.2 MiB budget"
+              exit 1
+            fi
+          done
+          wasm_raw="$(wc -c < release-assets/lebop.opt.wasm)"
+          wasm_gz="$(gzip -9 -c release-assets/lebop.opt.wasm | wc -c)"
+          echo "lebop.opt.wasm: ${wasm_raw} raw / ${wasm_gz} gzip"
+          if [ "$wasm_raw" -gt 348160 ]; then
+            echo "::error::lebop.opt.wasm (${wasm_raw}) exceeded 340 KiB raw budget"
+            exit 1
+          fi
+          if [ "$wasm_gz" -gt 133120 ]; then
+            echo "::error::lebop.opt.wasm gzip (${wasm_gz}) exceeded 130 KiB budget"
+            exit 1
+          fi
 
       - name: offline linux binary smoke via pure-zig e2e
         run: zig build e2e -Doptimize=small -- --bin release-assets/lebop-linux-x64
@@ -112,10 +136,41 @@ jobs:
           chmod +x release-assets/lebop-linux-x64
           zig build e2e -Doptimize=small -- --bin release-assets/lebop-linux-x64 --live
 
+  cloudflare-check:
+    name: cloudflare DO typecheck + wasm + wrangler dry-run
+    runs-on: ubuntu-24.04
+    needs: gate-and-build
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: install bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: release-assets
+          pattern: lebop.opt.wasm
+
+      - name: test cloudflare DO host against release wasm
+        run: |
+          set -euo pipefail
+          mkdir -p cloudflare/wasm zig-out/wasm
+          cp release-assets/lebop.opt.wasm cloudflare/wasm/lebop.wasm
+          cp release-assets/lebop.opt.wasm zig-out/wasm/lebop.opt.wasm
+          cd cloudflare
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run test:wasm
+          ./node_modules/.bin/wrangler deploy --dry-run
+
   publish:
     name: publish GitHub release and smoke installer
     runs-on: ubuntu-24.04
-    needs: [gate-and-build, live-sandbox-smoke]
+    needs: [gate-and-build, live-sandbox-smoke, cloudflare-check]
     timeout-minutes: 10
     permissions:
       contents: write
@@ -141,10 +196,18 @@ jobs:
             release-assets/lebop.opt.wasm
             release-assets/SHA256SUMS
           )
+          notes_file=".github/release-notes/${tag}.md"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" --clobber "${assets[@]}"
+            if [ -f "$notes_file" ]; then
+              gh release edit "$tag" --notes-file "$notes_file"
+            fi
           else
-            gh release create "$tag" --title "$tag" --generate-notes --prerelease --latest=false "${assets[@]}"
+            if [ -f "$notes_file" ]; then
+              gh release create "$tag" --title "$tag" --notes-file "$notes_file" --prerelease --latest=false "${assets[@]}"
+            else
+              gh release create "$tag" --title "$tag" --generate-notes --prerelease --latest=false "${assets[@]}"
+            fi
           fi
 
       - name: smoke scripts/install.sh
@@ -169,6 +232,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           tag="${{ github.ref_name }}"
           if [[ "$tag" == *-* ]]; then
             echo "Keeping prerelease tag $tag as prerelease"

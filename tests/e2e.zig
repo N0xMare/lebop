@@ -177,6 +177,132 @@ pub fn main(init: std.process.Init) !void {
         try expect(std.mem.find(u8, full_lines[3], "\"isError\":true") == null, "MCP cache_gc dry_run failed");
         try expect(std.mem.find(u8, full_lines[4], "\\\"valid\\\":true") != null, "MCP plan_validate dir failed");
         try expect(std.mem.find(u8, full_lines[5], "\"isError\":true") == null, "MCP plan_lint dir failed");
+
+        // Legacy 2025-11-25 stdio session (initialize -> ping -> tools/list -> tools/call; no resultType)
+        const legacy_2025_lines = try runMcpSession(gpa, arena, io, base_env, bin_path, "full", &.{
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e-legacy\",\"version\":\"1\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"lint_text\",\"arguments\":{\"content\":\"A\\n---\",\"fix\":true}}}",
+        }, &.{});
+        try expect(legacy_2025_lines.len == 4, "legacy 2025-11-25 MCP expected 4 responses");
+        const leg_init = try parseJson(arena, legacy_2025_lines[0]);
+        try expect(std.mem.eql(u8, getNestedStr(leg_init, &.{ "result", "protocolVersion" }) orelse "", "2025-11-25"), "legacy 2025-11-25 protocolVersion mismatch");
+        try expect(getNested(leg_init, &.{ "result", "resultType" }) == null, "legacy initialize must omit resultType");
+        const leg_ping = try parseJson(arena, legacy_2025_lines[1]);
+        try expect(getNested(leg_ping, &.{ "result", "resultType" }) == null, "legacy ping must omit resultType");
+        const leg_list = try parseJson(arena, legacy_2025_lines[2]);
+        try expect(getNested(leg_list, &.{ "result", "resultType" }) == null, "legacy tools/list must omit resultType");
+        try expect((getNestedArr(leg_list, &.{ "result", "tools" }) orelse EMPTY_VALS).len == 104, "legacy full tools/list count mismatch");
+        const leg_call = try parseJson(arena, legacy_2025_lines[3]);
+        try expect(getNested(leg_call, &.{ "result", "resultType" }) == null, "legacy tools/call must omit resultType");
+        try expect(std.mem.find(u8, legacy_2025_lines[3], "\\\"fixed\\\":true") != null, "legacy lint_text call failed");
+
+        // Modern 2026-07-28 stdio session (new subprocess, NO initialize):
+        // server/discover -> ping -> tools/list -> tools/call -> unsupported version (-32022) -> post-discover initialize (-32601)
+        const modern_lines = try runMcpSession(gpa, arena, io, base_env, bin_path, "full", &.{
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"lint_text\",\"arguments\":{\"content\":\"A\\n---\",\"fix\":true}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}",
+        }, &.{});
+        try expect(modern_lines.len == 6, "modern 2026-07-28 MCP expected 6 responses");
+
+        const m_disc = try parseJson(arena, modern_lines[0]);
+        try expect(std.mem.eql(u8, getNestedStr(m_disc, &.{ "result", "resultType" }) orelse "", "complete"), "discover missing resultType=complete");
+        const m_sv = getNestedArr(m_disc, &.{ "result", "supportedVersions" }) orelse EMPTY_VALS;
+        try expect(jsonArrayHasStr(m_sv, "2026-07-28") and jsonArrayHasStr(m_sv, "2025-11-25"), "discover supportedVersions missing 2026-07-28 or 2025-11-25");
+        try expect(getNested(m_disc, &.{ "result", "capabilities", "tools" }) != null, "discover missing capabilities.tools");
+        try expect(std.mem.eql(u8, getNestedStr(m_disc, &.{ "result", "_meta", "io.modelcontextprotocol/serverInfo", "version" }) orelse "", core.version.VERSION), "discover serverInfo.version mismatch");
+        try expect(getNestedInt(m_disc, &.{ "result", "ttlMs" }) == core.version.DEFAULT_DISCOVERY_TTL_MS, "discover ttlMs mismatch");
+        try expect(std.mem.eql(u8, getNestedStr(m_disc, &.{ "result", "cacheScope" }) orelse "", "private"), "discover cacheScope mismatch");
+
+        const m_ping = try parseJson(arena, modern_lines[1]);
+        try expect(std.mem.eql(u8, getNestedStr(m_ping, &.{ "result", "resultType" }) orelse "", "complete"), "modern ping missing resultType=complete");
+
+        const m_list = try parseJson(arena, modern_lines[2]);
+        try expect(std.mem.eql(u8, getNestedStr(m_list, &.{ "result", "resultType" }) orelse "", "complete"), "modern tools/list missing resultType=complete");
+        try expect(getNestedInt(m_list, &.{ "result", "ttlMs" }) == core.version.DEFAULT_DISCOVERY_TTL_MS, "modern tools/list ttlMs mismatch");
+        try expect(std.mem.eql(u8, getNestedStr(m_list, &.{ "result", "cacheScope" }) orelse "", "private"), "modern tools/list cacheScope mismatch");
+        try expect((getNestedArr(m_list, &.{ "result", "tools" }) orelse EMPTY_VALS).len == 104, "modern full tools/list count mismatch");
+
+        const m_call = try parseJson(arena, modern_lines[3]);
+        try expect(std.mem.eql(u8, getNestedStr(m_call, &.{ "result", "resultType" }) orelse "", "complete"), "modern tools/call missing resultType=complete");
+        try expect((getNestedArr(m_call, &.{ "result", "content" }) orelse EMPTY_VALS).len >= 1, "modern tools/call missing content");
+        try expect(std.mem.find(u8, modern_lines[3], "\\\"fixed\\\":true") != null, "modern lint_text call failed");
+
+        const m_unsup = try parseJson(arena, modern_lines[4]);
+        try expect(getNestedInt(m_unsup, &.{ "error", "code" }) == -32022, "unsupported version must return -32022");
+        try expect(std.mem.eql(u8, getNestedStr(m_unsup, &.{ "error", "data", "requested" }) orelse "", "2099-01-01"), "unsupported version data.requested mismatch");
+        const m_unsup_sup = getNestedArr(m_unsup, &.{ "error", "data", "supported" }) orelse EMPTY_VALS;
+        try expect(jsonArrayHasStr(m_unsup_sup, "2026-07-28") and jsonArrayHasStr(m_unsup_sup, "2025-11-25"), "unsupported version data.supported mismatch");
+
+        const m_reinit = try parseJson(arena, modern_lines[5]);
+        try expect(getNestedInt(m_reinit, &.{ "error", "code" }) == -32601, "post-discover initialize must return -32601");
+        const m_reinit_msg = getNestedStr(m_reinit, &.{ "error", "message" }) orelse "";
+        try expect(
+            std.mem.find(u8, m_reinit_msg, "2026-07-28") != null and std.mem.find(u8, m_reinit_msg, "2025-11-25") != null,
+            "post-discover initialize error must name supported versions",
+        );
+
+        // Stateless modern session starting directly with tools/call + _meta (NO server/discover)
+        const direct_mod_lines = try runMcpSession(gpa, arena, io, base_env, bin_path, "compact", &.{
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"lebop_call\",\"arguments\":{\"op\":\"lint_text\",\"arguments\":{\"content\":\"A\\n---\",\"fix\":true}},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}",
+        }, &.{});
+        try expect(direct_mod_lines.len == 4, "stateless modern direct tools/call expected 4 responses");
+        const dm_call = try parseJson(arena, direct_mod_lines[0]);
+        try expect(std.mem.eql(u8, getNestedStr(dm_call, &.{ "result", "resultType" }) orelse "", "complete"), "direct modern tools/call missing resultType=complete");
+        try expect(std.mem.find(u8, direct_mod_lines[0], "\\\"fixed\\\":true") != null, "direct modern tools/call lint_text failed");
+        const dm_ping = try parseJson(arena, direct_mod_lines[1]);
+        try expect(std.mem.eql(u8, getNestedStr(dm_ping, &.{ "result", "resultType" }) orelse "", "complete"), "post-tools/call ping must inherit modern era");
+        const dm_list = try parseJson(arena, direct_mod_lines[2]);
+        try expect(std.mem.eql(u8, getNestedStr(dm_list, &.{ "result", "resultType" }) orelse "", "complete"), "post-tools/call tools/list must inherit modern era");
+        try expect(getNestedInt(dm_list, &.{ "result", "ttlMs" }) == core.version.DEFAULT_DISCOVERY_TTL_MS, "post-tools/call tools/list ttlMs mismatch");
+        const dm_init = try parseJson(arena, direct_mod_lines[3]);
+        try expect(getNestedInt(dm_init, &.{ "error", "code" }) == -32601, "post-tools/call initialize must return -32601");
+
+        // Unsupported _meta on server/discover must NOT latch modern era; subsequent initialize (2025-11-25) succeeds as legacy
+        const fallback_lines = try runMcpSession(gpa, arena, io, base_env, bin_path, "compact", &.{
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":12345}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":{\"nested\":1},\"method\":\"tools/list\"}",
+        }, &.{});
+        try expect(fallback_lines.len == 5, "fallback + invalid meta/id MCP session expected 5 responses");
+        const fb_disc = try parseJson(arena, fallback_lines[0]);
+        try expect(getNestedInt(fb_disc, &.{ "error", "code" }) == -32022, "unsupported discover _meta must return -32022");
+        const fb_init = try parseJson(arena, fallback_lines[1]);
+        try expect(std.mem.eql(u8, getNestedStr(fb_init, &.{ "result", "protocolVersion" }) orelse "", "2025-11-25"), "fallback initialize must negotiate 2025-11-25");
+        try expect(getNested(fb_init, &.{ "result", "resultType" }) == null, "fallback initialize must omit resultType");
+        const fb_ping = try parseJson(arena, fallback_lines[2]);
+        try expect(getNested(fb_ping, &.{ "result", "resultType" }) == null, "fallback legacy ping must omit resultType");
+        const fb_bad_meta = try parseJson(arena, fallback_lines[3]);
+        try expect(getNestedInt(fb_bad_meta, &.{ "error", "code" }) == -32602, "tools/list non-string _meta must return -32602");
+        const fb_bad_id = try parseJson(arena, fallback_lines[4]);
+        try expect(getNestedInt(fb_bad_id, &.{ "error", "code" }) == -32600, "tools/list object id must return -32600");
+        try expect(getNested(fb_bad_id, &.{"id"}).? == .null, "tools/list object id error must emit id:null");
+
+        // Notification server/discover (no id) does NOT latch; ping before server/discover -> legacy {}, then modern {"resultType":"complete"}
+        const pre_disc_lines = try runMcpSession(gpa, arena, io, base_env, bin_path, "compact", &.{
+            "{\"jsonrpc\":\"2.0\",\"method\":\"server/discover\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"server/discover\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}",
+        }, &.{});
+        try expect(pre_disc_lines.len == 3, "pre-discover ping session expected 3 responses");
+        const pd_ping1 = try parseJson(arena, pre_disc_lines[0]);
+        try expect(getNested(pd_ping1, &.{ "result", "resultType" }) == null, "ping before server/discover must be legacy {}");
+        const pd_disc = try parseJson(arena, pre_disc_lines[1]);
+        try expect(std.mem.eql(u8, getNestedStr(pd_disc, &.{ "result", "resultType" }) orelse "", "complete"), "server/discover must return complete");
+        const pd_ping2 = try parseJson(arena, pre_disc_lines[2]);
+        try expect(std.mem.eql(u8, getNestedStr(pd_ping2, &.{ "result", "resultType" }) orelse "", "complete"), "ping after server/discover must be modern complete");
     }
 
     // --- 3. Artifact sizes & cold startup latency ---
@@ -757,6 +883,18 @@ fn getNestedStr(root: std.json.Value, path: []const []const u8) ?[]const u8 {
 fn getNestedArr(root: std.json.Value, path: []const []const u8) ?[]const std.json.Value {
     const v = getNested(root, path) orelse return null;
     return if (v == .array) v.array.items else null;
+}
+
+fn getNestedInt(root: std.json.Value, path: []const []const u8) ?i64 {
+    const v = getNested(root, path) orelse return null;
+    return if (v == .integer) v.integer else null;
+}
+
+fn jsonArrayHasStr(items: []const std.json.Value, target: []const u8) bool {
+    for (items) |it| {
+        if (it == .string and std.mem.eql(u8, it.string, target)) return true;
+    }
+    return false;
 }
 
 fn nonEmpty(s: ?[]const u8) ?[]const u8 {

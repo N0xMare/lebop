@@ -442,6 +442,7 @@ pub noinline fn errJson(
     hint: ?[]const u8,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
+    errdefer out.deinit();
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     try EnvelopeBuilder.begin(&jw, false);
     try jw.objectField("error");

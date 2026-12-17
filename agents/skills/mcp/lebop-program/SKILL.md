@@ -1,18 +1,18 @@
 ---
 name: lebop-mcp-program
-description: "MCP program role for Linear using lebop v0.2.0: research initiatives/projects/views, scope work, plan_validate/plan_lint/plan_diff/plan_apply/plan_pull, first-class project & initiative CRUD + add/remove project + status updates, docs/milestones/cycles/labels CRUD, saved views, reviewed publish, raw_graphql escape hatch. lebop MCP tools only (full 104 or compact 3 profile). Personal API key only."
+description: "MCP program planning for Linear with lebop (full 104 or compact 3 profile): research initiatives, projects, and views; validate, lint, diff, apply, and pull project+issue plans; manage projects, initiatives, status updates, docs, milestones, cycles, labels, and views. MCP tools only."
 ---
 
 # lebop-mcp-program
 
-**One role (MCP):** research program context, scope work, validate and realize **project + issue** graphs, and manage projects, initiatives, status updates, docs, milestones, cycles, labels, and saved views — using **lebop v0.2.0 MCP tools** (native `std`-only Zig binary or Cloudflare `LebopWorkspaceDO` WASM runtime, zero Bun/Node runtime deps).
+**One role (MCP):** research program context, scope work, validate and realize **project + issue** graphs, and manage projects, initiatives, status updates, docs, milestones, cycles, labels, and saved views using **lebop MCP tools** (local stdio or Cloudflare `LebopWorkspaceDO` Streamable HTTP).
 
 Self-contained. Tool text is **compact JSON** (`schema_version: 2`). Do not use shell commands or CLI flags in this skill.
 
-**Transport, profiles & hot mirror:**
-- Use **`full`** (**104** tools — 100% drop-in `v0.1.1` 103-tool parity + `list_users`) for direct schemas, or **`compact`** (**3** progressive-disclosure tools: `lebop_catalog`, `lebop_schema`, `lebop_call`) which accesses all **104** tools at minimal prompt cost. If on **`core`** (**17** tools) and program tools are absent, request `full` or `compact` and report.
-- Local-FS tools (`plan_validate`/`plan_lint`/`plan_apply`/`plan_diff`/`plan_pull` with `dir`, `lint_files`, `list_workspaces`, `set_default_workspace`, `set_workspace_default_team`) work natively on local stdio MCP. On remote Cloudflare Streamable HTTP MCP (`https://<worker>/mcp`), prefer stateless tools (`plan_validate`/`plan_lint` with inline `files`, `lint_text`, `review_linear_changes`, `publish_linear_changes`, `create_project`, `create_issue`, `add_relation`, `update_issue` + `description_patch`) over local-disk `dir`/`paths` tools.
-- When responses include `"source": "do_sqlite_mirror"`, reads came from the hot Cloudflare DO cache; pass `fresh: true` only when a forced live Linear GraphQL read is needed.
+**Transport, profiles & Cloudflare cache:**
+- Use **`full`** (**104** tools) for direct schemas, or **`compact`** (**3** progressive-disclosure tools: `lebop_catalog`, `lebop_schema`, `lebop_call`) to access all **104** tools at minimal prompt cost. If on **`core`** (**17** tools) and program tools are absent, request `full` or `compact` and report.
+- Local-FS tools (`plan_validate`/`plan_lint`/`plan_apply`/`plan_diff`/`plan_pull` with `dir`, `pull_project`, `lint_files`, `list_workspaces`, `set_default_workspace`, `set_workspace_default_team`) run natively on local stdio MCP. On remote Cloudflare Streamable HTTP MCP, prefer stateless tools (`plan_validate`/`plan_lint` with inline `files`, `lint_text`, `review_linear_changes`, `publish_linear_changes`, `create_project`, `create_issue`, `add_relation`, `update_issue` + `description_patch`) over local-disk `dir`/`paths` tools.
+- Cloudflare cache hits include `"source": "do_sqlite_mirror"` (issues) or `"source": "do_sqlite_cache"` (metadata); pass `fresh: true` only when a forced live GraphQL read is needed (note `fresh: true` on non-issue metadata tools is **Cloudflare-only** — local stdio only accepts `fresh` on `get_issue` and `list_issues`).
 
 ## Kernel (always)
 
@@ -88,7 +88,7 @@ plans/<project-slug>/
 - **Local stdio (full plan directory):** call `plan_apply` (`dir`, `confirm: true`) to create/reuse the project, create un-applied issues in `topo_order` with auto-lint, wire relations, and write `linear_id` back to frontmatter. Track drift later with `plan_diff` (`dir`) and refresh from live Linear with `plan_pull` (`dir`, `confirm: true`).
 - **Remote Cloudflare Streamable HTTP (stateless):**
   1. `create_project` (`team`, `name`, optional `description`, `content`, `state`, `start_date`, `target_date`) or `update_project`.
-  2. Create issues in `topo_order` (parents before children) via `review_linear_changes` → `publish_linear_changes` (`confirm: true`), or `create_issue` (`parent_id`, `project_id`, `lint_fix: true`) when child creation needs the parent UUID returned from parent creation.
+  2. Create issues in `topo_order` (parents before children) via `review_linear_changes` → `publish_linear_changes` (`confirm: true`; pass `changes` inline on local stdio — auto-hydrated from `lebop_reviews` only on Cloudflare DO), or `create_issue` (`parent_id`, `project_id`, `lint_fix: true`) when child creation needs the parent UUID returned from parent creation.
   3. Wire dependencies with `add_relation` (`identifier`, `target`, `type`: `blocks` | `blocked_by` | `related` | `duplicate`).
   4. Record returned project UUID and issue identifiers as `linear_id:` in `_project.md` and each issue `*.md` file.
 - **Direct PM entity tools (local stdio & remote HTTP):**
@@ -101,7 +101,7 @@ plans/<project-slug>/
 
 ## 6. Initiative compose, status updates & PM cleanup
 
-All initiative lifecycle, project-to-initiative linking, status update, and soft-delete tools are first-class in v0.2.0:
+All initiative lifecycle, project-to-initiative linking, status update, and soft-delete tools are first-class:
 
 - **Initiatives:** `create_initiative` (`name`, optional `description`, `content`, `status` `Planned|Active|Completed`, `target_date`, `owner_id`, `color`, `icon`), `update_initiative`, `initiative_add_project` (`initiative_id`, `project_id`), `initiative_remove_project` (`initiative_id`, `project_id`, `confirm: true`), `archive_initiative` (`confirm: true`), `unarchive_initiative` (`confirm: true`), `soft_delete_initiative` (`confirm: true`).
 - **Status updates (`health`: `onTrack` | `atRisk` | `offTrack`, optional `lint_fix: true`):**

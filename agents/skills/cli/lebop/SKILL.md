@@ -1,11 +1,11 @@
 ---
 name: lebop-cli
-description: "Linear workspace research and writes via lebop v0.2.0 CLI (shell) with full 105-op parity. Explore/fetch, batched show, multi-field/patch set, bulk, archive/unarchive, comments, relations, attachments, projects/initiatives + status updates, docs/milestones/cycles/labels, saved views, agent sessions, custom fields, notifications, lookups, plan validate/lint/diff/apply/pull, pull/diff/push/cache gc/publish, raw GraphQL escape hatch, optional remote Cloudflare DO routing. Use when lebop is on PATH. Personal API key only; CLI medium only."
+description: "Full Linear control plane via the lebop CLI (shell): workspace explore/fetch, batched reads, multi-field/patch/bulk issue writes, comments, relations, attachments, projects, initiatives, status updates, docs, milestones, cycles, labels, views, notifications, declarative plans, cache pull/diff/push, reviewed publish, markdown lint, and raw GraphQL. Use when lebop is on PATH. CLI only; Personal API Key."
 ---
 
 # lebop-cli
 
-Complete guide for **lebop v0.2.0 CLI** (native `std`-only Zig binary, zero Bun/Node runtime dependencies) with full 105-operation first-class parity (including `notifications`). Machine/TOON output is the agent default.
+Complete guide for the **lebop CLI** (shell) covering all CLI domain verbs and compact meta commands (`help`, `schema-op`, `call`). Machine/TOON output (`schema_version: 2`) is the default.
 
 **Identity:** Linear personal API key (`lebop auth login --token-env LINEAR_API_KEY`). Not an app-agent/webhook host.
 
@@ -32,7 +32,7 @@ lebop auth switch <workspace-slug>                # change default workspace in 
 lebop config set-team <workspace-slug> <TEAM>     # comment-preserving patch to ~/.lebop/config.yaml
 ```
 
-**Optional Cloudflare DO remote mode:** pass `--remote https://<worker>/rpc` (with `--remote-token <tok>`) or set `LEBOP_REMOTE_URL` / `LEBOP_REMOTE_TOKEN` to route CLI verbs transparently through a Cloudflare `LebopWorkspaceDO`. Local-disk commands (`plan validate|lint|diff|apply|pull`, `push`, `cache gc`, `auth`, `config`) operate on the local host filesystem.
+**Optional Cloudflare DO remote mode:** pass `--remote https://<your-lebop-host>/rpc` (with `--remote-token <tok>`) or set `LEBOP_REMOTE_URL` / `LEBOP_REMOTE_TOKEN` to route CLI verbs transparently through a Cloudflare `LebopWorkspaceDO` (if behind Cloudflare Access, also set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET_FILE` or `CF_ACCESS_CLIENT_SECRET`). Local-disk commands (`plan validate|lint|diff|apply|pull`, `push`, `cache gc`, `auth`, `config`) operate on the local host filesystem.
 
 ## Kernel (always)
 
@@ -52,7 +52,7 @@ lebop config set-team <workspace-slug> <TEAM>     # comment-preserving patch to 
 | **L0** | Orient, auth, lookups | `lebop`, `help`, `auth status\|list\|whoami`, `whoami`, `teams`, `team view`, `states`, `members`, `lookup label\|state\|user` |
 | **L1** | Find + batched read + write | `list`, `search`, `show`, `set`, `bulk`, `comment`, `new`, `archive`/`unarchive`, `relations`/`link`/`unlink`, `attachment` |
 | **L2** | Research + cache/diff/push + reviewed publish + plans | `workspace explore`→`fetch`, `pull` (issues / `--project`), `status`, `diff` (issue / `--project`), `push`, `cache gc`, `publish review`→`apply`, `plan validate\|lint\|diff\|apply\|pull` |
-| **L3** | Full PM surface + observability + escape hatch | `projects`/`project`/`project-update`, `initiatives`/`initiative`/`initiative-update`, `docs`/`doc`, `milestones`/`milestone`, `cycles`/`cycle`, `labels`/`label`, `view`, `agent-session`, `custom-field`, `notifications`, `users`, `history`, `lint`, `raw` |
+| **L3** | Full PM surface + observability + escape hatch | `projects`/`project`/`project-update`, `initiatives`/`initiative`/`initiative-update`, `docs`/`doc`, `milestones`/`milestone`, `cycles`/`cycle`, `labels`/`label`, `view`, `agent-session`, `notifications`, `users`, `history`, `lint`, `raw` |
 
 Do not `pull` for research-only. Do not jump to L3 until L1/L2 cannot answer the goal.
 
@@ -81,9 +81,9 @@ Do not `pull` for research-only. Do not jump to L3 until L1/L2 cannot answer the
 | Milestones | `milestones`, `milestone view <UUID>`, `milestone create …`, `milestone update <UUID> …`, `milestone delete <UUID> --yes` |
 | Cycles & labels | `cycles`, `cycle view\|update\|archive`, `labels`, `label create\|update\|delete` |
 | Saved views | `view list`, `view show <UUID>`, `view issues <UUID>`, `view create\|update\|delete` |
-| Agent sessions & custom fields | `agent-session list\|view <UUID>`, `custom-field list\|get <ID>\|set <ID> <field> <value>` |
+| Agent sessions & custom fields | `agent-session list\|view <UUID>` (`custom-field list\|get\|set` are currently stubbed — return `validation_error`, unsupported by Linear's public GraphQL API; do not call) |
 | Issue audit history | `history <ID> [--since ISO] [--limit N]` |
-| Markdown renderer lint | `lint <file> [--fix]` or `lint --text "…" [--fix]` |
+| Markdown renderer lint | `lint <file> [--fix]` / `lint --text "…" [--fix]` (prints `fixed_content`), `lint --files <paths…> --fix` (edits in place) |
 | GraphQL escape hatch | `raw '<query>'` (mutations require `--allow-mutation --yes`) |
 
 ## Workflows
@@ -162,7 +162,7 @@ lebop publish review --changes-file staged.json   # Myers diffs + CAS conflicts 
 lebop publish apply --review-id <id> --hash <sha256> --yes
 ```
 
-`push` checks remote `updatedAt` CAS per issue; `--force --yes` bypasses the stale guard and should only be used after reviewing diffs and confirming explicitly. `publish review` saves the reviewed batch under `~/.lebop/publish-reviews/<review_id>.json`; `publish apply` refuses if `content_hash` does not match or `--yes` is omitted.
+`push` checks remote `updatedAt` CAS per issue (`--force --yes` bypasses only after inspecting diffs and confirming explicitly) and does not rewrite local `_server` snapshots (re-pull after `push` before further cache edits). `publish review` saves the reviewed batch under `~/.lebop/publish-reviews/<review_id>.json`; `publish apply` refuses if `content_hash` does not match or `--yes` is omitted.
 
 ### Declarative project plan
 
@@ -200,11 +200,11 @@ lebop unarchive TEAM-101 --yes
 
 - Setext H2: always leave a blank line before `---` (text immediately above `---` becomes an H2). (`L006`)
 - Table cells starting with `N.` / `-` / `*` break Linear markdown tables. (`L001`/`L002`)
-- Check explicitly with `lebop lint <file> --fix`, `lebop lint --text "…" --fix`, or `lebop plan lint <dir> --fix`, or pass `--lint-fix` inline on `set`, `new`, `push`, `comment add|update`, `doc create|update`, `project-update create|update`, and `initiative-update create|update`.
+- Check explicitly with `lebop lint <file> --fix` or `lebop lint --text "…" --fix` (prints `fixed_content`), `lebop lint --files <paths…> --fix` or `lebop plan lint <dir> --fix` (rewrites in place), or pass `--lint-fix` inline on `set`, `new`, `push`, `comment add|update`, `doc create|update`, `project-update create|update`, and `initiative-update create|update`.
 
 ## Escape hatch (`raw`)
 
-First-class v0.2.0 CLI verbs cover the full 105-operation parity surface. Reserve `lebop raw` strictly for niche Linear GraphQL fields or mutations outside standard verbs:
+First-class CLI verbs cover standard Linear domains; reserve `lebop raw` strictly for niche Linear GraphQL fields or mutations outside them:
 
 ```sh
 lebop raw 'query { viewer { id email } }'

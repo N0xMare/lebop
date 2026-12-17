@@ -126,7 +126,7 @@ writeFileSync(
   { mode: 0o600 },
 );
 
-const port = 8791;
+const port = Number(process.env.LEBOP_WORKERD_PORT || 8791);
 const baseUrl = `http://127.0.0.1:${port}`;
 const persistDir = resolve(tmpdir(), `lebop-workerd-test-${randomBytes(6).toString("hex")}`);
 const wranglerBin = resolve(cfDir, "node_modules/.bin/wrangler");
@@ -209,7 +209,8 @@ async function mcpCall(payload, extraHeaders = {}) {
     },
     body: JSON.stringify(payload),
   });
-  return { status: res.status, json: await res.json() };
+  const text = await res.text();
+  return { status: res.status, headers: res.headers, json: text ? JSON.parse(text) : null };
 }
 
 try {
@@ -255,13 +256,16 @@ try {
     `expected 404 on webhook unknown workspace slug, got ${unknownWsWebhook.status}`,
   );
 
-  // A. Auth guard check on /mcp and /rpc (must reject missing bearer token with 401)
+  // A. Auth guard check on /mcp and /rpc (must reject missing bearer token with 401 + WWW-Authenticate: Bearer)
   const unauthMcp = await fetch(`${baseUrl}/mcp`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
   });
-  assert(unauthMcp.status === 401, `expected 401 on unauth /mcp, got ${unauthMcp.status}`);
+  assert(
+    unauthMcp.status === 401 && unauthMcp.headers.get("WWW-Authenticate") === "Bearer",
+    `expected 401 WWW-Authenticate: Bearer on unauth /mcp, got ${unauthMcp.status} www=${unauthMcp.headers.get("WWW-Authenticate")}`,
+  );
 
   // B. Webhook HMAC-SHA256 verification (invalid -> 401, valid -> 200 + updates DO SQLite mirror!)
   const longDesc =
@@ -508,7 +512,592 @@ try {
     `expected fresh:true to bypass mirror and hit live Linear, got ${JSON.stringify(freshBypassResp.json)}`,
   );
 
-  // D. Live Streamable HTTP MCP through workerd -> lebop.wasm -> Linear API + Metadata TTL cache!
+  // D. Dual-Era Streamable HTTP MCP (`2026-07-28` + `2025-11-25` + SEP-2243) through workerd -> lebop.wasm!
+  // D0a. CORS preflight `OPTIONS /mcp` includes `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`.
+  const corsRes = await fetch(`${baseUrl}/mcp`, { method: "OPTIONS" });
+  const corsAllowHeaders = corsRes.headers.get("Access-Control-Allow-Headers") ?? "";
+  assert(
+    corsRes.status === 204 &&
+      corsAllowHeaders.includes("MCP-Protocol-Version") &&
+      corsAllowHeaders.includes("Mcp-Method") &&
+      corsAllowHeaders.includes("Mcp-Name"),
+    `OPTIONS /mcp missing SEP-2243 CORS headers: status=${corsRes.status} headers=${corsAllowHeaders}`,
+  );
+
+  // D0b. Legacy `initialize` (`2025-11-25` & unknown version fallback -> `2025-11-25` + `Mcp-Session-Id`)
+  //      and legacy `tools/list` (omits `resultType`).
+  const mcpInit2025 = await mcpCall({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-11-25" },
+  });
+  assert(
+    mcpInit2025.status === 200 &&
+      mcpInit2025.json.result?.protocolVersion === "2025-11-25" &&
+      Boolean(mcpInit2025.headers.get("Mcp-Session-Id")) &&
+      mcpInit2025.json.result?.serverInfo?.name === "lebop" &&
+      typeof mcpInit2025.json.result?.serverInfo?.version === "string" &&
+      mcpInit2025.json.result.serverInfo.version.length > 0,
+    `legacy 2025-11-25 initialize mismatch: ${JSON.stringify(mcpInit2025.json)}`,
+  );
+
+  const mcpInitFallback = await mcpCall({
+    jsonrpc: "2.0",
+    id: 101,
+    method: "initialize",
+    params: { protocolVersion: "1999-01-01" },
+  });
+  assert(
+    mcpInitFallback.status === 200 &&
+      mcpInitFallback.json.result?.protocolVersion === "2025-11-25" &&
+      Boolean(mcpInitFallback.headers.get("Mcp-Session-Id")),
+    `legacy unknown-version initialize must default to 2025-11-25: ${JSON.stringify(mcpInitFallback.json)}`,
+  );
+
+  const mcpLegacyTools = await mcpCall({ jsonrpc: "2.0", id: 102, method: "tools/list" });
+  assert(
+    mcpLegacyTools.status === 200 &&
+      Boolean(mcpLegacyTools.headers.get("Mcp-Session-Id")) &&
+      Array.isArray(mcpLegacyTools.json.result?.tools) &&
+      mcpLegacyTools.json.result.resultType === undefined,
+    `legacy tools/list must omit resultType: ${JSON.stringify(mcpLegacyTools.json)}`,
+  );
+
+  // D0c. Modern `2026-07-28` `server/discover` (stateless, NO `Mcp-Session-Id`, exact DiscoverResult).
+  const mcpDiscover = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 200,
+      method: "server/discover",
+      params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } },
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "server/discover",
+    },
+  );
+  assert(
+    mcpDiscover.status === 200 &&
+      !mcpDiscover.headers.has("Mcp-Session-Id") &&
+      mcpDiscover.json.result?.resultType === "complete" &&
+      JSON.stringify(mcpDiscover.json.result?.supportedVersions) ===
+        JSON.stringify(["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]) &&
+      typeof mcpDiscover.json.result?.capabilities?.tools === "object" &&
+      mcpDiscover.json.result?._meta?.["io.modelcontextprotocol/serverInfo"]?.name === "lebop" &&
+      typeof mcpDiscover.json.result?._meta?.["io.modelcontextprotocol/serverInfo"]?.version ===
+        "string" &&
+      typeof mcpDiscover.json.result?.instructions === "string" &&
+      mcpDiscover.json.result.instructions.length > 0 &&
+      mcpDiscover.json.result?.ttlMs === 3_600_000 &&
+      mcpDiscover.json.result?.cacheScope === "private",
+    `2026-07-28 server/discover mismatch: status=${mcpDiscover.status} session=${mcpDiscover.headers.get("Mcp-Session-Id")} body=${JSON.stringify(mcpDiscover.json)}`,
+  );
+
+  // D0d. Modern `2026-07-28` stateless `tools/list` (no initialize, NO `Mcp-Session-Id`).
+  const mcpModernList = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 201,
+      method: "tools/list",
+      params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } },
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/list",
+    },
+  );
+  assert(
+    mcpModernList.status === 200 &&
+      !mcpModernList.headers.has("Mcp-Session-Id") &&
+      mcpModernList.json.result?.resultType === "complete" &&
+      mcpModernList.json.result?.ttlMs === 3_600_000 &&
+      mcpModernList.json.result?.cacheScope === "private" &&
+      Array.isArray(mcpModernList.json.result?.tools) &&
+      mcpModernList.json.result.tools.length === 17,
+    `2026-07-28 tools/list mismatch: status=${mcpModernList.status} body=${JSON.stringify(mcpModernList.json)}`,
+  );
+
+  // D0e. Modern `2026-07-28` stateless `tools/call` (plain `Mcp-Name` AND Base64 sentinel `=?base64?Z2V0X2lzc3Vl?=`).
+  const mcpModernCall = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 202,
+      method: "tools/call",
+      params: {
+        name: "get_issue",
+        arguments: { identifier: "LEB-9999" },
+        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+      },
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "get_issue",
+    },
+  );
+  assert(
+    mcpModernCall.status === 200 &&
+      !mcpModernCall.headers.has("Mcp-Session-Id") &&
+      mcpModernCall.json.result?.resultType === "complete" &&
+      JSON.parse(mcpModernCall.json.result?.content?.[0]?.text ?? "{}").source ===
+        "do_sqlite_mirror",
+    `2026-07-28 tools/call mismatch: status=${mcpModernCall.status} body=${JSON.stringify(mcpModernCall.json)}`,
+  );
+
+  const mcpModernCallB64 = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 203,
+      method: "tools/call",
+      params: {
+        name: "get_issue",
+        arguments: { identifier: "LEB-9999" },
+        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+      },
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "=?base64?Z2V0X2lzc3Vl?=",
+    },
+  );
+  assert(
+    mcpModernCallB64.status === 200 &&
+      !mcpModernCallB64.headers.has("Mcp-Session-Id") &&
+      mcpModernCallB64.json.result?.resultType === "complete" &&
+      JSON.parse(mcpModernCallB64.json.result?.content?.[0]?.text ?? "{}").source ===
+        "do_sqlite_mirror",
+    `2026-07-28 base64 Mcp-Name tools/call mismatch: status=${mcpModernCallB64.status} body=${JSON.stringify(mcpModernCallB64.json)}`,
+  );
+
+  // D0f. Unsupported protocol version -> HTTP 400 + JSON-RPC -32022 with `data.requested` & `data.supported`.
+  const mcpUnsupported = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 204,
+      method: "server/discover",
+      params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2099-01-01" } },
+    },
+    {
+      "MCP-Protocol-Version": "2099-01-01",
+      "Mcp-Method": "server/discover",
+    },
+  );
+  assert(
+    mcpUnsupported.status === 400 &&
+      !mcpUnsupported.headers.has("Mcp-Session-Id") &&
+      mcpUnsupported.json.error?.code === -32022 &&
+      mcpUnsupported.json.error?.data?.requested === "2099-01-01" &&
+      Array.isArray(mcpUnsupported.json.error?.data?.supported) &&
+      mcpUnsupported.json.error.data.supported.includes("2026-07-28"),
+    `expected 400 -32022 on unsupported version, got ${mcpUnsupported.status} ${JSON.stringify(mcpUnsupported.json)}`,
+  );
+
+  // D0g. SEP-2243 `HeaderMismatch` rejections -> HTTP 400 + JSON-RPC -32020.
+  const mcpMissingMethod = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 205,
+      method: "tools/list",
+      params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } },
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+    },
+  );
+  assert(
+    mcpMissingMethod.status === 400 && mcpMissingMethod.json.error?.code === -32020,
+    `expected 400 -32020 on missing Mcp-Method, got ${mcpMissingMethod.status} ${JSON.stringify(mcpMissingMethod.json)}`,
+  );
+
+  const mcpMethodMismatch = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 206,
+      method: "tools/call",
+      params: { name: "get_issue", arguments: { identifier: "LEB-9999" } },
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/list",
+      "Mcp-Name": "get_issue",
+    },
+  );
+  assert(
+    mcpMethodMismatch.status === 400 && mcpMethodMismatch.json.error?.code === -32020,
+    `expected 400 -32020 on mismatched Mcp-Method, got ${mcpMethodMismatch.status} ${JSON.stringify(mcpMethodMismatch.json)}`,
+  );
+
+  const mcpNameMismatch = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 207,
+      method: "tools/call",
+      params: { name: "get_issue", arguments: { identifier: "LEB-9999" } },
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "wrong_tool",
+    },
+  );
+  assert(
+    mcpNameMismatch.status === 400 && mcpNameMismatch.json.error?.code === -32020,
+    `expected 400 -32020 on mismatched Mcp-Name, got ${mcpNameMismatch.status} ${JSON.stringify(mcpNameMismatch.json)}`,
+  );
+
+  const mcpProtoMetaMismatch = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 208,
+      method: "server/discover",
+      params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2025-11-25" } },
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "server/discover",
+    },
+  );
+  assert(
+    mcpProtoMetaMismatch.status === 400 && mcpProtoMetaMismatch.json.error?.code === -32020,
+    `expected 400 -32020 on MCP-Protocol-Version vs _meta mismatch, got ${mcpProtoMetaMismatch.status} ${JSON.stringify(mcpProtoMetaMismatch.json)}`,
+  );
+
+  // D0h. Unknown RPC method & `initialize` under MCP 2026-07-28 -> HTTP 404 + JSON-RPC -32601.
+  const mcpModernInit = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 209,
+      method: "initialize",
+      params: { protocolVersion: "2026-07-28" },
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "initialize",
+    },
+  );
+  assert(
+    mcpModernInit.status === 404 &&
+      !mcpModernInit.headers.has("Mcp-Session-Id") &&
+      mcpModernInit.json.error?.code === -32601,
+    `expected 404 -32601 on initialize under 2026-07-28, got ${mcpModernInit.status} ${JSON.stringify(mcpModernInit.json)}`,
+  );
+
+  const mcpModernUnknown = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 210,
+      method: "prompts/list",
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "prompts/list",
+    },
+  );
+  assert(
+    mcpModernUnknown.status === 404 &&
+      !mcpModernUnknown.headers.has("Mcp-Session-Id") &&
+      mcpModernUnknown.json.error?.code === -32601,
+    `expected 404 -32601 on unknown method under 2026-07-28, got ${mcpModernUnknown.status} ${JSON.stringify(mcpModernUnknown.json)}`,
+  );
+
+  // D0i. JSON-RPC batch array under MCP 2026-07-28 -> HTTP 400 + JSON-RPC -32600.
+  const mcpModernBatch = await mcpCall(
+    [{ jsonrpc: "2.0", id: 211, method: "ping" }],
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+    },
+  );
+  assert(
+    mcpModernBatch.status === 400 &&
+      !mcpModernBatch.headers.has("Mcp-Session-Id") &&
+      mcpModernBatch.json.error?.code === -32600,
+    `expected 400 -32600 on batch under 2026-07-28, got ${mcpModernBatch.status} ${JSON.stringify(mcpModernBatch.json)}`,
+  );
+
+  // D0j. Base64-encoded Mcp-Method (`tools/list`), spoofed Mcp-Name on ping -> 400 -32020, missing method -> 400 -32600.
+  const mcpB64Method = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 212,
+      method: "tools/list",
+      params: { profile: "compact" },
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "=?base64?dG9vbHMvbGlzdA==?=",
+    },
+  );
+  assert(
+    mcpB64Method.status === 200 &&
+      !mcpB64Method.headers.has("Mcp-Session-Id") &&
+      mcpB64Method.json.result?.resultType === "complete" &&
+      mcpB64Method.json.result?.tools?.length === 3,
+    `Base64 Mcp-Method failed: ${mcpB64Method.status} ${JSON.stringify(mcpB64Method.json)}`,
+  );
+
+  const mcpSpoofedName = await mcpCall(
+    { jsonrpc: "2.0", id: 213, method: "ping" },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "ping",
+      "Mcp-Name": "spoofed_tool",
+    },
+  );
+  assert(
+    mcpSpoofedName.status === 400 && mcpSpoofedName.json.error?.code === -32020,
+    `expected 400 -32020 on unexpected Mcp-Name for ping, got ${mcpSpoofedName.status} ${JSON.stringify(mcpSpoofedName.json)}`,
+  );
+
+  const mcpMissingBodyMethod = await mcpCall({ jsonrpc: "2.0" });
+  assert(
+    mcpMissingBodyMethod.status === 400 &&
+      mcpMissingBodyMethod.json.error?.code === -32600 &&
+      !mcpMissingBodyMethod.headers.has("Mcp-Session-Id"),
+    `expected 400 -32600 (no minted Mcp-Session-Id) on missing method, got ${mcpMissingBodyMethod.status} ${JSON.stringify(mcpMissingBodyMethod.json)}`,
+  );
+
+  // D0k. Modern 2026-07-28 notifications missing Mcp-Method or MCP-Protocol-Version -> 400 -32020;
+  //      empty MCP-Protocol-Version header -> 400 -32022; non-canonical Base64 Mcp-Name -> 400 -32020.
+  const mcpNotifNoMethod = await mcpCall(
+    { jsonrpc: "2.0", method: "notifications/initialized" },
+    { "MCP-Protocol-Version": "2026-07-28" },
+  );
+  assert(
+    mcpNotifNoMethod.status === 400 && mcpNotifNoMethod.json.error?.code === -32020,
+    `expected 400 -32020 on modern notification missing Mcp-Method, got ${mcpNotifNoMethod.status} ${JSON.stringify(mcpNotifNoMethod.json)}`,
+  );
+
+  const mcpNotifNoProto = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      method: "notifications/initialized",
+      params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } },
+    },
+    { "Mcp-Method": "notifications/initialized" },
+  );
+  assert(
+    mcpNotifNoProto.status === 400 && mcpNotifNoProto.json.error?.code === -32020,
+    `expected 400 -32020 on modern notification missing MCP-Protocol-Version, got ${mcpNotifNoProto.status} ${JSON.stringify(mcpNotifNoProto.json)}`,
+  );
+
+  const mcpEmptyProto = await mcpCall(
+    { jsonrpc: "2.0", id: 214, method: "ping" },
+    { "MCP-Protocol-Version": "" },
+  );
+  assert(
+    mcpEmptyProto.status === 400 && mcpEmptyProto.json.error?.code === -32022,
+    `expected 400 -32022 on empty MCP-Protocol-Version header, got ${mcpEmptyProto.status} ${JSON.stringify(mcpEmptyProto.json)}`,
+  );
+
+  const mcpBadB64Pad = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 215,
+      method: "tools/call",
+      params: { name: "café", arguments: {} },
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "=?base64?Y2Fmw6l=?=",
+    },
+  );
+  assert(
+    mcpBadB64Pad.status === 400 && mcpBadB64Pad.json.error?.code === -32020,
+    `expected 400 -32020 on non-canonical base64 pad bits, got ${mcpBadB64Pad.status} ${JSON.stringify(mcpBadB64Pad.json)}`,
+  );
+
+  const mcpEmptyB64 = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 216,
+      method: "tools/call",
+      params: { name: "get_issue", arguments: {} },
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "=?base64??=",
+    },
+  );
+  assert(
+    mcpEmptyB64.status === 400 && mcpEmptyB64.json.error?.code === -32020,
+    `expected 400 -32020 on empty base64 sentinel, got ${mcpEmptyB64.status} ${JSON.stringify(mcpEmptyB64.json)}`,
+  );
+
+  // D0l. Legacy batch hardening (Mcp-Method/Mcp-Name -> 400 -32020; [1, null] -> two -32600;
+  //      missing/non-string method -> -32600; server/discover in batch -> 400 -32600)
+  const batchMethodHdr = await mcpCall(
+    [{ jsonrpc: "2.0", id: 220, method: "ping" }],
+    { "Mcp-Method": "ping" },
+  );
+  assert(
+    batchMethodHdr.status === 400 && batchMethodHdr.json.error?.code === -32020,
+    `expected 400 -32020 on batch with Mcp-Method, got ${batchMethodHdr.status} ${JSON.stringify(batchMethodHdr.json)}`,
+  );
+
+  const batchNonObj = await mcpCall([1, null]);
+  assert(
+    batchNonObj.status === 200 &&
+      Array.isArray(batchNonObj.json) &&
+      batchNonObj.json.length === 2 &&
+      batchNonObj.json[0].error?.code === -32600 &&
+      batchNonObj.json[1].error?.code === -32600,
+    `expected two -32600 errors for [1, null] batch, got ${batchNonObj.status} ${JSON.stringify(batchNonObj.json)}`,
+  );
+
+  const batchBadMethods = await mcpCall([
+    { jsonrpc: "2.0" },
+    { jsonrpc: "2.0", id: 221, method: 123 },
+  ]);
+  assert(
+    batchBadMethods.status === 200 &&
+      Array.isArray(batchBadMethods.json) &&
+      batchBadMethods.json.length === 2 &&
+      batchBadMethods.json[0].error?.code === -32600 &&
+      batchBadMethods.json[1].error?.code === -32600,
+    `expected two -32600 errors for missing/non-string methods in batch, got ${batchBadMethods.status} ${JSON.stringify(batchBadMethods.json)}`,
+  );
+
+  const batchDiscover = await mcpCall([{ jsonrpc: "2.0", id: 222, method: "server/discover" }]);
+  assert(
+    batchDiscover.status === 400 &&
+      !batchDiscover.headers.has("Mcp-Session-Id") &&
+      batchDiscover.json.error?.code === -32600,
+    `expected 400 -32600 on server/discover in batch, got ${batchDiscover.status} ${JSON.stringify(batchDiscover.json)}`,
+  );
+
+  // D0m. Strict tools/call validation & 2026-07-28 isError + resultType: "complete" (unknown tool, bad params/args, read_only)
+  const tcBadArgs = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 230,
+      method: "tools/call",
+      params: { name: "get_issue", arguments: "not-an-object" },
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "get_issue",
+    },
+  );
+  assert(
+    tcBadArgs.status === 200 &&
+      !tcBadArgs.headers.has("Mcp-Session-Id") &&
+      tcBadArgs.json.result?.resultType === "complete" &&
+      tcBadArgs.json.result?.isError === true &&
+      JSON.parse(tcBadArgs.json.result?.content?.[0]?.text ?? "{}").error?.code ===
+        "invalid_arguments",
+    `expected invalid_arguments on string tools/call arguments, got ${JSON.stringify(tcBadArgs.json)}`,
+  );
+
+  const tcMissingParams = await mcpCall(
+    { jsonrpc: "2.0", id: 231, method: "tools/call" },
+    { "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call" },
+  );
+  assert(
+    tcMissingParams.status === 200 &&
+      !tcMissingParams.headers.has("Mcp-Session-Id") &&
+      tcMissingParams.json.result?.resultType === "complete" &&
+      tcMissingParams.json.result?.isError === true &&
+      JSON.parse(tcMissingParams.json.result?.content?.[0]?.text ?? "{}").error?.code === "not_found",
+    `expected not_found on missing tools/call params, got ${JSON.stringify(tcMissingParams.json)}`,
+  );
+
+  const tcUnknownModern = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 232,
+      method: "tools/call",
+      params: { name: "unknown_tool_xyz", arguments: {} },
+    },
+    {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "unknown_tool_xyz",
+    },
+  );
+  assert(
+    tcUnknownModern.status === 200 &&
+      !tcUnknownModern.headers.has("Mcp-Session-Id") &&
+      tcUnknownModern.json.result?.resultType === "complete" &&
+      tcUnknownModern.json.result?.isError === true,
+    `expected 2026-07-28 unknown tool isError + resultType:complete, got ${JSON.stringify(tcUnknownModern.json)}`,
+  );
+
+  // D0n. HTTP semantics on /mcp: GET/PUT -> 405 (Allow includes OPTIONS), DELETE (legacy 204 vs 2026-07-28 405),
+  //      Content-Type: text/plain -> 415, Mcp-Session-Id echo + empty-header regeneration.
+  const getMcpRes = await fetch(`${baseUrl}/mcp`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${localRemoteToken}` },
+  });
+  assert(
+    getMcpRes.status === 405 && (getMcpRes.headers.get("Allow") ?? "").includes("OPTIONS"),
+    `GET /mcp expected 405 with OPTIONS in Allow, got ${getMcpRes.status} Allow=${getMcpRes.headers.get("Allow")}`,
+  );
+
+  const putMcpRes = await fetch(`${baseUrl}/mcp`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${localRemoteToken}` },
+  });
+  assert(
+    putMcpRes.status === 405 && (putMcpRes.headers.get("Allow") ?? "").includes("OPTIONS"),
+    `PUT /mcp expected 405 with OPTIONS in Allow, got ${putMcpRes.status} Allow=${putMcpRes.headers.get("Allow")}`,
+  );
+
+  const delLegacyRes = await fetch(`${baseUrl}/mcp`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${localRemoteToken}` },
+  });
+  assert(delLegacyRes.status === 204, `legacy DELETE /mcp expected 204, got ${delLegacyRes.status}`);
+
+  const delModernRes = await fetch(`${baseUrl}/mcp`, {
+    method: "DELETE",
+    headers: {
+      Authorization: `Bearer ${localRemoteToken}`,
+      "MCP-Protocol-Version": "2026-07-28",
+    },
+  });
+  assert(
+    delModernRes.status === 405 && delModernRes.headers.get("Allow") === "POST, OPTIONS",
+    `2026-07-28 DELETE /mcp expected 405 Allow: POST, OPTIONS, got ${delModernRes.status} Allow=${delModernRes.headers.get("Allow")}`,
+  );
+
+  const badCtRes = await fetch(`${baseUrl}/mcp`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${localRemoteToken}`,
+      "Content-Type": "text/plain",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 240, method: "ping" }),
+  });
+  assert(badCtRes.status === 415, `POST /mcp text/plain expected 415, got ${badCtRes.status}`);
+
+  const sidEchoRes = await mcpCall(
+    { jsonrpc: "2.0", id: 241, method: "ping" },
+    { "Mcp-Session-Id": "workerd-sess-echo-1" },
+  );
+  assert(
+    sidEchoRes.status === 200 &&
+      sidEchoRes.headers.get("Mcp-Session-Id") === "workerd-sess-echo-1" &&
+      sidEchoRes.headers.get("Access-Control-Expose-Headers") === "Mcp-Session-Id",
+    `legacy Mcp-Session-Id echo failed: sid=${sidEchoRes.headers.get("Mcp-Session-Id")} expose=${sidEchoRes.headers.get("Access-Control-Expose-Headers")}`,
+  );
+
+  const sidEmptyRes = await mcpCall(
+    { jsonrpc: "2.0", id: 242, method: "ping" },
+    { "Mcp-Session-Id": "" },
+  );
+  assert(
+    sidEmptyRes.status === 200 &&
+      Boolean(sidEmptyRes.headers.get("Mcp-Session-Id")) &&
+      sidEmptyRes.headers.get("Access-Control-Expose-Headers") === "Mcp-Session-Id",
+    `empty Mcp-Session-Id must regenerate valid UUID: sid=${sidEmptyRes.headers.get("Mcp-Session-Id")}`,
+  );
+
+  // Legacy 2024-11-05 handshake still works cleanly.
   const mcpInit = await mcpCall({
     jsonrpc: "2.0",
     id: 1,
@@ -517,7 +1106,8 @@ try {
   });
   assert(mcpInit.status === 200, "MCP init failed");
   assert(
-    mcpInit.json.result.serverInfo.name === "lebop" &&
+    mcpInit.json.result.protocolVersion === "2024-11-05" &&
+      mcpInit.json.result.serverInfo.name === "lebop" &&
       typeof mcpInit.json.result.serverInfo.version === "string" &&
       mcpInit.json.result.serverInfo.version.length > 0,
     `MCP serverInfo mismatch: ${JSON.stringify(mcpInit.json)}`,
@@ -624,7 +1214,7 @@ try {
     `parallel read-only batch failed: ${JSON.stringify(batchRpc.json)}`,
   );
 
-  // E. Enforce X-Lebop-Mode: read_only header on Streamable HTTP MCP
+  // E. Enforce X-Lebop-Mode: read_only header on Streamable HTTP MCP (legacy AND 2026-07-28)
   const mcpRo = await mcpCall(
     {
       jsonrpc: "2.0",
@@ -638,6 +1228,30 @@ try {
   assert(
     mcpRo.json.result.isError === true && mcpRoPayload.error.code === "permission_error",
     "read_only MCP guard failed",
+  );
+
+  const mcpRoModern = await mcpCall(
+    {
+      jsonrpc: "2.0",
+      id: 233,
+      method: "tools/call",
+      params: { name: "update_issue", arguments: { identifier: "LEB-1", title: "blocked" } },
+    },
+    {
+      "X-Lebop-Mode": "read_only",
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "update_issue",
+    },
+  );
+  const mcpRoModernPayload = JSON.parse(mcpRoModern.json.result.content[0].text);
+  assert(
+    mcpRoModern.status === 200 &&
+      !mcpRoModern.headers.has("Mcp-Session-Id") &&
+      mcpRoModern.json.result?.resultType === "complete" &&
+      mcpRoModern.json.result?.isError === true &&
+      mcpRoModernPayload.error?.code === "permission_error",
+    `2026-07-28 read_only MCP guard failed: ${JSON.stringify(mcpRoModern.json)}`,
   );
 
   // F. FULL LOOP: Native Zig CLI `--remote` -> Cloudflare workerd LebopWorkspaceDO -> lebop.wasm -> live Linear + DO SQLite mirror!
@@ -722,6 +1336,53 @@ try {
       compactProxyLines[1].result?.tools?.length === 3 &&
       JSON.parse(compactProxyLines[2].result?.content?.[0]?.text ?? "{}").source === "do_sqlite_mirror",
     `compact remote stdio MCP proxy mismatch: ${compactRemoteMcp.stdout}`,
+  );
+
+  // F3. Native stdio MCP `--remote` proxy forwarding a `2026-07-28` `server/discover` + `tools/call` sequence
+  //     (verifies `mcp_stdio.zig` mirrors `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` automatically to workerd!).
+  const modernRemoteMcp = spawnSync(
+    binPath,
+    ["mcp", "--remote", `${baseUrl}/mcp`, "--remote-token", localRemoteToken],
+    {
+      input: [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "server/discover",
+          params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "get_issue",
+            arguments: { identifier: "LEB-9999" },
+            _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+          },
+        }),
+      ].join("\n") + "\n",
+      encoding: "utf8",
+      timeout: 20_000,
+    },
+  );
+  assert(
+    modernRemoteMcp.status === 0,
+    `native 2026-07-28 remote stdio MCP proxy failed: ${modernRemoteMcp.stdout} ${modernRemoteMcp.stderr}`,
+  );
+  const modernProxyLines = modernRemoteMcp.stdout
+    .trim()
+    .split("\n")
+    .filter((l) => l.trim().length > 0)
+    .map((l) => JSON.parse(l));
+  assert(
+    modernProxyLines.length === 2 &&
+      modernProxyLines[0].result?.resultType === "complete" &&
+      modernProxyLines[0].result?.supportedVersions?.includes("2026-07-28") &&
+      modernProxyLines[0].result?._meta?.["io.modelcontextprotocol/serverInfo"]?.name === "lebop" &&
+      modernProxyLines[1].result?.resultType === "complete" &&
+      JSON.parse(modernProxyLines[1].result?.content?.[0]?.text ?? "{}").source === "do_sqlite_mirror",
+    `2026-07-28 remote stdio MCP proxy mismatch: ${modernRemoteMcp.stdout}`,
   );
 
   // G. TigerStyle HTTP boundary hardening (malformed JSON -> 400, oversized MCP batch -> -32600,
@@ -841,6 +1502,7 @@ try {
         metadata_cache_and_webhook_invalidation_verified: true,
         manifest_alias_resolution_verified: true,
         parallel_readonly_batch_verified: true,
+        dual_era_mcp_2026_and_sep_2243_verified: true,
         boundary_hardening_verified: true,
         lease_ttl_clamping_verified: true,
         workerd_live_mcp_teams: teamsPayload1.teams.length,

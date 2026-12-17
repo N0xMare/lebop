@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/N0xMare/lebop/main/scripts/install.sh | bash
 #
 # Env overrides:
-#   LEBOP_VERSION=v0.2.0          # pin a specific tag (default: latest)
+#   LEBOP_VERSION=v0.2.2          # pin a specific tag (default: latest)
 #   LEBOP_INSTALL_DIR=/usr/local/bin  # install location (default: $HOME/.local/bin if writable, else /usr/local/bin)
 #   LEBOP_REPO=N0xMare/lebop      # source repo (default)
 
@@ -46,7 +46,7 @@ asset="lebop-${os}-${arch}"
 if [ "$VERSION" = "latest" ]; then
   info "resolving latest release of $REPO"
   # GitHub redirects /releases/latest to the tagged URL; capture the tag.
-  if ! redirect="$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  if ! redirect="$(curl -fsSLI --proto '=https' -o /dev/null -w '%{url_effective}' \
     "https://github.com/${REPO}/releases/latest")"; then
     die "could not resolve latest release tag for $REPO"
   fi
@@ -161,4 +161,4 @@ case ":$PATH:" in
 esac
 
 printf "\n%s lebop %s installed. Run %s to authenticate.\n" \
-  "$(green '✓')" "$(bold "$VERSION")" "$(bold 'lebop auth login')"
+  "$(green '✓')" "$(bold "$VERSION")" "$(bold 'lebop auth login --token-env LINEAR_API_KEY')"

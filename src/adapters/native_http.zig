@@ -11,6 +11,69 @@ pub const SessionOutcome = struct {
     payload_json: []u8,
 };
 
+pub const RemoteMcpMeta = struct {
+    protocol_version: ?[]const u8 = null,
+    method: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+};
+
+pub const EncodedHeaderValue = struct {
+    value: []const u8,
+    owned: bool,
+
+    pub fn deinit(self: EncodedHeaderValue, gpa: std.mem.Allocator) void {
+        if (self.owned) gpa.free(self.value);
+    }
+};
+
+const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encodeBase64(dst: []u8, src: []const u8) void {
+    var si: usize = 0;
+    var di: usize = 0;
+    while (si < src.len) : (si += 3) {
+        const b0: u24 = src[si];
+        const has1 = si + 1 < src.len;
+        const has2 = si + 2 < src.len;
+        const b1: u24 = if (has1) src[si + 1] else 0;
+        const b2: u24 = if (has2) src[si + 2] else 0;
+        const triple: u24 = (b0 << 16) | (b1 << 8) | b2;
+        dst[di] = B64_ALPHABET[(triple >> 18) & 0x3f];
+        dst[di + 1] = B64_ALPHABET[(triple >> 12) & 0x3f];
+        dst[di + 2] = if (has1) B64_ALPHABET[(triple >> 6) & 0x3f] else '=';
+        dst[di + 3] = if (has2) B64_ALPHABET[triple & 0x3f] else '=';
+        di += 4;
+    }
+    std.debug.assert(di == dst.len);
+}
+
+/// SEP-2243 `=?base64?...?=` sentinel encoding for MCP HTTP header values (`Mcp-Method`, `Mcp-Name`).
+/// Borrows `raw` zero-copy when empty or containing only printable ASCII (`0x20..0x7E`) without
+/// leading/trailing whitespace and without colliding with the `=?base64?...?=` sentinel.
+pub fn encodeMcpHeaderValue(gpa: std.mem.Allocator, raw: []const u8) !EncodedHeaderValue {
+    if (raw.len == 0) return .{ .value = raw, .owned = false };
+    const needs_encode = blk: {
+        if (raw[0] == ' ' or raw[raw.len - 1] == ' ') break :blk true;
+        if (std.mem.startsWith(u8, raw, "=?base64?") and std.mem.endsWith(u8, raw, "?=")) break :blk true;
+        for (raw) |b| {
+            if (b < 0x20 or b > 0x7e) break :blk true;
+        }
+        break :blk false;
+    };
+    if (!needs_encode) return .{ .value = raw, .owned = false };
+
+    const prefix = "=?base64?";
+    const suffix = "?=";
+    const groups = (raw.len / 3) + @intFromBool((raw.len % 3) != 0);
+    const enc_len = std.math.mul(usize, groups, 4) catch return error.OutOfMemory;
+    const total = std.math.add(usize, prefix.len + suffix.len, enc_len) catch return error.OutOfMemory;
+    const buf = try gpa.alloc(u8, total);
+    @memcpy(buf[0..prefix.len], prefix);
+    encodeBase64(buf[prefix.len .. prefix.len + enc_len], raw);
+    @memcpy(buf[prefix.len + enc_len ..], suffix);
+    return .{ .value = buf, .owned = true };
+}
+
 /// Persistent native HTTP/TLS driver backed by Zig's `std.http.Client` (keep-alive pool + pure-Zig TLS 1.3).
 /// Reuse one instance across a long-lived `lebop mcp` session or embedded `Client` to keep TCP+TLS
 /// connections warm and enforce cross-session rate-limit governance.
@@ -157,7 +220,7 @@ pub const NativeDriver = struct {
     }
 
     /// Execute one remote RPC HTTP call (used by CLI `--remote <url>` mode pointing at `LebopWorkspaceDO`).
-    pub fn postRemoteRpc(
+    pub noinline fn postRemoteRpc(
         self: *NativeDriver,
         remote_url: []const u8,
         bearer_token: ?[]const u8,
@@ -175,12 +238,9 @@ pub const NativeDriver = struct {
         try appendAuthWorkspaceHeaders(self.gpa, &hdrs, &hlen, bearer_token, workspace, self.cf_access_client_id, self.cf_access_client_secret, &auth_alloc);
 
         const resp = self.performOneHttp(self.gpa, .POST, remote_url, hdrs[0..hlen], body_json) catch |err| {
-            const msg = try std.fmt.allocPrint(
-                self.gpa,
-                "{{\"schema_version\":2,\"ok\":false,\"error\":{{\"code\":\"network_error\",\"message\":\"remote DO request failed: {s}\"}}}}",
-                .{@errorName(err)},
-            );
-            return .{ .is_error = true, .payload_json = msg };
+            const msg = try core.json_util.concatSlices(self.gpa, &.{ "remote DO request failed: ", @errorName(err) });
+            defer self.gpa.free(msg);
+            return .{ .is_error = true, .payload_json = try core.json_util.errJson(self.gpa, .network_error, msg, null) };
         };
         defer resp.deinit(self.gpa);
 
@@ -192,8 +252,9 @@ pub const NativeDriver = struct {
     }
 
     /// Forward one raw MCP JSON-RPC frame to a remote Streamable HTTP MCP endpoint (`LebopWorkspaceDO /mcp`).
-    /// Returns `null` when the remote returns 202/204 with empty body (JSON-RPC notification).
-    pub fn postRemoteMcp(
+    /// Returns `null` for notifications (`req_id_raw == null`) or 202/204 responses; otherwise guarantees
+    /// a single-line JSON-RPC 2.0 response frame (unwrapping SSE or synthesizing `-32603` on non-JSON-RPC errors).
+    pub noinline fn postRemoteMcp(
         self: *NativeDriver,
         mcp_url: []const u8,
         bearer_token: ?[]const u8,
@@ -201,12 +262,14 @@ pub const NativeDriver = struct {
         read_only: bool,
         workspace: ?[]const u8,
         jsonrpc_line: []const u8,
+        req_id_raw: ?[]const u8,
+        mcp_meta: RemoteMcpMeta,
     ) !?[]u8 {
-        var hdrs: [8]std.http.Header = undefined;
+        var hdrs: [12]std.http.Header = undefined;
         var hlen: usize = 0;
         hdrs[hlen] = .{ .name = "Content-Type", .value = "application/json" };
         hlen += 1;
-        hdrs[hlen] = .{ .name = "Accept", .value = "application/json" };
+        hdrs[hlen] = .{ .name = "Accept", .value = "application/json, text/event-stream" };
         hlen += 1;
         hdrs[hlen] = .{ .name = "X-Lebop-Profile", .value = profile_name };
         hlen += 1;
@@ -218,18 +281,50 @@ pub const NativeDriver = struct {
         defer if (auth_alloc) |a| self.gpa.free(a);
         try appendAuthWorkspaceHeaders(self.gpa, &hdrs, &hlen, bearer_token, workspace, self.cf_access_client_id, self.cf_access_client_secret, &auth_alloc);
 
+        var enc_method: EncodedHeaderValue = .{ .value = "", .owned = false };
+        defer enc_method.deinit(self.gpa);
+        var enc_name: EncodedHeaderValue = .{ .value = "", .owned = false };
+        defer enc_name.deinit(self.gpa);
+
+        if (mcp_meta.protocol_version) |pv| {
+            if (pv.len > 0 and isVisibleAscii(pv)) {
+                std.debug.assert(hlen < hdrs.len);
+                hdrs[hlen] = .{ .name = "MCP-Protocol-Version", .value = pv };
+                hlen += 1;
+            }
+        }
+        if (mcp_meta.method) |m| {
+            enc_method = try encodeMcpHeaderValue(self.gpa, m);
+            std.debug.assert(hlen < hdrs.len);
+            hdrs[hlen] = .{ .name = "Mcp-Method", .value = enc_method.value };
+            hlen += 1;
+        }
+        if (mcp_meta.name) |n| {
+            if (n.len > 0) {
+                enc_name = try encodeMcpHeaderValue(self.gpa, n);
+                std.debug.assert(hlen < hdrs.len);
+                hdrs[hlen] = .{ .name = "Mcp-Name", .value = enc_name.value };
+                hlen += 1;
+            }
+        }
+        std.debug.assert(hlen <= hdrs.len);
+
         const resp = self.performOneHttp(self.gpa, .POST, mcp_url, hdrs[0..hlen], jsonrpc_line) catch |err| {
-            return try std.fmt.allocPrint(
-                self.gpa,
-                "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32603,\"message\":\"remote MCP request failed: {s}\"}}}}",
-                .{@errorName(err)},
-            );
+            const id_raw = req_id_raw orelse return null;
+            const msg = try core.json_util.concatSlices(self.gpa, &.{ "remote MCP request failed: ", @errorName(err) });
+            defer self.gpa.free(msg);
+            return try core.mcp_proto.formatJsonRpcError(self.gpa, id_raw, -32603, msg);
         };
         defer resp.deinit(self.gpa);
 
-        const trimmed = std.mem.trim(u8, resp.body, " \t\r\n");
-        if (resp.status == 202 or resp.status == 204 or trimmed.len == 0) return null;
-        return try self.gpa.dupe(u8, trimmed);
+        var content_type: ?[]const u8 = null;
+        for (resp.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "content-type")) {
+                content_type = h.value;
+                break;
+            }
+        }
+        return normalizeRemoteMcpReply(self.gpa, req_id_raw, resp.status, content_type, resp.body);
     }
 
     fn executeHttpBatchTyped(
@@ -569,6 +664,152 @@ pub fn isRemoteRpcError(gpa: std.mem.Allocator, status: u16, body: []const u8) b
     return false;
 }
 
+/// Normalize a remote Streamable HTTP MCP response into a single-line JSON-RPC 2.0 stdio frame.
+/// Returns `null` for notifications (`req_id_raw == null`) or 202/204 responses.
+/// Unwraps SSE (`text/event-stream`) frames, compacts multi-line JSON-RPC responses, and synthesizes
+/// a clean single-line JSON-RPC `-32603` error echoing `req_id_raw` for non-JSON-RPC bodies
+/// (e.g. CF edge `401`/`404` `errorPayload`, CF Access HTML `403`/`502`, or empty `>=400` responses).
+pub noinline fn normalizeRemoteMcpReply(
+    gpa: std.mem.Allocator,
+    req_id_raw: ?[]const u8,
+    status: u16,
+    content_type: ?[]const u8,
+    body: []const u8,
+) !?[]u8 {
+    const id_raw = req_id_raw orelse return null;
+    if (status == 202 or status == 204) return null;
+
+    if (content_type) |ct| {
+        const ct_trimmed = std.mem.trim(u8, ct, " \t");
+        if (std.ascii.startsWithIgnoreCase(ct_trimmed, "text/event-stream")) {
+            if (try extractSseLastJsonRpc(gpa, body)) |sse_reply| {
+                return sse_reply;
+            }
+        }
+    }
+
+    if (try tryCompactJsonRpc(gpa, body)) |jsonrpc_reply| {
+        return jsonrpc_reply;
+    }
+
+    var status_buf: [24]u8 = undefined;
+    const status_str = core.json_util.fmtUintBuf(&status_buf, status);
+    var snip_buf: [160]u8 = undefined;
+    const snippet = sanitizeBodySnippet(&snip_buf, body);
+    const msg = if (snippet.len > 0)
+        try core.json_util.concatSlices(gpa, &.{ "remote MCP HTTP ", status_str, ": ", snippet })
+    else
+        try core.json_util.concatSlices(gpa, &.{ "remote MCP HTTP ", status_str, ": empty or non-JSON-RPC response" });
+    defer gpa.free(msg);
+    return try core.mcp_proto.formatJsonRpcError(gpa, id_raw, -32603, msg);
+}
+
+fn isJsonRpcPayload(val: std.json.Value) bool {
+    return switch (val) {
+        .object => |obj| obj.get("jsonrpc") != null,
+        .array => |arr| blk: {
+            if (arr.items.len == 0) break :blk false;
+            for (arr.items) |item| {
+                if (item != .object or item.object.get("jsonrpc") == null) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+fn tryCompactJsonRpc(gpa: std.mem.Allocator, candidate: []const u8) !?[]u8 {
+    const trimmed = std.mem.trim(u8, candidate, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    var parsed = core.json_util.parseValue(gpa, trimmed) catch return null;
+    defer parsed.deinit();
+    var out: ?[]u8 = null;
+    if (isJsonRpcPayload(parsed.value)) {
+        var has_nl = false;
+        for (trimmed) |c| {
+            if (c == '\r' or c == '\n') {
+                has_nl = true;
+                break;
+            }
+        }
+        out = if (!has_nl)
+            try gpa.dupe(u8, trimmed)
+        else
+            core.json_util.writeValueAlloc(gpa, parsed.value, .{}) catch null;
+    }
+    return out;
+}
+
+fn extractSseLastJsonRpc(gpa: std.mem.Allocator, body: []const u8) !?[]u8 {
+    var last_valid: ?[]u8 = null;
+    errdefer if (last_valid) |buf| gpa.free(buf);
+
+    var event_data: std.ArrayList(u8) = .empty;
+    defer event_data.deinit(gpa);
+
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (true) {
+        const raw_line = lines.next();
+        const is_eof = raw_line == null;
+        const line = if (raw_line) |l|
+            (if (l.len > 0 and l[l.len - 1] == '\r') l[0 .. l.len - 1] else l)
+        else
+            "";
+
+        if (is_eof or line.len == 0) {
+            if (event_data.items.len > 0) {
+                if (try tryCompactJsonRpc(gpa, event_data.items)) |valid| {
+                    if (last_valid) |old| gpa.free(old);
+                    last_valid = valid;
+                }
+                event_data.clearRetainingCapacity();
+            }
+            if (is_eof) break;
+            continue;
+        }
+
+        if (line[0] == ':') continue;
+        if (std.mem.startsWith(u8, line, "data:")) {
+            var payload = line["data:".len..];
+            if (payload.len > 0 and payload[0] == ' ') payload = payload[1..];
+            if (event_data.items.len > 0) try event_data.append(gpa, '\n');
+            try event_data.appendSlice(gpa, payload);
+        }
+    }
+    return last_valid;
+}
+
+fn sanitizeBodySnippet(out: *[160]u8, body: []const u8) []const u8 {
+    var len: usize = 0;
+    var prev_space = true;
+    for (body) |b| {
+        const is_ws_or_ctrl = (b <= 0x20 or b == 0x7f);
+        if (is_ws_or_ctrl) {
+            if (!prev_space and len < out.len) {
+                out[len] = ' ';
+                len += 1;
+                prev_space = true;
+            }
+        } else {
+            if (len >= out.len) break;
+            out[len] = b;
+            len += 1;
+            prev_space = false;
+        }
+    }
+    while (len > 0 and out[len - 1] == ' ') len -= 1;
+    if (len > 0 and out[len - 1] >= 0x80) {
+        var i = len;
+        while (i > 0 and (out[i - 1] & 0xc0) == 0x80) : (i -= 1) {}
+        if (i > 0) {
+            const lead = out[i - 1];
+            const seq_len: usize = if (lead < 0xc0) 1 else if (lead < 0xe0) 2 else if (lead < 0xf0) 3 else 4;
+            if ((len - (i - 1)) < seq_len) len = i - 1;
+        }
+    }
+    return out[0..len];
+}
+
 fn appendAuthWorkspaceHeaders(
     gpa: std.mem.Allocator,
     hdrs: []std.http.Header,
@@ -580,23 +821,27 @@ fn appendAuthWorkspaceHeaders(
     auth_alloc: *?[]u8,
 ) !void {
     if (bearer_token) |tok| {
-        if (tok.len > 0) {
+        if (tok.len > 0 and isVisibleAscii(tok)) {
             auth_alloc.* = try core.json_util.concatSlices(gpa, &.{ "Bearer ", tok });
+            std.debug.assert(hlen.* < hdrs.len);
             hdrs[hlen.*] = .{ .name = "Authorization", .value = auth_alloc.*.? };
             hlen.* += 1;
         }
     }
     if (workspace) |ws| {
-        if (ws.len > 0) {
+        if (ws.len > 0 and isVisibleAscii(ws)) {
+            std.debug.assert(hlen.* < hdrs.len);
             hdrs[hlen.*] = .{ .name = "X-Lebop-Workspace", .value = ws };
             hlen.* += 1;
         }
     }
     if (cf_access_client_id) |cid| {
         if (cf_access_client_secret) |csec| {
-            if (cid.len > 0 and csec.len > 0) {
+            if (cid.len > 0 and csec.len > 0 and isVisibleAscii(cid) and isVisibleAscii(csec)) {
+                std.debug.assert(hlen.* < hdrs.len);
                 hdrs[hlen.*] = .{ .name = "CF-Access-Client-Id", .value = cid };
                 hlen.* += 1;
+                std.debug.assert(hlen.* < hdrs.len);
                 hdrs[hlen.*] = .{ .name = "CF-Access-Client-Secret", .value = csec };
                 hlen.* += 1;
             }
@@ -611,6 +856,13 @@ fn parseMethod(s: []const u8) std.http.Method {
     if (std.ascii.eqlIgnoreCase(s, "PATCH")) return .PATCH;
     if (std.ascii.eqlIgnoreCase(s, "HEAD")) return .HEAD;
     return .POST;
+}
+
+pub fn isVisibleAscii(s: []const u8) bool {
+    for (s) |b| {
+        if (b < 0x21 or b > 0x7e) return false;
+    }
+    return true;
 }
 
 fn isUsefulHeader(name: []const u8) bool {
@@ -747,5 +999,239 @@ test "readBodyBounded enforces MAX_HTTP_BODY_BYTES and supports gzip/deflate wit
     {
         var r_zstd = std.Io.Reader.fixed("dummy");
         try std.testing.expectError(error.UnsupportedCompressionMethod, readBodyBounded(gpa, &r_zstd, .zstd, &.{}, 1024));
+    }
+}
+
+test "encodeMcpHeaderValue implements SEP-2243 zero-copy ASCII and compact base64 sentinel encoding" {
+    const gpa = std.testing.allocator;
+
+    // 1. Empty string & plain ASCII borrow zero-copy (no allocation, identical pointer)
+    const empty_raw = "";
+    const empty_enc = try encodeMcpHeaderValue(gpa, empty_raw);
+    defer empty_enc.deinit(gpa);
+    try std.testing.expect(!empty_enc.owned);
+    try std.testing.expectEqualStrings("", empty_enc.value);
+
+    const plain_raw = "tools/call";
+    const plain = try encodeMcpHeaderValue(gpa, plain_raw);
+    defer plain.deinit(gpa);
+    try std.testing.expect(!plain.owned);
+    try std.testing.expectEqualStrings(plain_raw, plain.value);
+    try std.testing.expectEqual(@intFromPtr(plain_raw.ptr), @intFromPtr(plain.value.ptr));
+
+    // Internal space in printable ASCII is also valid HTTP field-content (zero-copy)
+    const mid_space = try encodeMcpHeaderValue(gpa, "my tool");
+    defer mid_space.deinit(gpa);
+    try std.testing.expect(!mid_space.owned);
+    try std.testing.expectEqualStrings("my tool", mid_space.value);
+
+    // 2. Whitespace, control chars, DEL, NUL, sentinels, and non-ASCII UTF-8 MUST encode as =?base64?...?=
+    const must_encode = [_][]const u8{
+        " ",
+        "  ",
+        "   ",
+        "\t",
+        "\x7f",
+        "\x00",
+        "=?base64??=",
+        "=?base64?=",
+        "=?base64?literal?=",
+        "t\xc3\xa2che/\xf0\x9f\x9a\x80",
+        " leading",
+        "trailing ",
+        "line1\nline2",
+        "line1\r\nline2",
+    };
+    for (must_encode) |raw| {
+        const enc = try encodeMcpHeaderValue(gpa, raw);
+        defer enc.deinit(gpa);
+        try std.testing.expect(enc.owned);
+        try std.testing.expect(std.mem.startsWith(u8, enc.value, "=?base64?"));
+        try std.testing.expect(std.mem.endsWith(u8, enc.value, "?="));
+
+        // Decode base64 payload with stdlib Decoder and verify exact round-trip to original bytes.
+        const b64 = enc.value["=?base64?".len .. enc.value.len - "?=".len];
+        const dec_len = try std.base64.standard.Decoder.calcSizeForSlice(b64);
+        const dec = try gpa.alloc(u8, dec_len);
+        defer gpa.free(dec);
+        try std.base64.standard.Decoder.decode(dec, b64);
+        try std.testing.expectEqualStrings(raw, dec);
+    }
+}
+
+test "isVisibleAscii and appendAuthWorkspaceHeaders block CRLF/control header injection" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expect(isVisibleAscii(""));
+    try std.testing.expect(isVisibleAscii("acme-ws_01.prod"));
+    try std.testing.expect(isVisibleAscii("lin_api_abc123~!@#"));
+    try std.testing.expect(!isVisibleAscii("has space"));
+    try std.testing.expect(!isVisibleAscii("ws\r\nX-Evil: 1"));
+    try std.testing.expect(!isVisibleAscii("ws\nbar"));
+    try std.testing.expect(!isVisibleAscii("ws\tbar"));
+    try std.testing.expect(!isVisibleAscii("ws\x00bar"));
+    try std.testing.expect(!isVisibleAscii("ws\x7fbar"));
+    try std.testing.expect(!isVisibleAscii("caf\xc3\xa9"));
+
+    var hdrs: [6]std.http.Header = undefined;
+    var hlen: usize = 0;
+    var auth_alloc: ?[]u8 = null;
+    defer if (auth_alloc) |a| gpa.free(a);
+
+    // Malicious CRLF values are silently refused; valid headers still pass safely.
+    try appendAuthWorkspaceHeaders(
+        gpa,
+        &hdrs,
+        &hlen,
+        "bad\r\ntok",
+        "bad\nws",
+        "good-cid",
+        "bad\rcsec",
+        &auth_alloc,
+    );
+    try std.testing.expectEqual(@as(usize, 0), hlen);
+    try std.testing.expect(auth_alloc == null);
+
+    try appendAuthWorkspaceHeaders(
+        gpa,
+        &hdrs,
+        &hlen,
+        "good-tok",
+        "good-ws",
+        "good-cid",
+        "good-csec",
+        &auth_alloc,
+    );
+    try std.testing.expectEqual(@as(usize, 4), hlen);
+    try std.testing.expectEqualStrings("Bearer good-tok", hdrs[0].value);
+    try std.testing.expectEqualStrings("good-ws", hdrs[1].value);
+    try std.testing.expectEqualStrings("good-cid", hdrs[2].value);
+    try std.testing.expectEqualStrings("good-csec", hdrs[3].value);
+}
+
+test "normalizeRemoteMcpReply handles JSON-RPC, 202/204, notifications, non-JSON-RPC errors, HTML, and SSE" {
+    const gpa = std.testing.allocator;
+
+    // 1. 200 single-line JSON-RPC passes through unchanged
+    {
+        const r = (try normalizeRemoteMcpReply(gpa, "1", 200, "application/json", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n")).?;
+        defer gpa.free(r);
+        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}", r);
+    }
+
+    // 2. 200 multi-line pretty JSON-RPC is compacted to a single line
+    {
+        const pretty = "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 2,\n  \"result\": {\"resultType\": \"complete\"}\n}";
+        const r = (try normalizeRemoteMcpReply(gpa, "2", 200, "application/json", pretty)).?;
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.findAny(u8, r, "\r\n") == null);
+        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"resultType\":\"complete\"}}", r);
+    }
+
+    // 3. 202 / 204 return null
+    try std.testing.expect((try normalizeRemoteMcpReply(gpa, "3", 202, null, "")) == null);
+    try std.testing.expect((try normalizeRemoteMcpReply(gpa, "3", 204, null, "")) == null);
+
+    // 4. Notification (req_id_raw == null) NEVER emits an unsolicited reply (even on 200, 401, or 502)
+    try std.testing.expect((try normalizeRemoteMcpReply(gpa, null, 200, "application/json", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")) == null);
+    try std.testing.expect((try normalizeRemoteMcpReply(gpa, null, 401, "application/json", "{\"schema_version\":2,\"ok\":false}")) == null);
+    try std.testing.expect((try normalizeRemoteMcpReply(gpa, null, 502, "text/html", "<html>502</html>")) == null);
+
+    // 5. 400 / 404 JSON-RPC error payloads pass through unchanged
+    {
+        const e400 = "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32020,\"message\":\"missing Mcp-Method\"}}";
+        const r400 = (try normalizeRemoteMcpReply(gpa, "4", 400, "application/json", e400)).?;
+        defer gpa.free(r400);
+        try std.testing.expectEqualStrings(e400, r400);
+
+        const e404 = "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}";
+        const r404 = (try normalizeRemoteMcpReply(gpa, "5", 404, "application/json", e404)).?;
+        defer gpa.free(r404);
+        try std.testing.expectEqualStrings(e404, r404);
+    }
+
+    // 6. 401 non-JSON-RPC CF edge errorPayload synthesizes single-line JSON-RPC -32603 echoing req_id_raw
+    {
+        const cf401 = "{\"schema_version\":2,\"ok\":false,\"error\":{\"code\":\"auth_error\",\"message\":\"invalid remote bearer token\"}}";
+        const r = (try normalizeRemoteMcpReply(gpa, "41", 401, "application/json", cf401)).?;
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.findAny(u8, r, "\r\n") == null);
+        var p = try core.json_util.parseValue(gpa, r);
+        defer p.deinit();
+        try std.testing.expectEqual(@as(?i64, 41), core.json_util.getInt(p.value.object, "id"));
+        const err_obj = core.json_util.getObj(p.value.object, "error").?;
+        try std.testing.expectEqual(@as(?i64, -32603), core.json_util.getInt(err_obj, "code"));
+        const msg = core.json_util.getStr(err_obj, "message").?;
+        try std.testing.expect(std.mem.find(u8, msg, "401") != null);
+        try std.testing.expect(std.mem.find(u8, msg, "auth_error") != null);
+    }
+
+    // 7. 502 multi-line HTML synthesizes escaped single-line JSON-RPC -32603 echoing string id
+    {
+        const html502 = "<html>\r\n<head><title>502 \"Bad\" Gateway</title></head>\r\n<body>\n<h1>502 Bad Gateway</h1>\n</body>\r\n</html>";
+        const r = (try normalizeRemoteMcpReply(gpa, "\"req-502\"", 502, "text/html; charset=utf-8", html502)).?;
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.findAny(u8, r, "\r\n") == null);
+        var p = try core.json_util.parseValue(gpa, r);
+        defer p.deinit();
+        try std.testing.expectEqualStrings("req-502", core.json_util.getStr(p.value.object, "id").?);
+        const err_obj = core.json_util.getObj(p.value.object, "error").?;
+        try std.testing.expectEqual(@as(?i64, -32603), core.json_util.getInt(err_obj, "code"));
+        const msg = core.json_util.getStr(err_obj, "message").?;
+        try std.testing.expect(std.mem.find(u8, msg, "502") != null);
+        try std.testing.expect(std.mem.find(u8, msg, "Bad") != null);
+    }
+
+    // 8. Empty 500 body synthesizes -32603 echoing req_id_raw
+    {
+        const r = (try normalizeRemoteMcpReply(gpa, "500", 500, null, "")).?;
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.findAny(u8, r, "\r\n") == null);
+        var p = try core.json_util.parseValue(gpa, r);
+        defer p.deinit();
+        try std.testing.expectEqual(@as(?i64, 500), core.json_util.getInt(p.value.object, "id"));
+        const err_obj = core.json_util.getObj(p.value.object, "error").?;
+        try std.testing.expectEqual(@as(?i64, -32603), core.json_util.getInt(err_obj, "code"));
+        try std.testing.expect(std.mem.find(u8, core.json_util.getStr(err_obj, "message").?, "500") != null);
+    }
+
+    // 9. SSE text/event-stream single event
+    {
+        const sse_single = ": keepalive\nevent: message\nid: 1\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"complete\"}}\n\n";
+        const r = (try normalizeRemoteMcpReply(gpa, "7", 200, "text/event-stream", sse_single)).?;
+        defer gpa.free(r);
+        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"complete\"}}", r);
+    }
+
+    // 10. SSE text/event-stream multi-event (progress + multi-line data final response + trailing comment/non-JSON)
+    {
+        const sse_multi =
+            ": comment\r\n" ++
+            "event: message\r\n" ++
+            "id: 1\r\n" ++
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":50}}\r\n" ++
+            "\r\n" ++
+            "event: message\r\n" ++
+            "id: 2\r\n" ++
+            "data: {\"jsonrpc\":\"2.0\",\r\n" ++
+            "data: \"id\":8,\"result\":{\"ok\":true}}\r\n" ++
+            "\r\n" ++
+            ": done\r\n" ++
+            "data: [DONE]\r\n\r\n";
+        const r = (try normalizeRemoteMcpReply(gpa, "8", 200, "TEXT/EVENT-STREAM; charset=utf-8", sse_multi)).?;
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.findAny(u8, r, "\r\n") == null);
+        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"ok\":true}}", r);
+    }
+
+    // 11. SSE stream with no valid JSON-RPC event synthesizes -32603
+    {
+        const sse_bad = ": ping\ndata: not-json\n\n";
+        const r = (try normalizeRemoteMcpReply(gpa, "9", 200, "text/event-stream", sse_bad)).?;
+        defer gpa.free(r);
+        var p = try core.json_util.parseValue(gpa, r);
+        defer p.deinit();
+        try std.testing.expectEqual(@as(?i64, 9), core.json_util.getInt(p.value.object, "id"));
+        try std.testing.expectEqual(@as(?i64, -32603), core.json_util.getInt(core.json_util.getObj(p.value.object, "error").?, "code"));
     }
 }

@@ -482,7 +482,10 @@ Bun.plugin({
   },
 });
 
-const { createLebopRuntime } = await import("../src/durable_object.ts");
+const { createLebopRuntime, decodeMcpHeaderValue, LebopWorkspaceDO } = await import(
+  "../src/durable_object.ts"
+);
+const workerEntry = (await import("../src/index.ts")).default;
 
 const rtDb = new Database(":memory:");
 const rtSql = createBunSqlAdapter(rtDb);
@@ -843,6 +846,877 @@ try {
       hugeMaxRes.payload?.error?.code === "invalid_arguments",
     `wasm32 max_bytes > 2^32 should return invalid_arguments without trapping: ${JSON.stringify(hugeMaxRes.payload)}`,
   );
+
+  // Dual-Era MCP `2026-07-28` + `2025-11-25` + SEP-2243 runtime conformance tests
+  assert(decodeMcpHeaderValue("get_issue").value === "get_issue", "plain ASCII header decode failed");
+  assert(
+    decodeMcpHeaderValue("").ok && decodeMcpHeaderValue("").value === "",
+    "empty plain header must decode to empty string",
+  );
+  assert(
+    decodeMcpHeaderValue("=?base64?Z2V0X2lzc3Vl?=").value === "get_issue",
+    "base64 sentinel ASCII decode failed",
+  );
+  assert(
+    decodeMcpHeaderValue("=?base64?Y2Fmw6k=?=").value === "café",
+    "base64 sentinel UTF-8 decode failed",
+  );
+  assert(!decodeMcpHeaderValue("bad\nval").ok, "control char must be rejected");
+  assert(!decodeMcpHeaderValue("\t").ok, "HTAB control char must be rejected");
+  assert(!decodeMcpHeaderValue("\x7f").ok, "DEL char must be rejected");
+  assert(!decodeMcpHeaderValue(" foo ").ok, "leading/trailing space must be rejected");
+  assert(!decodeMcpHeaderValue(" foo").ok, "leading space must be rejected");
+  assert(!decodeMcpHeaderValue("foo ").ok, "trailing space must be rejected");
+  assert(!decodeMcpHeaderValue("café").ok, "raw non-ASCII header must be rejected");
+  assert(!decodeMcpHeaderValue("=?base64??=").ok, "empty base64 sentinel must be rejected");
+  assert(!decodeMcpHeaderValue("=?base64?AB==?=").ok, "non-canonical pad bits AB== must be rejected");
+  assert(
+    !decodeMcpHeaderValue("=?base64?Y2Fmw6l=?=").ok,
+    "non-canonical pad bits Y2Fmw6l= must be rejected",
+  );
+  assert(!decodeMcpHeaderValue("=?base64?YQ?=").ok, "unpadded base64 must be rejected");
+  assert(!decodeMcpHeaderValue("=?base64?Y2Fm-w==?=").ok, "URL-safe base64 '-' must be rejected");
+  assert(!decodeMcpHeaderValue("=?base64?Y2Fm_w==?=").ok, "URL-safe base64 '_' must be rejected");
+  assert(!decodeMcpHeaderValue("=?base64?!!!?=").ok, "invalid base64 charset must be rejected");
+  assert(!decodeMcpHeaderValue("=?base64?/w==?=").ok, "invalid UTF-8 inside base64 must be rejected");
+  assert(
+    decodeMcpHeaderValue("=?base64?=").value === "=?base64?=",
+    "overlapping sentinel literal must not decode as empty base64",
+  );
+
+  // Legacy initialize negotiation (`2025-11-25` + fallback -> `2025-11-25`)
+  const legInit25 = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-11-25" },
+    }),
+    undefined,
+    "core",
+    new Headers(),
+  );
+  assert(
+    legInit25.status === 200 &&
+      legInit25.protocolEra === "legacy" &&
+      JSON.parse(legInit25.body).result?.protocolVersion === "2025-11-25",
+    `legacy 2025-11-25 initialize failed: ${legInit25.body}`,
+  );
+  const legInitUnknown = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "initialize",
+      params: { protocolVersion: "1999-01-01" },
+    }),
+    undefined,
+    "core",
+    new Headers(),
+  );
+  assert(
+    legInitUnknown.status === 200 &&
+      legInitUnknown.protocolEra === "legacy" &&
+      JSON.parse(legInitUnknown.body).result?.protocolVersion === "2025-11-25",
+    `legacy fallback initialize failed: ${legInitUnknown.body}`,
+  );
+  const legTools = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+    undefined,
+    "core",
+    new Headers(),
+  );
+  assert(
+    legTools.status === 200 &&
+      legTools.protocolEra === "legacy" &&
+      JSON.parse(legTools.body).result?.resultType === undefined,
+    `legacy tools/list must omit resultType: ${legTools.body}`,
+  );
+
+  // Modern 2026-07-28 `server/discover`, `ping`, `tools/list`, `tools/call` (plain + Base64 sentinel)
+  const modDiscover = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "server/discover",
+      params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } },
+    }),
+    undefined,
+    "core",
+    new Headers({ "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "server/discover" }),
+  );
+  const modDiscoverBody = JSON.parse(modDiscover.body);
+  assert(
+    modDiscover.status === 200 &&
+      modDiscover.protocolEra === "modern_2026" &&
+      modDiscoverBody.result?.resultType === "complete" &&
+      JSON.stringify(modDiscoverBody.result?.supportedVersions) ===
+        JSON.stringify(["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]) &&
+      modDiscoverBody.result?._meta?.["io.modelcontextprotocol/serverInfo"]?.name === "lebop" &&
+      modDiscoverBody.result?.ttlMs === 3_600_000 &&
+      modDiscoverBody.result?.cacheScope === "private",
+    `modern server/discover mismatch: ${modDiscover.body}`,
+  );
+
+  const modPing = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0", id: 11, method: "ping" }),
+    undefined,
+    "core",
+    new Headers({ "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "ping" }),
+  );
+  assert(
+    modPing.status === 200 &&
+      modPing.protocolEra === "modern_2026" &&
+      JSON.parse(modPing.body).result?.resultType === "complete",
+    `modern ping mismatch: ${modPing.body}`,
+  );
+
+  const modList = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tools/list" }),
+    undefined,
+    "core",
+    new Headers({ "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/list" }),
+  );
+  const modListBody = JSON.parse(modList.body);
+  assert(
+    modList.status === 200 &&
+      modList.protocolEra === "modern_2026" &&
+      modListBody.result?.resultType === "complete" &&
+      modListBody.result?.ttlMs === 3_600_000 &&
+      modListBody.result?.cacheScope === "private" &&
+      modListBody.result?.tools?.length === 17,
+    `modern tools/list mismatch: ${modList.body}`,
+  );
+
+  const modCall = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 13,
+      method: "tools/call",
+      params: { name: "get_issue", arguments: { identifier: "LEB-101" } },
+    }),
+    undefined,
+    "core",
+    new Headers({
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "=?base64?Z2V0X2lzc3Vl?=",
+    }),
+  );
+  const modCallBody = JSON.parse(modCall.body);
+  assert(
+    modCall.status === 200 &&
+      modCall.protocolEra === "modern_2026" &&
+      modCallBody.result?.resultType === "complete" &&
+      JSON.parse(modCallBody.result?.content?.[0]?.text ?? "{}").source === "do_sqlite_mirror",
+    `modern tools/call base64 Mcp-Name failed: ${modCall.body}`,
+  );
+
+  // Unsupported version -> 400 -32022
+  const unsupVer = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 14,
+      method: "server/discover",
+      params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2099-01-01" } },
+    }),
+    undefined,
+    "core",
+    new Headers({ "MCP-Protocol-Version": "2099-01-01", "Mcp-Method": "server/discover" }),
+  );
+  const unsupVerBody = JSON.parse(unsupVer.body);
+  assert(
+    unsupVer.status === 400 &&
+      unsupVer.protocolEra === "modern_2026" &&
+      unsupVerBody.error?.code === -32022 &&
+      unsupVerBody.error?.data?.requested === "2099-01-01" &&
+      Array.isArray(unsupVerBody.error?.data?.supported),
+    `unsupported version check failed: ${unsupVer.status} ${unsupVer.body}`,
+  );
+
+  // Header mismatch checks -> 400 -32020 (including header vs _meta checked BEFORE unsupported check)
+  const protoMetaMismatch = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 15,
+      method: "server/discover",
+      params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2025-11-25" } },
+    }),
+    undefined,
+    "core",
+    new Headers({ "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "server/discover" }),
+  );
+  assert(
+    protoMetaMismatch.status === 400 && JSON.parse(protoMetaMismatch.body).error?.code === -32020,
+    `expected -32020 on header vs _meta mismatch: ${protoMetaMismatch.body}`,
+  );
+
+  const missingMethod = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0", id: 16, method: "tools/list" }),
+    undefined,
+    "core",
+    new Headers({ "MCP-Protocol-Version": "2026-07-28" }),
+  );
+  assert(
+    missingMethod.status === 400 && JSON.parse(missingMethod.body).error?.code === -32020,
+    `expected -32020 on missing Mcp-Method: ${missingMethod.body}`,
+  );
+
+  const missingName = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 17,
+      method: "tools/call",
+      params: { name: "get_issue", arguments: {} },
+    }),
+    undefined,
+    "core",
+    new Headers({ "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call" }),
+  );
+  assert(
+    missingName.status === 400 && JSON.parse(missingName.body).error?.code === -32020,
+    `expected -32020 on missing Mcp-Name: ${missingName.body}`,
+  );
+
+  const wrongName = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 18,
+      method: "tools/call",
+      params: { name: "get_issue", arguments: {} },
+    }),
+    undefined,
+    "core",
+    new Headers({
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "wrong_tool",
+    }),
+  );
+  assert(
+    wrongName.status === 400 && JSON.parse(wrongName.body).error?.code === -32020,
+    `expected -32020 on wrong Mcp-Name: ${wrongName.body}`,
+  );
+
+  const resReadMismatch = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 19,
+      method: "resources/read",
+      params: { uri: "file:///a" },
+    }),
+    undefined,
+    "core",
+    new Headers({
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "resources/read",
+      "Mcp-Name": "file:///b",
+    }),
+  );
+  assert(
+    resReadMismatch.status === 400 && JSON.parse(resReadMismatch.body).error?.code === -32020,
+    `expected -32020 on resources/read uri mismatch: ${resReadMismatch.body}`,
+  );
+
+  // Modern initialize & unknown method -> HTTP 404 + -32601
+  const modInit = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0", id: 20, method: "initialize", params: {} }),
+    undefined,
+    "core",
+    new Headers({ "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "initialize" }),
+  );
+  assert(
+    modInit.status === 404 &&
+      modInit.protocolEra === "modern_2026" &&
+      JSON.parse(modInit.body).error?.code === -32601,
+    `expected 404 -32601 on modern initialize: ${modInit.status} ${modInit.body}`,
+  );
+
+  const modUnknown = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0", id: 21, method: "prompts/list" }),
+    undefined,
+    "core",
+    new Headers({ "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "prompts/list" }),
+  );
+  assert(
+    modUnknown.status === 404 &&
+      modUnknown.protocolEra === "modern_2026" &&
+      JSON.parse(modUnknown.body).error?.code === -32601,
+    `expected 404 -32601 on modern unknown method: ${modUnknown.status} ${modUnknown.body}`,
+  );
+
+  // Modern batch -> 400 -32600; legacy batch with unsupported _meta version -> 400 -32022
+  const modBatch = await runtime1.handleMcpJsonRpc(
+    JSON.stringify([{ jsonrpc: "2.0", id: 22, method: "ping" }]),
+    undefined,
+    "core",
+    new Headers({ "MCP-Protocol-Version": "2026-07-28" }),
+  );
+  assert(
+    modBatch.status === 400 &&
+      modBatch.protocolEra === "modern_2026" &&
+      JSON.parse(modBatch.body).error?.code === -32600,
+    `expected 400 -32600 on modern batch: ${modBatch.status} ${modBatch.body}`,
+  );
+
+  const badMetaBatch = await runtime1.handleMcpJsonRpc(
+    JSON.stringify([
+      {
+        jsonrpc: "2.0",
+        id: 23,
+        method: "ping",
+        params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2099-01-01" } },
+      },
+    ]),
+    undefined,
+    "core",
+    new Headers(),
+  );
+  assert(
+    badMetaBatch.status === 400 && JSON.parse(badMetaBatch.body).error?.code === -32022,
+    `expected 400 -32022 on batch item with unsupported _meta version: ${badMetaBatch.status} ${badMetaBatch.body}`,
+  );
+
+  // Non-string _meta protocolVersion -> 400 -32602
+  const nonStrMeta = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 24,
+      method: "ping",
+      params: { _meta: { "io.modelcontextprotocol/protocolVersion": 20260728 } },
+    }),
+    undefined,
+    "core",
+    new Headers({ "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "ping" }),
+  );
+  assert(
+    nonStrMeta.status === 400 && JSON.parse(nonStrMeta.body).error?.code === -32602,
+    `expected 400 -32602 on non-string _meta protocolVersion: ${nonStrMeta.status} ${nonStrMeta.body}`,
+  );
+
+  // Notifications: legacy vs modern + mismatched Mcp-Method
+  const modNotif = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    undefined,
+    "core",
+    new Headers({
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "notifications/initialized",
+    }),
+  );
+  assert(
+    modNotif.status === 202 && modNotif.body === "" && modNotif.protocolEra === "modern_2026",
+    `modern notification failed: ${JSON.stringify(modNotif)}`,
+  );
+
+  const badNotif = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    undefined,
+    "core",
+    new Headers({ "Mcp-Method": "ping" }),
+  );
+  assert(
+    badNotif.status === 400 && JSON.parse(badNotif.body).error?.code === -32020,
+    `mismatched notification Mcp-Method must fail with -32020: ${badNotif.body}`,
+  );
+
+  // Base64-encoded Mcp-Method (`tools/list`), spoofed Mcp-Name on non-target method, and missing/invalid `method`
+  const b64MethodList = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 25,
+      method: "tools/list",
+      params: { profile: "compact" },
+    }),
+    undefined,
+    "core",
+    new Headers({
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "=?base64?dG9vbHMvbGlzdA==?=",
+    }),
+  );
+  assert(
+    b64MethodList.status === 200 &&
+      b64MethodList.protocolEra === "modern_2026" &&
+      JSON.parse(b64MethodList.body).result?.tools?.length === 3,
+    `Base64-encoded Mcp-Method must decode and succeed: ${b64MethodList.status} ${b64MethodList.body}`,
+  );
+
+  const spoofedNameModern = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0", id: 26, method: "ping" }),
+    undefined,
+    "core",
+    new Headers({
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "ping",
+      "Mcp-Name": "spoofed_tool",
+    }),
+  );
+  assert(
+    spoofedNameModern.status === 400 && JSON.parse(spoofedNameModern.body).error?.code === -32020,
+    `unexpected Mcp-Name on modern ping must fail with -32020: ${spoofedNameModern.body}`,
+  );
+
+  const spoofedNameLegacy = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0", id: 27, method: "ping" }),
+    undefined,
+    "core",
+    new Headers({ "Mcp-Name": "spoofed_tool" }),
+  );
+  assert(
+    spoofedNameLegacy.status === 400 && JSON.parse(spoofedNameLegacy.body).error?.code === -32020,
+    `unexpected Mcp-Name on legacy ping must fail with -32020: ${spoofedNameLegacy.body}`,
+  );
+
+  const missingMethodObj = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0" }),
+    undefined,
+    "core",
+    new Headers(),
+  );
+  assert(
+    missingMethodObj.status === 400 && JSON.parse(missingMethodObj.body).error?.code === -32600,
+    `missing method without id must fail with 400 -32600: ${missingMethodObj.status} ${missingMethodObj.body}`,
+  );
+
+  const nonStringMethod = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0", id: 28, method: 123 }),
+    undefined,
+    "core",
+    new Headers(),
+  );
+  assert(
+    nonStringMethod.status === 400 && JSON.parse(nonStringMethod.body).error?.code === -32600,
+    `non-string method must fail with 400 -32600: ${nonStringMethod.status} ${nonStringMethod.body}`,
+  );
+
+  // Bug #1: Modern 2026-07-28 notifications missing Mcp-Method or MCP-Protocol-Version -> 400 -32020
+  const modNotifNoMethod = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    undefined,
+    "core",
+    new Headers({ "MCP-Protocol-Version": "2026-07-28" }),
+  );
+  assert(
+    modNotifNoMethod.status === 400 && JSON.parse(modNotifNoMethod.body).error?.code === -32020,
+    `modern notification missing Mcp-Method must fail with 400 -32020: ${modNotifNoMethod.status} ${modNotifNoMethod.body}`,
+  );
+
+  const modNotifNoProto = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      method: "notifications/initialized",
+      params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } },
+    }),
+    undefined,
+    "core",
+    new Headers({ "Mcp-Method": "notifications/initialized" }),
+  );
+  assert(
+    modNotifNoProto.status === 400 && JSON.parse(modNotifNoProto.body).error?.code === -32020,
+    `modern notification missing MCP-Protocol-Version must fail with 400 -32020: ${modNotifNoProto.status} ${modNotifNoProto.body}`,
+  );
+
+  // Empty method `""` with empty `Mcp-Method: ` passes header match and reaches 404 -32601
+  const emptyMethodModern = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0", id: 29, method: "" }),
+    undefined,
+    "core",
+    new Headers({ "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "" }),
+  );
+  assert(
+    emptyMethodModern.status === 404 && JSON.parse(emptyMethodModern.body).error?.code === -32601,
+    `empty method with empty Mcp-Method must reach 404 -32601: ${emptyMethodModern.status} ${emptyMethodModern.body}`,
+  );
+
+  // Bug #6: Explicit empty `MCP-Protocol-Version: ` header -> 400 -32022 (not silently ignored!)
+  const emptyProtoHdr = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({ jsonrpc: "2.0", id: 30, method: "ping" }),
+    undefined,
+    "core",
+    new Headers({ "MCP-Protocol-Version": "" }),
+  );
+  assert(
+    emptyProtoHdr.status === 400 &&
+      JSON.parse(emptyProtoHdr.body).error?.code === -32022 &&
+      JSON.parse(emptyProtoHdr.body).error?.data?.requested === "",
+    `explicit empty MCP-Protocol-Version must fail with 400 -32022: ${emptyProtoHdr.status} ${emptyProtoHdr.body}`,
+  );
+
+  // Bug #2 & #3: Batch hardening (Mcp-Method/Mcp-Name -> -32020; [1, null] -> two -32600; missing/non-string method -> -32600; server/discover -> 400 -32600)
+  const batchWithMethodHdr = await runtime1.handleMcpJsonRpc(
+    JSON.stringify([{ jsonrpc: "2.0", id: 31, method: "ping" }]),
+    undefined,
+    "core",
+    new Headers({ "Mcp-Method": "ping" }),
+  );
+  assert(
+    batchWithMethodHdr.status === 400 && JSON.parse(batchWithMethodHdr.body).error?.code === -32020,
+    `batch with Mcp-Method must fail with 400 -32020: ${batchWithMethodHdr.status} ${batchWithMethodHdr.body}`,
+  );
+
+  const batchWithNameHdr = await runtime1.handleMcpJsonRpc(
+    JSON.stringify([{ jsonrpc: "2.0", id: 32, method: "ping" }]),
+    undefined,
+    "core",
+    new Headers({ "Mcp-Name": "get_issue" }),
+  );
+  assert(
+    batchWithNameHdr.status === 400 && JSON.parse(batchWithNameHdr.body).error?.code === -32020,
+    `batch with Mcp-Name must fail with 400 -32020: ${batchWithNameHdr.status} ${batchWithNameHdr.body}`,
+  );
+
+  const batchNonObjects = await runtime1.handleMcpJsonRpc(
+    JSON.stringify([1, null]),
+    undefined,
+    "core",
+    new Headers(),
+  );
+  const batchNonObjArr = JSON.parse(batchNonObjects.body);
+  assert(
+    batchNonObjects.status === 200 &&
+      Array.isArray(batchNonObjArr) &&
+      batchNonObjArr.length === 2 &&
+      batchNonObjArr[0].error?.code === -32600 &&
+      batchNonObjArr[1].error?.code === -32600,
+    `batch [1, null] must return two -32600 items: ${batchNonObjects.status} ${batchNonObjects.body}`,
+  );
+
+  const batchBadMethods = await runtime1.handleMcpJsonRpc(
+    JSON.stringify([{ jsonrpc: "2.0" }, { jsonrpc: "2.0", id: 33, method: 123 }]),
+    undefined,
+    "core",
+    new Headers(),
+  );
+  const batchBadMethodArr = JSON.parse(batchBadMethods.body);
+  assert(
+    batchBadMethods.status === 200 &&
+      Array.isArray(batchBadMethodArr) &&
+      batchBadMethodArr.length === 2 &&
+      batchBadMethodArr[0].error?.code === -32600 &&
+      batchBadMethodArr[0].error?.message === "Missing method" &&
+      batchBadMethodArr[1].id === 33 &&
+      batchBadMethodArr[1].error?.code === -32600 &&
+      batchBadMethodArr[1].error?.message === "Invalid method",
+    `batch missing/non-string method failed: ${batchBadMethods.status} ${batchBadMethods.body}`,
+  );
+
+  const batchDiscover = await runtime1.handleMcpJsonRpc(
+    JSON.stringify([{ jsonrpc: "2.0", id: 34, method: "server/discover" }]),
+    undefined,
+    "core",
+    new Headers(),
+  );
+  assert(
+    batchDiscover.status === 400 &&
+      batchDiscover.protocolEra === "modern_2026" &&
+      JSON.parse(batchDiscover.body).error?.code === -32600,
+    `server/discover in batch must fail with 400 -32600: ${batchDiscover.status} ${batchDiscover.body}`,
+  );
+
+  // Bug #4: Strict tools/call params & arguments validation + 2026-07-28 isError + resultType: "complete"
+  const tcCases = [
+    { msg: { jsonrpc: "2.0", id: 40, method: "tools/call" }, code: "not_found", text: "missing params" },
+    { msg: { jsonrpc: "2.0", id: 41, method: "tools/call", params: [] }, code: "not_found", text: "invalid params" },
+    { msg: { jsonrpc: "2.0", id: 42, method: "tools/call", params: {} }, code: "not_found", text: "missing tool name" },
+    { msg: { jsonrpc: "2.0", id: 43, method: "tools/call", params: { name: 42 } }, code: "not_found", text: "invalid tool name" },
+    { msg: { jsonrpc: "2.0", id: 44, method: "tools/call", params: { name: "get_issue", arguments: "bad" } }, code: "invalid_arguments", text: "JSON object" },
+    { msg: { jsonrpc: "2.0", id: 45, method: "tools/call", params: { name: "get_issue", arguments: [] } }, code: "invalid_arguments", text: "JSON object" },
+    { msg: { jsonrpc: "2.0", id: 46, method: "tools/call", params: { name: "get_issue", arguments: null } }, code: "invalid_arguments", text: "JSON object" },
+  ];
+  for (const tc of tcCases) {
+    const hdrs = new Headers({
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      ...(typeof tc.msg.params?.name === "string" ? { "Mcp-Name": tc.msg.params.name } : {}),
+    });
+    const out = await runtime1.handleMcpJsonRpc(JSON.stringify(tc.msg), undefined, "core", hdrs);
+    const body = JSON.parse(out.body);
+    const payload = JSON.parse(body.result?.content?.[0]?.text ?? "{}");
+    assert(
+      out.status === 200 &&
+        out.protocolEra === "modern_2026" &&
+        body.result?.resultType === "complete" &&
+        body.result?.isError === true &&
+        payload.error?.code === tc.code &&
+        String(payload.error?.message ?? "").includes(tc.text),
+      `tools/call strict validation failed for id=${tc.msg.id}: ${out.body}`,
+    );
+  }
+
+  // Modern 2026-07-28 tools/call error on unknown tool and read_only policy
+  const modUnknownTool = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 47,
+      method: "tools/call",
+      params: { name: "nonexistent_tool", arguments: {} },
+    }),
+    undefined,
+    "core",
+    new Headers({
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "nonexistent_tool",
+    }),
+  );
+  const modUnknownToolBody = JSON.parse(modUnknownTool.body);
+  assert(
+    modUnknownTool.status === 200 &&
+      modUnknownTool.protocolEra === "modern_2026" &&
+      modUnknownToolBody.result?.resultType === "complete" &&
+      modUnknownToolBody.result?.isError === true,
+    `2026-07-28 unknown tool error mismatch: ${modUnknownTool.body}`,
+  );
+
+  const modReadOnlyTool = await runtime1.handleMcpJsonRpc(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 48,
+      method: "tools/call",
+      params: { name: "update_issue", arguments: { identifier: "LEB-1", title: "no" } },
+    }),
+    { read_only: true },
+    "core",
+    new Headers({
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "update_issue",
+    }),
+  );
+  const modReadOnlyBody = JSON.parse(modReadOnlyTool.body);
+  assert(
+    modReadOnlyTool.status === 200 &&
+      modReadOnlyTool.protocolEra === "modern_2026" &&
+      modReadOnlyBody.result?.resultType === "complete" &&
+      modReadOnlyBody.result?.isError === true &&
+      JSON.parse(modReadOnlyBody.result?.content?.[0]?.text ?? "{}").error?.code === "permission_error",
+    `2026-07-28 read_only tool error mismatch: ${modReadOnlyTool.body}`,
+  );
+
+  // Bug #5 & HTTP semantics on LebopWorkspaceDO.fetch + Worker index.ts (zero SQLite init on OPTIONS/401,
+  // no boundWorkspace mutation on invalid webhook, WWW-Authenticate, 405, 415, Mcp-Session-Id rules)
+  const doDb = new Database(":memory:");
+  let doSqlCalls = 0;
+  const doSql = {
+    exec(query, ...bindings) {
+      doSqlCalls += 1;
+      if (bindings.length === 0 && query.includes("CREATE TABLE")) {
+        doDb.exec(query);
+        return { toArray: () => [] };
+      }
+      if (query.trim().toUpperCase().startsWith("SELECT")) {
+        return { toArray: () => doDb.query(query).all(...bindings) };
+      }
+      doDb.query(query).run(...bindings);
+      return { toArray: () => [] };
+    },
+  };
+  const doToken = "tok_do_unit_secret";
+  const doEnv = {
+    LINEAR_API_KEY: "lin_api_mock",
+    LINEAR_WEBHOOK_SECRET: secret,
+    LEBOP_REMOTE_TOKEN: doToken,
+    LEBOP_DEFAULT_WORKSPACE: "acme",
+  };
+  const doInstance = new LebopWorkspaceDO({ storage: { sql: doSql } }, doEnv);
+  try {
+    // 1. OPTIONS /mcp -> 204, ZERO SQLite init!
+    const optRes = await doInstance.fetch(new Request("https://do.test/mcp?workspace=evil", { method: "OPTIONS" }));
+    assert(
+      optRes.status === 204 &&
+        (optRes.headers.get("Access-Control-Allow-Headers") ?? "").includes("Mcp-Method") &&
+        doSqlCalls === 0,
+      `OPTIONS /mcp must return 204 with zero SQLite init: status=${optRes.status} sql=${doSqlCalls}`,
+    );
+
+    // 2. Unauth POST /mcp -> 401 + WWW-Authenticate: Bearer, ZERO SQLite init!
+    const unauthDo = await doInstance.fetch(
+      new Request("https://do.test/mcp?workspace=evil", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      }),
+    );
+    assert(
+      unauthDo.status === 401 &&
+        unauthDo.headers.get("WWW-Authenticate") === "Bearer" &&
+        doSqlCalls === 0,
+      `unauth DO /mcp must return 401 WWW-Authenticate: Bearer with zero SQLite init: status=${unauthDo.status} www=${unauthDo.headers.get("WWW-Authenticate")} sql=${doSqlCalls}`,
+    );
+
+    // 3. Invalid-HMAC webhook with workspace=evil -> 401, MUST NOT bind workspace to `evil`!
+    const badWhDo = await doInstance.fetch(
+      new Request("https://do.test/webhooks/linear?workspace=evil", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Linear-Signature": "0".repeat(64) },
+        body: eng2Raw,
+      }),
+    );
+    assert(badWhDo.status === 401, `invalid webhook should return 401, got ${badWhDo.status}`);
+
+    const healthDo = await (
+      await doInstance.fetch(
+        new Request("https://do.test/health", { headers: { Authorization: `Bearer ${doToken}` } }),
+      )
+    ).json();
+    assert(
+      healthDo.workspace === "acme",
+      `invalid webhook must not mutate boundWorkspace to evil, got ${JSON.stringify(healthDo)}`,
+    );
+
+    // 4. GET /mcp, PUT /mcp, DELETE /mcp (legacy 204 vs modern 405), POST /mcp 415, Mcp-Session-Id
+    const getMcp = await doInstance.fetch(
+      new Request("https://do.test/mcp", { method: "GET", headers: { Authorization: `Bearer ${doToken}` } }),
+    );
+    assert(
+      getMcp.status === 405 && (getMcp.headers.get("Allow") ?? "").includes("OPTIONS"),
+      `GET /mcp expected 405 with OPTIONS in Allow: ${getMcp.status} ${getMcp.headers.get("Allow")}`,
+    );
+
+    const putMcp = await doInstance.fetch(
+      new Request("https://do.test/mcp", { method: "PUT", headers: { Authorization: `Bearer ${doToken}` } }),
+    );
+    assert(
+      putMcp.status === 405 && (putMcp.headers.get("Allow") ?? "").includes("OPTIONS"),
+      `PUT /mcp expected 405: ${putMcp.status} ${putMcp.headers.get("Allow")}`,
+    );
+
+    const delLegacy = await doInstance.fetch(
+      new Request("https://do.test/mcp", { method: "DELETE", headers: { Authorization: `Bearer ${doToken}` } }),
+    );
+    assert(delLegacy.status === 204, `legacy DELETE /mcp expected 204, got ${delLegacy.status}`);
+
+    const delModern = await doInstance.fetch(
+      new Request("https://do.test/mcp", {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${doToken}`, "MCP-Protocol-Version": "2026-07-28" },
+      }),
+    );
+    assert(
+      delModern.status === 405 && delModern.headers.get("Allow") === "POST, OPTIONS",
+      `2026-07-28 DELETE /mcp expected 405 Allow: POST, OPTIONS, got ${delModern.status} ${delModern.headers.get("Allow")}`,
+    );
+
+    const ct415 = await doInstance.fetch(
+      new Request("https://do.test/mcp", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${doToken}`, "Content-Type": "text/plain" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      }),
+    );
+    assert(ct415.status === 415, `non-JSON Content-Type expected 415, got ${ct415.status}`);
+
+    const ctJsonCharset = await doInstance.fetch(
+      new Request("https://do.test/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${doToken}`,
+          "Content-Type": "application/json; charset=utf-8",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      }),
+    );
+    assert(ctJsonCharset.status === 200, `application/json; charset=utf-8 expected 200, got ${ctJsonCharset.status}`);
+
+    const sidErrOmit = await doInstance.fetch(
+      new Request("https://do.test/mcp", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${doToken}`, "Content-Type": "application/json" },
+        body: "{bad-json",
+      }),
+    );
+    assert(
+      sidErrOmit.status === 400 && !sidErrOmit.headers.has("Mcp-Session-Id"),
+      `legacy 400 without valid incoming Mcp-Session-Id must not mint a session ID`,
+    );
+
+    const sidErrEcho = await doInstance.fetch(
+      new Request("https://do.test/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${doToken}`,
+          "Content-Type": "application/json",
+          "Mcp-Session-Id": "sess-err-1",
+        },
+        body: "{bad-json",
+      }),
+    );
+    assert(
+      sidErrEcho.status === 400 &&
+        sidErrEcho.headers.get("Mcp-Session-Id") === "sess-err-1" &&
+        sidErrEcho.headers.get("Access-Control-Expose-Headers") === "Mcp-Session-Id",
+      `legacy 400 with valid incoming Mcp-Session-Id must echo it`,
+    );
+
+    const sidEcho = await doInstance.fetch(
+      new Request("https://do.test/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${doToken}`,
+          "Content-Type": "application/json",
+          "Mcp-Session-Id": "sess-echo-123",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      }),
+    );
+    assert(
+      sidEcho.status === 200 &&
+        sidEcho.headers.get("Mcp-Session-Id") === "sess-echo-123" &&
+        sidEcho.headers.get("Access-Control-Expose-Headers") === "Mcp-Session-Id",
+      `legacy Mcp-Session-Id echo failed: sid=${sidEcho.headers.get("Mcp-Session-Id")} expose=${sidEcho.headers.get("Access-Control-Expose-Headers")}`,
+    );
+
+    const sidEmpty = await doInstance.fetch(
+      new Request("https://do.test/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${doToken}`,
+          "Content-Type": "application/json",
+          "Mcp-Session-Id": "",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+      }),
+    );
+    assert(
+      sidEmpty.status === 200 &&
+        Boolean(sidEmpty.headers.get("Mcp-Session-Id")) &&
+        sidEmpty.headers.get("Access-Control-Expose-Headers") === "Mcp-Session-Id",
+      `empty Mcp-Session-Id must regenerate UUID: sid=${sidEmpty.headers.get("Mcp-Session-Id")}`,
+    );
+
+    const sidModernOmit = await doInstance.fetch(
+      new Request("https://do.test/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${doToken}`,
+          "Content-Type": "application/json",
+          "MCP-Protocol-Version": "2026-07-28",
+          "Mcp-Method": "ping",
+          "Mcp-Session-Id": "sess-echo-123",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+      }),
+    );
+    assert(
+      sidModernOmit.status === 200 && !sidModernOmit.headers.has("Mcp-Session-Id"),
+      `2026-07-28 response must omit Mcp-Session-Id`,
+    );
+
+    // 5. Worker edge index.ts 401 includes WWW-Authenticate: Bearer and OPTIONS /mcp returns 204
+    const edgeEnv = { ...doEnv, LEBOP_WORKSPACE: {} };
+    const edgeOpt = await workerEntry.fetch(new Request("https://edge.test/mcp", { method: "OPTIONS" }), edgeEnv);
+    assert(edgeOpt.status === 204, `edge OPTIONS /mcp expected 204, got ${edgeOpt.status}`);
+    const edgeUnauth = await workerEntry.fetch(
+      new Request("https://edge.test/mcp", { method: "POST", body: "{}" }),
+      edgeEnv,
+    );
+    assert(
+      edgeUnauth.status === 401 && edgeUnauth.headers.get("WWW-Authenticate") === "Bearer",
+      `edge 401 must include WWW-Authenticate: Bearer`,
+    );
+  } finally {
+    doDb.close();
+  }
 } finally {
   LebopWasmHost.instantiate = origInstantiate;
   rtDb.close();
@@ -937,6 +1811,7 @@ console.log(
       persistent_rate_governor_verified: true,
       manifest_alias_resolution_verified: true,
       canonical_issue_shell_verified: true,
+      dual_era_mcp_2026_and_sep_2243_verified: true,
       mirror_stats: mirror.stats(),
       live: liveSummary,
     },

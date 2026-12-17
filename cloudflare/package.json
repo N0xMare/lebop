@@ -1,10 +1,11 @@
 {
   "name": "@lebop/cloudflare",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit",
     "deploy": "bun ./deploy.mjs",
     "deploy:secrets": "bun ./deploy.mjs --secrets-only",
     "test:wasm": "bun ./tests/wasm.mjs",
@@ -14,7 +15,8 @@
     "sync-mcp": "bun ./sync-agy-mcp.mjs"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4",
-    "wrangler": "^4"
+    "@cloudflare/workers-types": "^5",
+    "typescript": "^7",
+    "wrangler": "^4.175.0"
   }
 }

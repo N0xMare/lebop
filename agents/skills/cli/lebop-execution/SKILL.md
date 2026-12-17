@@ -1,11 +1,11 @@
 ---
 name: lebop-cli-execution
-description: "CLI issue day-loop for Linear using lebop v0.2.0: notifications, list/search/views/batched show, multi-field/patch set with CAS and lint-fix, bulk updates, comments CRUD, relations, attachments, custom fields, agent sessions, pull/status/diff/push/cache gc/reviewed publish, archive/unarchive. Shell + lebop CLI only. Queue execution — not program-scale planning. Personal API key only."
+description: "CLI issue day-loop for Linear with lebop: triage notifications and queues, batched show, multi-field/patch CAS edits with lint-fix, bulk updates, comments, relations, attachments, local cache pull/diff/push, reviewed publish, and archive/unarchive. Shell + lebop CLI only; queue execution (not program planning)."
 ---
 
 # lebop-cli-execution
 
-**One role (CLI):** execute on assigned or targeted Linear issues — inbox triage, queue discovery, batched reads, multi-field/surgical CAS/bulk edits, comments, relations, attachments, custom fields, pull/diff/push/publish, and archive/unarchive — using **lebop v0.2.0 CLI** (native `std`-only Zig binary, zero Bun/Node runtime deps).
+**One role (CLI):** execute on assigned or targeted Linear issues — inbox triage, queue discovery, batched reads, multi-field/surgical CAS/bulk edits, comments, relations, attachments, pull/diff/push/publish, and archive/unarchive — using the **lebop CLI**.
 
 Self-contained. **lebop CLI** only (shell). Machine/TOON output is default (`schema_version: 2`). Optional `--remote <url>` / `LEBOP_REMOTE_URL` routes API verbs transparently through a Cloudflare `LebopWorkspaceDO` (local cache verbs `pull`/`status`/`diff`/`push`/`cache gc` operate on the host filesystem). If `lebop` is missing from PATH, stop and report. Do not use non-CLI tool names here. For multi-project greenfield scoping, use a program-oriented CLI workflow (plan + projects + initiatives), not this day-loop.
 
@@ -21,7 +21,7 @@ Self-contained. **lebop CLI** only (shell). Machine/TOON output is default (`sch
 
 - Triage inbox notifications or inspect your queue / saved views / team issues
 - Update title, workflow state, priority, estimate, due date, patch descriptions, or bulk-update up to 50 issues
-- Manage comments, relations, URL attachments, custom fields, history, and agent sessions
+- Manage comments, relations, URL attachments, history, and agent sessions
 - Pull issues/projects to local cache, diff against remote, push with CAS stale guard, prune cache, or apply hash-locked batches
 - Create, archive, or unarchive individual ad-hoc issues
 
@@ -29,7 +29,7 @@ Self-contained. **lebop CLI** only (shell). Machine/TOON output is default (`sch
 
 ```text
 1. Discover queue  → whoami / notifications / list / search / view issues / batched show / history / agent-session
-2. Point & bulk    → multi-field set (+ --patch-old/--patch-new + CAS + --lint-fix) / bulk / comment / relations / attachment / custom-field
+2. Point & bulk    → multi-field set (+ --patch-old/--patch-new + CAS + --lint-fix) / bulk / comment / relations / attachment
 3. Diff & push     → pull → status / diff → push --dry-run → push (or publish review → publish apply --yes) / cache gc
 4. Close out       → archive <ID> --yes / unarchive <ID> --yes when appropriate
 ```
@@ -92,15 +92,14 @@ lebop link TEAM-101 --related TEAM-103
 lebop relations update <relation-uuid> --type related
 lebop unlink <relation-uuid> --yes
 
-# Attachments & custom fields:
+# Attachments:
 lebop attachment list TEAM-101
 lebop attachment link TEAM-101 --url "https://example.com/pr/42" --title "PR #42"
 lebop attachment update <attachment-uuid> --title "PR #42 (merged)" --subtitle "main"
 lebop attachment delete <attachment-uuid> --yes
-lebop custom-field list
-lebop custom-field get TEAM-101
-lebop custom-field set TEAM-101 "<field>" "<value>"
 ```
+
+- Note: `custom-field list|get|set` are currently stubbed (return `validation_error`, unsupported by Linear's public GraphQL API) — do not call them.
 
 - Priority integers: `0` none, `1` urgent, `2` high, `3` medium, `4` low.
 - `--patch-old` / `--patch-new` cannot be combined with full `--description` in the same call.
@@ -126,7 +125,7 @@ lebop publish apply --review-id <id> --hash <sha256> --yes
 | Rule | Detail |
 |------|--------|
 | Local cache layout | `~/.lebop/cache/<workspace>/issues/<ID>/description.md` and `metadata.json` |
-| Stale-guarded `push` | Always run `push --dry-run` first; `push` checks remote `updatedAt` CAS per issue (`--force --yes` bypasses only when explicitly confirmed) |
+| Stale-guarded `push` | Always run `push --dry-run` first; `push` checks remote `updatedAt` CAS per issue (`--force --yes` bypasses only when explicitly confirmed) and does not rewrite local `_server` snapshots (re-pull after push) |
 | Staged changes format | JSON array of `{op: "update"\|"create"\|"comment"\|"archive", identifier?, …, expected_updated_at?}` |
 | Integrity & CAS guard | `publish apply` verifies `review_id` + SHA-256 `content_hash` + `--yes`; re-run `publish review` if inputs changed |
 | Stale remote | `status`, `push`, and `publish review` flag `updatedAt` conflicts before mutating |
@@ -145,7 +144,7 @@ Prefer plan directories (`plan validate` / `plan lint --fix` / `plan apply --dry
 
 - Blank line before `---` (text directly above `---` becomes a setext H2). (`L006`)
 - Table cells must not start with `N.` / `-` / `*`. (`L001`/`L002`)
-- Check explicitly with `lebop lint <file> --fix` or `lebop lint --text "…" --fix`, or pass `--lint-fix` inline on `set`, `new`, `push`, and `comment add|update`.
+- Check explicitly with `lebop lint <file> --fix` or `lebop lint --text "…" --fix` (prints `fixed_content`), `lebop lint --files <file> --fix` (edits in place), or pass `--lint-fix` inline on `set`, `new`, `push`, and `comment add|update`.
 
 ## Anti-patterns
 

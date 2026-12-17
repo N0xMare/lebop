@@ -9,8 +9,8 @@
 
 One `std`-only Zig Sans-IO core compiles to:
 
-1. **`lebop`** — a single **~887 KiB** static native binary (~2.2 ms cold start, ~2.0 MiB RSS) serving both the agent-first CLI and stdio MCP server (`compact` 3 / `core` 17 / `full` 104 tools — **100% drop-in `v0.1.1` 103-tool parity** + `list_users`), plus embeddable Zig modules (`lebop_core` Sans-IO / `lebop` native `Client`), with optional `--remote <url>` routing to Cloudflare.
-2. **`lebop.wasm`** — a **~298 KiB** raw / **~113 KiB** gzip (`wasm-opt -Oz`, 256 KiB initial linear memory, 9-symbol ABI with zero-escape raw-body fast paths) `wasm32-freestanding` module embedded in [`cloudflare/`](cloudflare/) (`LebopWorkspaceDO`) for Streamable HTTP MCP, Linear webhooks, hot DO SQLite mirror, atomic issue leases, and global rate-limit governance.
+1. **`lebop`** — a single **~887 KiB** static native binary on macOS arm64 (**~887 KiB–1.03 MiB** across macOS & Linux static PIE targets; ~2.3 ms cold start, ~2.0 MiB RSS) serving both the agent-first CLI and Dual-Era stdio MCP server (**108 registered ops**: `compact` 3 / `core` 17 / `full` 104 domain MCP tools = **100% drop-in `v0.1.1` 103-tool parity** + `list_users`, plus CLI-only `notifications`), plus embeddable Zig modules (`lebop_core` Sans-IO / `lebop` native `Client`), with optional `--remote <url>` routing to Cloudflare.
+2. **`lebop.wasm`** — a **~298 KiB** raw / **~113 KiB** gzip (`wasm-opt -Oz`, 256 KiB initial linear memory, 9-symbol ABI with 4-slot arena pool and zero-escape raw-body fast paths) `wasm32-freestanding` module embedded in [`cloudflare/`](cloudflare/) (`LebopWorkspaceDO`) for Dual-Era Streamable HTTP MCP, Linear webhooks, hot DO SQLite mirror, atomic issue leases, and global rate-limit governance.
 
 Auth uses a Linear **Personal API Key** (Settings → API in Linear). Machine output (`schema_version: 2`, TOON default for tabular payloads / compact JSON for flat payloads) is the default for agents.
 
@@ -30,7 +30,7 @@ Auth uses a Linear **Personal API Key** (Settings → API in Linear). Machine ou
 curl -fsSL https://raw.githubusercontent.com/N0xMare/lebop/main/scripts/install.sh | bash
 ```
 
-Installs a single static binary (SHA-256 verified) to `~/.local/bin/lebop` (or `/usr/local/bin/lebop`). Override with `LEBOP_INSTALL_DIR=...` or pin `LEBOP_VERSION=v0.2.1`.
+Installs a single static binary (SHA-256 verified) to `~/.local/bin/lebop` (or `/usr/local/bin/lebop`). Override with `LEBOP_INSTALL_DIR=...` or pin `LEBOP_VERSION=v0.2.2`.
 
 ### Build from source (Zig 0.17.1, zero external Zig dependencies)
 
@@ -57,7 +57,7 @@ lebop list --team ENG --limit 10
 lebop show ENG-101 --fields identifier,title,state,priority
 ```
 
-Multi-workspace isolation: pass `--workspace <slug>` or `LEBOP_WORKSPACE=<slug>` (or `lebop auth switch <slug>`). Local cache (`~/.lebop/cache/<workspace>/issues/<ID>/`) and reviews (`~/.lebop/publish-reviews/`) are workspace-scoped.
+Multi-workspace isolation: pass `--workspace <slug>` or `LEBOP_WORKSPACE=<slug>` (or `lebop auth switch <slug>`). Local cache (`~/.lebop/cache/<workspace>/issues/<ID>/`) is workspace-scoped, while `~/.lebop/publish-reviews/` stores global review snapshots by `review_id`.
 
 ---
 
@@ -118,8 +118,9 @@ lebop push --dry-run                        # preview stale-guarded cache push
 lebop push                                  # push modified cache entries (updatedAt CAS; --force --yes to bypass)
 lebop cache gc --dry-run                    # prune clean stale cache entries
 
-# Linear renderer markdown lint (L001-L006 + repo rules R001/R002):
-lebop lint path/to/doc.md --fix             # mechanical safe rewrites (L001/L002/L006) + post-fix diagnostics
+# Linear renderer markdown lint (CLI/MCP runs L001-L006; R001/R002 repo hooks live in lebop_core):
+lebop lint path/to/doc.md --fix             # prints fixed_content (L001/L002/L006) + post-fix diagnostics to stdout
+lebop lint --files path/to/doc.md --fix     # rewrites files in place + returns post-fix diagnostics
 
 # Declarative project + issue directory plan:
 lebop plan validate plans/billing-api-v2
@@ -161,9 +162,11 @@ lebop raw 'query { viewer { id email } }'
 
 ---
 
-## MCP server (native stdio & Cloudflare Streamable HTTP)
+## MCP server (Dual-Era native stdio & Cloudflare Streamable HTTP)
 
-`lebop` exposes **100% drop-in `v0.1.1` MCP tool parity** (103/103 exact `v0.1.1` tool names + `list_users` + 3 compact meta-tools = **107 MCP-accessible ops**, plus CLI `notifications`) across three progressive profiles:
+`lebop` implements **Dual-Era MCP** across native stdio and Cloudflare Streamable HTTP — full stateless **`2026-07-28`** tools-only support (`server/discover`, `resultType`, `ttlMs`/`cacheScope`, `-32022`, SEP-2243 HTTP headers with `-32020`, `404` on unknown methods) with complete backward compatibility for **`2025-11-25`**, `2025-06-18`, `2025-03-26`, and `2024-11-05`.
+
+All **108 registered ops** expose **100% drop-in `v0.1.1` MCP tool parity** (**104** full domain MCP tools = 103/103 exact `v0.1.1` names + `list_users`, **3** compact meta-tools, plus CLI-only `notifications`) across three progressive profiles:
 
 | Profile | Tools | Best for |
 | :--- | :---: | :--- |
@@ -189,16 +192,17 @@ Configure your MCP host (Claude Desktop, Cursor, Antigravity, etc.) with an abso
 }
 ```
 
-Pass `--read-only` to reject all mutating operations, or `--remote https://<your-worker>.workers.dev/mcp` (with `LEBOP_REMOTE_TOKEN`) to bridge stdio hosts to a live Cloudflare `LebopWorkspaceDO`.
+Pass `--read-only` to reject all mutating operations, or `--remote https://<your-lebop-host>/mcp` (with `LEBOP_REMOTE_TOKEN`, and optional `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET_FILE` when behind Cloudflare Access) to bridge stdio hosts to a live Cloudflare `LebopWorkspaceDO` with automatic SEP-2243 header mirroring.
 
 ### Cloudflare Workers / Durable Objects (`cloudflare/`)
 
 [`cloudflare/`](cloudflare/) is a self-contained TypeScript adapter that embeds `lebop.wasm` inside a SQLite-backed Durable Object (`LebopWorkspaceDO`):
 
-- **Streamable HTTP MCP** (`POST /mcp`, spec `2025-03-26`, bearer auth via `LEBOP_REMOTE_TOKEN`)
-- **Linear Webhooks** (`POST /webhooks/linear`, HMAC-SHA256 verified inside Wasm via `lebop_ingest_webhook`, auto-routed by workspace slug)
-- **Hot DO SQLite Mirror** (`lebop_entities`) with sub-millisecond reads, self-echo suppression (`lebop_recent_mutations`), and `fresh: true` bypass
-- **Atomic Work Leases** (`claimLease` with re-entrant renewal / `releaseLease`) & normalized event log (`drainEvents`) for multi-agent orchestration
+- **Dual-Era Streamable HTTP MCP** (`POST /mcp`, stateless `2026-07-28` + backward-compatible `2025-11-25`..`2024-11-05`, SEP-2243 HTTP headers, fail-closed edge bearer auth via `LEBOP_REMOTE_TOKEN` + workspace allowlist)
+- **Linear Webhooks** (`POST /webhooks/linear`, edge 64-hex signature & 4 MiB body guards + HMAC-SHA256 verification inside Wasm via `lebop_ingest_webhook_raw`, auto-routed by allowlisted workspace slug)
+- **Hot DO SQLite Mirror** (`lebop_entities`) with sub-millisecond reads, canonical Zig `issue_shell` hydration, self-echo suppression (`lebop_recent_mutations`), and `fresh: true` bypass
+- **Atomic Work Leases** (`claimLease` with re-entrant renewal & clamped TTL / `releaseLease`), global rate governor (`lebop_rate_limits`), & normalized event log (`drainEvents`) for multi-agent orchestration
+- **Edge Hardening** (`preview_urls: false`, minimal unauthenticated `GET /health` liveness probe, optional opaque wildcard Workers Route & Cloudflare Access Service Auth)
 
 ```sh
 # Build optimized Wasm and deploy Cloudflare Worker:
@@ -234,11 +238,12 @@ Install into `~/.claude/` via `./bin/install-claude`. See [`agents/README.md`](a
 ```text
 build.zig / build.zig.zon      # Root Zig 0.17.1 build & package manifest (0 external deps)
 src/
-├── core/                      # Pure Sans-IO library (0 OS/net imports — native + wasm32)
-├── adapters/                  # Native HTTP/TLS + ~/.lebop FS + 7-symbol wasm32 ABI
-└── bin/                       # Native CLI + stdio MCP server + remote proxy
+├── core/                      # Pure Sans-IO library (`lebop_core`; 0 OS/net imports — native + wasm32; incl. dst_test.zig)
+├── adapters/                  # Native `lebop` module (`native.zig`, `local_ops.zig`, HTTP/TLS, ~/.lebop FS) + 9-symbol wasm32 ABI
+└── bin/                       # Native CLI + Dual-Era stdio MCP server + remote proxy
 tests/
 ├── e2e.zig                    # Pure-Zig black-box E2E harness (offline + --live sandbox)
+├── embed_smoke.zig            # Downstream Zig consumer embedding smoke test (`lebop_core` + `lebop`)
 └── schema_check.zig           # Pure-Zig Linear GraphQL introspection & @linear/sdk SDL deprecation auditor
 cloudflare/                    # Isolated Cloudflare Workers + Durable Object Wasm pack
 ├── src/                       # wasm_host.ts, sqlite_mirror.ts, durable_object.ts, index.ts
@@ -274,8 +279,9 @@ Cloudflare pack tests (isolated inside `cloudflare/`):
 
 ```sh
 cd cloudflare
-bun run test:wasm       # Raw Wasm ABI + 16-session concurrent re-entrancy
-bun run test:workerd    # Local workerd Durable Object SQLite mirror, leases, webhooks, MCP
+bun run typecheck       # TypeScript strict typecheck (`tsc --noEmit`)
+bun run test:wasm       # Raw 9-symbol Wasm ABI + 16-session concurrent re-entrancy
+bun run test:workerd    # Local workerd Durable Object SQLite mirror, leases, webhooks, Dual-Era MCP
 bun run test:live       # Deployed Cloudflare Worker live E2E
 bun run test:webhook    # Deployed Worker live Linear webhook round-trip
 ```

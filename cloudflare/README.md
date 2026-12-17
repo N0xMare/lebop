@@ -1,12 +1,12 @@
-# `@lebop/cloudflare` — Durable Object Capability Pack for `lebop`
+# `@lebop/cloudflare` — Durable Object Capability Pack for `lebop` (`v0.2.2`)
 
-Self-contained Cloudflare Workers & Durable Objects adapter wrapping Zig `lebop.wasm` (`wasm32-freestanding`, ~111 KiB gzip / 256 KiB initial memory for all 108 ops, zero runtime npm dependencies).
+Self-contained Cloudflare Workers & Durable Objects adapter wrapping Zig `lebop.wasm` (`wasm32-freestanding`, ~113 KiB gzip / 256 KiB initial memory for all 108 ops, zero runtime npm dependencies).
 
 ## Exports
 - **`LebopWorkspaceDO`** — dedicated per-workspace Durable Object (keyed by `workspace_slug`) exposing:
   - **Workers RPC:** `listTools(profile, policy)`, `invoke(op, args, policy)`, `claimLease(...)`, `releaseLease(...)`, `drainEvents(sinceSeq)`, `getStats()`
   - **HTTP:**
-    - `POST /mcp` (Streamable HTTP MCP `2025-03-26`, supports `?profile=compact|core|full` and `X-Lebop-Mode: read_only`)
+    - `POST /mcp` (Dual-Era Streamable HTTP MCP: stateless `2026-07-28` tools-only with `server/discover` & SEP-2243 `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` header validation + full `2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05` backward compatibility; supports `?profile=compact|core|full` and `X-Lebop-Mode: read_only`)
     - `POST /rpc` (for native Zig CLI `--remote https://<worker>/rpc`)
     - `POST /webhooks/linear` (HMAC-SHA256 verified inside `lebop.wasm`, auto-routed by workspace slug)
     - `GET /events`, `POST /leases`, `GET /health`
@@ -31,11 +31,12 @@ zig build -Doptimize=small
 zig build wasm-opt
 cp zig-out/wasm/lebop.opt.wasm cloudflare/wasm/lebop.wasm
 
-# 2. Run Cloudflare test suites (from cloudflare/):
+# 2. Typecheck & run Cloudflare test suites (from cloudflare/):
 cd cloudflare
 bun install
-bun run test:wasm          # WASM ABI + 16-session re-entrancy + DO SQLite mirror/leases
-bun run test:workerd       # Local wrangler dev (workerd) DO + HMAC webhook + native --remote CLI
+bun run typecheck          # Strict TypeScript check (`tsc --noEmit` against @cloudflare/workers-types@^5)
+bun run test:wasm          # WASM ABI + 16-session re-entrancy + DO SQLite mirror/leases + Dual-Era MCP 2026-07-28
+bun run test:workerd       # Local wrangler dev (workerd) DO + Dual-Era MCP/SEP-2243 + HMAC webhook + native --remote CLI
 ```
 
 ## Deploy & Live E2E
@@ -51,7 +52,7 @@ bun run sync-mcp -- --apply --option both --workspace lebop-playground --profile
 
 ## Production Edge Hardening (Opaque Wildcard Route + Cloudflare Access)
 
-- `wrangler.jsonc` ships with `"preview_urls": false`, stateless edge bearer auth + workspace allowlist, and a minimal unauthenticated `/health` probe (`{ ok: true }`, zero DO wake/stats leak).
+- `wrangler.jsonc` ships with `"preview_urls": false`, stateless edge bearer auth + workspace allowlist, and a minimal unauthenticated `/health` probe (`{ ok: true, service: "lebop-workspace" }`, zero DO wake/stats leak).
 - To move off `*.workers.dev` without publishing per-subdomain Certificate Transparency entries, create a proxied `AAAA 100::` record for an opaque subdomain on your zone (e.g. `<random>.example.com`) and set in `.env.local` (never committed):
   - `LEBOP_WORKER_ROUTE=<random>.example.com/*`
   - `LEBOP_ZONE_NAME=example.com`

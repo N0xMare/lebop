@@ -1,11 +1,11 @@
 ---
 name: lebop-cli-program
-description: "CLI program role for Linear using lebop v0.2.0: research initiatives/projects/views, scope work, author project+issue plans, plan validate/lint/diff/apply/pull, first-class project & initiative CRUD + add/remove project + status updates, docs/milestones/cycles/labels CRUD, saved views, raw GraphQL escape hatch. Shell + lebop CLI only. Personal API key only."
+description: "CLI program planning for Linear with lebop: research initiatives, projects, and views; author and realize declarative project+issue plans (validate, lint, diff, apply, pull); manage projects, initiatives, status updates, docs, milestones, cycles, labels, and views. Shell + lebop CLI only; Personal API Key."
 ---
 
 # lebop-cli-program
 
-**One role (CLI):** research program context, scope work, realize **project + issue** graphs, manage projects, initiatives, status updates, docs, milestones, cycles, labels, and saved views — using **lebop v0.2.0 CLI** (native `std`-only Zig binary, zero Bun/Node runtime deps).
+**One role (CLI):** research program context, scope work, realize **project + issue** graphs, and manage projects, initiatives, status updates, docs, milestones, cycles, labels, and saved views using the **lebop CLI**.
 
 This skill is self-contained. Use only the **lebop CLI** (shell). Machine/TOON output is default (`schema_version: 2`). Optional `--remote <url>` / `LEBOP_REMOTE_URL` routes API verbs identically through a Cloudflare `LebopWorkspaceDO` (local plan/cache verbs operate on the host filesystem). If `lebop` is missing from PATH, stop and report. Do not use non-CLI tool names here.
 
@@ -167,7 +167,7 @@ lebop view issues <view-uuid>
 
 ## 6. Initiative compose, status updates & PM cleanup
 
-All initiative lifecycle, project-to-initiative linking, status update, and soft-delete verbs are first-class in v0.2.0:
+All initiative lifecycle, project-to-initiative linking, status update, and soft-delete verbs are first-class:
 
 ```sh
 # Initiatives & project membership:

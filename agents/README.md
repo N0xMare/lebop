@@ -1,6 +1,6 @@
 # Agent integrations for lebop
 
-Agent-facing assets for **lebop v0.2.0** (native Zig `std`-only binary, zero Bun/Node runtime dependencies, plus Cloudflare `LebopWorkspaceDO` WASM runtime) with **100% drop-in `v0.1.1` 103-tool parity** (`compact`: 3, `core`: 17, `full`: 104 MCP tools = all 103 exact `v0.1.1` names + `list_users`, plus CLI-only `notifications`): **skills** (complete vertical playbooks) and **slash commands** (thin CLI entry points). Plain markdown — portable across agent platforms.
+Agent-facing assets for **lebop v0.2.2** (native Zig `std`-only binary, zero Bun/Node runtime dependencies, plus Cloudflare `LebopWorkspaceDO` WASM runtime) exposing **108 registered ops** (**104** full domain MCP tools = 103/103 exact `v0.1.1` names + `list_users`, **3** compact meta-tools, plus CLI-only `notifications` — i.e., **105** CLI-facing domain ops + **3** compact meta ops): **skills** (complete vertical playbooks) and **slash commands** (thin CLI entry points). Plain markdown — portable across agent platforms.
 
 ## Layout
 
@@ -27,7 +27,7 @@ agents/
 
 | Install name | Medium | Role |
 |--------------|--------|------|
-| `lebop-cli` | CLI | Monolith control plane (full 105-op CLI parity incl. `notifications`) |
+| `lebop-cli` | CLI | Monolith control plane (108 registered ops: 105 CLI-facing domain ops incl. `notifications` + 3 compact meta ops) |
 | `lebop-cli-program` | CLI | Program: research → scope → `plan validate\|lint\|diff\|apply\|pull` → projects, initiatives, updates, docs, milestones, views |
 | `lebop-cli-execution` | CLI | Day-loop: `list`/`show`/`set`/`bulk`/`comment`/`relations`/`attachment`/`pull`/`diff`/`push`/`publish`/`archive`/`unarchive` |
 | `lebop-mcp` | MCP | Monolith control plane (`compact` 3 / `core` 17 / `full` 104) |
@@ -43,15 +43,17 @@ agents/
 
 Frontmatter `name:` matches the install name. Bodies are plain markdown.
 
-## MCP profiles (v0.2.0)
+## MCP profiles & Dual-Era protocol (v0.2.2)
+
+`lebop` implements **Dual-Era MCP** on both native stdio and Cloudflare Streamable HTTP: MCP **`2026-07-28`** (stateless tools-only with `server/discover`, `resultType`, `ttlMs`/`cacheScope`, SEP-2243 HTTP headers) with full backward compatibility for **`2025-11-25`**, `2025-06-18`, `2025-03-26`, and `2024-11-05`.
 
 | Profile | Tools | Use when |
 |---------|-------|----------|
-| **`compact`** | **3** (`lebop_catalog`, `lebop_schema`, `lebop_call`) | Minimal-context subagents; progressive discovery & typed dispatch over all **104** MCP tools |
+| **`compact`** | **3** (`lebop_catalog`, `lebop_schema`, `lebop_call`) | Minimal-context subagents; progressive discovery & typed dispatch over all **104** domain MCP tools |
 | **`core`** (default) | **17** | Day-to-day research, batched reads, multi-field/patch writes, pull, reviewed publish, `raw_graphql` |
-| **`full`** | **104** | 100% drop-in `v0.1.1` 103-tool parity + `list_users`: full CRUD for issues/bulk/unarchive, comments, relations, attachments, projects/initiatives + status updates, docs, milestones, cycles, labels, saved views, agent sessions, custom fields, lookups, plans, cache/push/diff/gc, lint, local auth/config |
+| **`full`** | **104** | Complete domain surface (103/103 exact `v0.1.1` names + `list_users`; 108 total registered ops including the 3 compact meta ops and CLI-only `notifications`) |
 
-Local-FS tools (`plan_validate`/`plan_lint`/`plan_apply`/`plan_diff`/`plan_pull`, `push_changes`, `lint_files`, `cache_gc`, `list_workspaces`, `set_default_workspace`, `set_workspace_default_team`) work natively in both CLI and local stdio MCP (`lebop mcp`). On remote Cloudflare `LebopWorkspaceDO` Streamable HTTP MCP (`https://<worker>/mcp` or `?profile=compact`), prefer stateless tools (`lint_text`, `review_linear_changes`, `publish_linear_changes`, `update_issue` + `description_patch`, `plan_validate`/`plan_lint` with `files`, `diff_issue`/`diff_project` with inline text) over local-disk `dir`/`paths` tools. Add `--read-only` (stdio) or `X-Lebop-Mode: read_only` (HTTP) for read-only agents.
+Local-FS tools (`plan_validate`/`plan_lint`/`plan_apply`/`plan_diff`/`plan_pull`, `pull_project`, `push_changes`, `lint_files`, `cache_gc`, `list_workspaces`, `set_default_workspace`, `set_workspace_default_team`) work natively in both CLI and local stdio MCP (`lebop mcp`). On remote Cloudflare `LebopWorkspaceDO` Streamable HTTP MCP (`https://<your-lebop-host>/mcp` or `?profile=compact`), prefer stateless tools (`lint_text`, `review_linear_changes`, `publish_linear_changes`, `update_issue` + `description_patch`, `plan_validate`/`plan_lint` with `files`, `diff_issue`/`diff_project` with inline text) over local-disk `dir`/`paths` tools. Add `--read-only` (stdio) or `X-Lebop-Mode: read_only` (HTTP) for read-only agents.
 
 ## Per-agent installation
 
@@ -82,7 +84,7 @@ Register local stdio, remote Cloudflare Streamable HTTP, or both (point your age
       }
     },
     "lebop-cf": {
-      "url": "https://your-lebop-worker.workers.dev/mcp?profile=compact",
+      "url": "https://<your-lebop-host>/mcp?profile=compact",
       "headers": {
         "Authorization": "Bearer <LEBOP_REMOTE_TOKEN>",
         "X-Lebop-Workspace": "your-org-url-key"
@@ -114,21 +116,23 @@ Local stdio MCP host config:
 }
 ```
 
-To proxy a stdio-only MCP host through a remote Cloudflare `LebopWorkspaceDO`, pass `--remote`:
+To proxy a stdio-only MCP host (or CLI `--remote`) through a remote Cloudflare `LebopWorkspaceDO`, pass `--remote`:
 
 ```json
 {
   "mcpServers": {
     "lebop": {
       "command": "/Users/you/.local/bin/lebop",
-      "args": ["mcp", "--profile", "compact", "--remote", "https://your-lebop-worker.workers.dev/mcp"],
+      "args": ["mcp", "--profile", "compact", "--remote", "https://<your-lebop-host>/mcp"],
       "env": {
         "LEBOP_REMOTE_TOKEN": "your-remote-token",
-        "LEBOP_WORKSPACE": "your-org-url-key"
+        "LEBOP_WORKSPACE": "your-org-url-key",
+        "CF_ACCESS_CLIENT_ID": "optional-cf-access-client-id",
+        "CF_ACCESS_CLIENT_SECRET_FILE": "/path/to/0600-cf-access-secret"
       }
     }
   }
 }
 ```
 
-Pin `LEBOP_WORKSPACE` so multi-workspace agents always hit the intended Linear org.
+When `--remote` targets a Worker protected by Cloudflare Access Service Auth, set `CF_ACCESS_CLIENT_ID` alongside `CF_ACCESS_CLIENT_SECRET_FILE` (preferred, mode `0600` secret file) or `CF_ACCESS_CLIENT_SECRET`; native `lebop` automatically attaches `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers on remote requests. Pin `LEBOP_WORKSPACE` so multi-workspace agents always hit the intended Linear org.

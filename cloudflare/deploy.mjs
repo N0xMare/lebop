@@ -61,7 +61,7 @@ if (!secretsOnly) {
     const baseCfg = JSON.parse(readFileSync(resolve(cfDir, "wrangler.jsonc"), "utf8"));
     baseCfg.preview_urls = false;
     if (workerRoute) {
-      // Wildcard Workers Route (e.g. `<opaque>.tars.codes/*` with proxied AAAA 100:: DNS record)
+      // Wildcard Workers Route (e.g. `<opaque>.example.com/*` with proxied AAAA 100:: DNS record)
       // inherits zone Universal SSL with zero per-subdomain CT log entries.
       const routeHost = workerRoute.replace(/^https?:\/\//, "").split("/")[0];
       const parts = routeHost.split(".").filter(Boolean);

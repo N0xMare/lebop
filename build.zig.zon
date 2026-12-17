@@ -1,6 +1,6 @@
 .{
     .name = .lebop,
-    .version = "0.2.1",
+    .version = "0.2.2",
     .fingerprint = 0x6f2b737a9e376eba,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},

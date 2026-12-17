@@ -29,10 +29,11 @@ zig build schema-check -- --fetch-sdl
 
 In automated environments, `.agents/setup` installs pinned **Zig 0.17.1** and **actionlint**. Repeated runs are idempotent.
 
-If you have `actionlint` installed locally, validate GitHub workflows before opening a PR:
+If you have `actionlint` and `shellcheck` installed locally, validate workflows and shell scripts before opening a PR:
 
 ```sh
 actionlint .github/workflows/*.yml
+shellcheck scripts/install.sh bin/install-claude
 ```
 
 ### Cloudflare Workers / Durable Objects pack (`cloudflare/`)
@@ -44,6 +45,7 @@ zig build wasm-opt
 cp zig-out/wasm/lebop.opt.wasm cloudflare/wasm/lebop.wasm
 cd cloudflare
 bun install --frozen-lockfile
+bun run typecheck
 bun run test:wasm
 bun run test:workerd
 ./node_modules/.bin/wrangler deploy --dry-run
@@ -55,11 +57,13 @@ bun run test:workerd
   - `ops.zig` is the single comptime source of truth for all operations (`ALL_OPS`): CLI verbs, MCP tool names, `compact`/`core`/`full` profiles, safety flags, strict field validation, and comptime JSON Schema generation.
   - `session.zig` & `ports.zig` implement the arena-owned Step/Effect state machine (`http_batch`, `sleep`, `done`, `error`) so native (`std.http.Client`) and Cloudflare Workers (`Promise.all(fetch)`) execute identical logic without JSPI.
   - `json_util.zig`, `toon.zig`, `content_size.zig`, `graphql.zig`, `rate_limit.zig`, `lint.zig`, `patch.zig`, `plan.zig`, `diff.zig`, `yaml.zig`, `regex.zig`, `webhook.zig`, `mcp_proto.zig`, and domain handlers (`ops_workspace.zig`, `ops_projects.zig`, `ops_social.zig`, `ops_domain.zig`, `ops_parity_specs.zig`).
-- **`src/adapters/`** — Platform I/O shells:
-  - `native_http.zig` (`std.http.Client` + TLS + remote RPC/MCP HTTP helpers)
+- **`src/adapters/`** — Platform I/O shells & native embedding module (`lebop` / `lebop_native`):
+  - `native.zig` (top-level `lebop` & `lebop_native` embedding facade: `Client`, `ClientConfig`, `InvokeOptions`)
+  - `native_http.zig` (`std.http.Client` + TLS + remote RPC/MCP HTTP helpers + Cloudflare Access headers)
   - `native_fs.zig` (`~/.lebop/auth.json`, `config.yaml`, workspace-scoped cache, publish reviews, plan writeback)
-  - `wasm_abi.zig` (7-symbol `wasm32-freestanding` export surface with per-handle `ArenaAllocator`)
-- **`src/bin/`** — Native binary entrypoint (`main.zig`, comptime-help `cli.zig`, declarative flag router `cli_flags.zig`, shared local-FS executor `local_ops.zig`, `mcp_stdio.zig` with optional `--remote` proxy).
+  - `local_ops.zig` (shared `Store`-based local-FS executor for `plan.*`, `cache.push`, `auth`, `config`)
+  - `wasm_abi.zig` (9-symbol `wasm32-freestanding` export surface with 4-slot `ArenaAllocator` pool and zero-escape raw-body fast paths)
+- **`src/bin/`** — Native binary entrypoint (`main.zig`, comptime-help `cli.zig`, declarative flag router `cli_flags.zig`, Dual-Era `mcp_stdio.zig` with optional `--remote` proxy).
 - **`tests/e2e.zig`** — Pure-Zig black-box E2E harness invoked via `zig build e2e [-- --bin <path>] [-- --live]` (sharing `.env.local` loading via `tests/test_util.zig`).
 - **`tests/schema_check.zig`** — Pure-Zig Linear GraphQL introspection & official `@linear/sdk` `schema.graphql` deprecation auditor invoked via `zig build schema-check [-- --fetch-sdl | --sdl <path>]` (also runs weekly in `.github/workflows/canary.yml`).
 - **`cloudflare/`** — Self-contained TypeScript adapter (`LebopWorkspaceDO`) wrapping `lebop.wasm` with DO SQLite mirror, metadata TTL cache, webhooks, Streamable HTTP MCP, and atomic leases.

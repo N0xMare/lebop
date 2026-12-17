@@ -31,11 +31,28 @@ jobs:
 
       - name: install actionlint
         run: |
+          set -euo pipefail
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: lint workflows
         run: actionlint .github/workflows/*.yml
+
+      - name: lint shell scripts
+        run: shellcheck scripts/install.sh bin/install-claude
+
+      - name: verify 4-file version parity
+        run: |
+          set -euo pipefail
+          ver_zig="$(sed -n 's/^pub const VERSION[^"]*"\([^"]*\)".*/\1/p' src/core/version.zig | head -n1)"
+          ver_zon="$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' build.zig.zon | head -n1)"
+          ver_cf="$(sed -n 's/.*"version": "\([^"]*\)".*/\1/p' cloudflare/package.json | head -n1)"
+          ver_do="$(sed -n "s/.*FALLBACK_SERVER_VERSION[^\"']*[\"']\([^\"']*\)[\"'].*/\1/p" cloudflare/src/durable_object.ts | head -n1)"
+          echo "versions: version.zig=$ver_zig build.zig.zon=$ver_zon cloudflare/package.json=$ver_cf durable_object.ts=$ver_do"
+          if [ -z "$ver_zig" ] || [ "$ver_zig" != "$ver_zon" ] || [ "$ver_zig" != "$ver_cf" ] || [ "$ver_zig" != "$ver_do" ]; then
+            echo "::error::version mismatch: version.zig=$ver_zig build.zig.zon=$ver_zon cloudflare/package.json=$ver_cf durable_object.ts=$ver_do"
+            exit 1
+          fi
 
       - name: check zig formatting
         run: zig fmt --check build.zig build.zig.zon src tests
@@ -104,7 +121,7 @@ jobs:
           done
 
   cloudflare-check:
-    name: cloudflare DO wasm + wrangler dry-run
+    name: cloudflare DO typecheck + wasm + wrangler dry-run
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -131,5 +148,6 @@ jobs:
           cp zig-out/wasm/lebop.opt.wasm cloudflare/wasm/lebop.wasm
           cd cloudflare
           bun install --frozen-lockfile
+          bun run typecheck
           bun run test:wasm
           ./node_modules/.bin/wrangler deploy --dry-run
